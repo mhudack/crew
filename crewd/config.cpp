@@ -187,12 +187,14 @@ Value defaults(const std::string &target) {
         return Value::map({
             {"display", Value::map({{"fontSize", int64_t(13)}})},
             {"voice", Value::map({{"voice", "Puck"}, {"language", ""}})},
+            {"supervisor", Value::map({{"primary", ""}})},
         });
     }
     return Value::map({
         {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}, {"tabs", "vertical"}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
         {"updates", Value::map({{"channel", "stable"}, {"autoCheck", true}})},
+        {"supervisor", Value::map({{"primary", ""}})},
     });
 }
 
@@ -312,6 +314,15 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
             return false;
         }
         normalized = Value(code);
+    } else if (dottedKey == "supervisor.primary") {
+        // A computer's id from the synced list, or empty for this computer
+        // (on a phone, the first in the list).
+        if (!value.isString() || trimmed(value.toString()).size() > 128) {
+            if (error)
+                *error = "supervisor.primary must be a computer id from the synced list, or empty for this computer";
+            return false;
+        }
+        normalized = Value(trimmed(value.toString()));
     } else if (dottedKey == "voice.bargeIn") {
         bool flag = false;
         if (!parseBoolValue(value, &flag)) {
@@ -395,6 +406,7 @@ Value schema() {
                 {"voice.bargeIn", Value::map({{"type", "boolean"}, {"default", false}})},
                 {"updates.channel", Value::map({{"type", "string"}, {"enum", Value::strings({"stable", "edge"})}, {"default", "stable"}})},
                 {"updates.autoCheck", Value::map({{"type", "boolean"}, {"default", true}})},
+                {"supervisor.primary", Value::map({{"type", "string"}, {"default", ""}, {"description", "Id of the computer that keeps the Supervisor's history, or empty for this computer"}})},
             })},
         })},
         {"ios", Value::map({
@@ -403,6 +415,7 @@ Value schema() {
                 {"display.fontSize", Value::map({{"type", "integer"}, {"min", int64_t(8)}, {"max", int64_t(22)}, {"default", int64_t(13)}})},
                 {"voice.voice", Value::map({{"type", "string"}, {"enum", Value::strings(voices())}, {"default", "Puck"}})},
                 {"voice.language", Value::map({{"type", "string"}, {"default", ""}, {"description", "Empty for automatic, or BCP-47 like en-US or da-DK"}})},
+                {"supervisor.primary", Value::map({{"type", "string"}, {"default", ""}, {"description", "Id of the computer that keeps the Supervisor's history, or empty for the first computer"}})},
             })},
         })},
     });
@@ -504,9 +517,11 @@ Editing either JSON file directly works whenever Crew desktop is running (or on 
 | `desktop` | `voice.bargeIn` | boolean | `true` or `false` (default `false`) |
 | `desktop` | `updates.channel` | string | `stable` or `edge` (default `stable`) |
 | `desktop` | `updates.autoCheck` | boolean | `true` or `false` (default `true`) |
+| `desktop` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for this computer |
 | `ios` | `display.fontSize` | integer | `8`–`22` (default `13`) |
 | `ios` | `voice.voice` | string | `Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Leda`, `Orus`, `Zephyr` (default `Puck`) |
 | `ios` | `voice.language` | string | `""` (automatic) or BCP-47 like `en-US`, `da-DK` |
+| `ios` | `supervisor.primary` | string | Id of the computer that keeps the Supervisor's history; `""` for the first computer |
 
 Secrets (`gemini.env`, `sync.json`, `id`) are intentionally stored separately and are never part of synced config files.
 )";

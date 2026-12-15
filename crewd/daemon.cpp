@@ -199,13 +199,16 @@ Value buildEventFrame(const std::string &eventType, const std::string &scope, co
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
     : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
-      m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor-stream.json"), m_socketPath(socketPath),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     m_saveLater.setCallback([this] { save(); });
+    m_saveStream.setSingleShot(true);
+    m_saveStream.setInterval(1000);
+    m_saveStream.setCallback([this] { saveStream(); });
 
     // What changed is sent at most once a frame.
     m_frame.setSingleShot(true);
@@ -230,11 +233,14 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     m_deliver.setCallback([this] { deliverMessages(); });
     loadId();
     load();
+    loadStream();
 }
 
 Daemon::~Daemon() {
     if (m_saveLater.active())
         save();
+    if (m_saveStream.active())
+        saveStream();
     for (const auto &client : m_clients) {
         if (!client->gone) {
             Loop::instance().unwatch(client->watch);
@@ -570,6 +576,7 @@ void Daemon::handle(Client *client, const Value &message) {
         client->handlesConfig = message["config"].toBool();
         client->handlesFleet = message["fleet"].toBool();
         client->handlesMessages = message["messages"].toBool();
+        client->handlesStream = message["stream"].toBool();
         send(client, Value::map({{"t", "welcome"},
                                  {"v", protocolVersion},
                                  {"version", version},
@@ -580,11 +587,14 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"config", true},
                                  {"events", true},
                                  {"messages", true},
+                                 {"stream", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
         send(client, list());
         send(client, Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
+        if (client->handlesStream)
+            send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
         if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
             syncFleetWatch();
         return;
@@ -638,6 +648,18 @@ void Daemon::handle(Client *client, const Value &message) {
         result.insert("t", "reply");
         result.insert("r", message["r"]);
         send(client, result);
+        return;
+    }
+    if (type == "stream_post") {
+        postToStream(client, message["entries"]);
+        return;
+    }
+    if (type == "stream_get") {
+        send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
+        return;
+    }
+    if (type == "stream_clear") {
+        clearStream();
         return;
     }
     if (type == "approve_message") {

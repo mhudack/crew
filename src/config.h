@@ -34,6 +34,9 @@ public:
     QString voiceName() const;
     QString voiceLanguage() const;
     bool bargeIn() const;
+    // The computer that keeps the Supervisor's history: a computer's id from
+    // the synced list, or empty for this one.
+    QString supervisorPrimary() const;
     QString updateChannel() const;
     bool autoCheckUpdates() const;
 
@@ -43,6 +46,7 @@ public:
     void setVoiceName(const QString &voice);
     void setVoiceLanguage(const QString &language);
     void setBargeIn(bool bargeIn);
+    void setSupervisorPrimary(const QString &id);
     void setUpdateChannel(const QString &channel);
     void setAutoCheckUpdates(bool enabled);
 

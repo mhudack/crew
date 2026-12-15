@@ -129,6 +129,9 @@ public:
     // The sound of the last sample, as it came.
     QByteArray previewAudio() const { return m_previewAudio; }
     QVariantList transcript() const { return m_transcript; }
+    // The conversation as the stream has it, from whichever device it was
+    // on; what's still being said here stays at the end.
+    void adoptTranscript(const QVariantList &said);
 
     // Starts the conversation with voice on.
     Q_INVOKABLE void start();
@@ -163,6 +166,8 @@ public:
     int connections() const { return m_connections; }
 
 signals:
+    // A line of the conversation, finished: for the stream.
+    void said(const QString &who, const QString &text, qint64 at);
     void stateChanged();
     void mutedChanged();
     void bargeInChanged();

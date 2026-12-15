@@ -16,6 +16,7 @@
 #include "sync.h"
 
 class QProcess;
+class Voice;
 
 // The window's side: every computer's agents in one list down the sidebar,
 // which one is shown, and what the window remembers between runs. The agents
@@ -45,6 +46,12 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList feed READ feed NOTIFY feedChanged)
     // How wide the Supervisor panel is, in pixels; remembered.
     Q_PROPERTY(int supervisorWidth READ supervisorWidth WRITE setSupervisorWidth NOTIFY supervisorWidthChanged)
+    // Where the Supervisor's history is kept: a computer's id from the synced
+    // list, or empty for this computer; its name; and whether it's there
+    // ("connected", "offline", or "old" for a crewd that can't keep it).
+    Q_PROPERTY(QString supervisorPrimary READ supervisorPrimary WRITE setSupervisorPrimary NOTIFY historyChanged)
+    Q_PROPERTY(QString historyComputer READ historyComputer NOTIFY historyChanged)
+    Q_PROPERTY(QString historyState READ historyState NOTIFY historyChanged)
     Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
                    NOTIFY askBeforeAgentMessagesChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
@@ -84,6 +91,15 @@ public:
     QVariantList approvals() const;
     QVariantList feed() const { return m_feed; }
     int supervisorWidth() const { return m_supervisorWidth; }
+    QString supervisorPrimary() const;
+    void setSupervisorPrimary(const QString &id);
+    QString historyComputer() const;
+    QString historyState() const;
+    // For everyone, on the computer that keeps it.
+    Q_INVOKABLE void clearSupervisorHistory();
+    // The conversation in the stream, for the Supervisor to carry on from,
+    // whichever device it was on.
+    void attachVoice(Voice *voice);
     void setSupervisorWidth(int width);
     // Sends (or declines, or cancels) a message between agents.
     Q_INVOKABLE void approveMessage(const QString &hostKey, const QString &id, bool ok);
@@ -154,6 +170,7 @@ signals:
     void askBeforeAgentMessagesChanged();
     void approvalsChanged();
     void feedChanged();
+    void historyChanged();
     void supervisorWidthChanged();
     // An answer didn't go through: the question had changed or gone.
     void approvalFailed(const QString &reason);
@@ -172,6 +189,16 @@ private:
     void notePhase(Session *session);
     void syncDecisions();
     void post(QVariantMap entry);
+    Host *primaryHost() const;
+    // Takes an entry into the stream here: by key, as the primary does.
+    bool apply(QVariantMap entry);
+    void streamArrived(Host *host, const QCborArray &entries, bool reset, const QStringList &seen = {});
+    void sendOutbox();
+    void primaryMayHaveChanged();
+    void loadStreamCache();
+    void saveStreamCache();
+    void streamChanged();
+    QString crewdOf(const QString &hostKey) const;
     void resolve(const QString &key, const QString &state, const QString &detail = {});
     Host *addHostObject(Host *host);
     Host *hostByKey(const QString &key) const;
@@ -219,6 +246,13 @@ private:
     bool m_askBeforeAgentMessages = true;
     int m_supervisorWidth = 340;
     QVariantList m_feed;
+    // Posted while the primary was away, sent when it's back.
+    QVariantList m_outbox;
+    QString m_deviceId;
+    QString m_streamPrimary;
+    QTimer m_saveStreamCache;
+    QPointer<Voice> m_voice;
+    QHash<Host *, qint64> m_connectedAt;
     qint64 m_nextPost = 0;
     // Each agent's phase as last seen, by "<host>/<id>", for its events.
     QHash<QString, QString> m_phases;

@@ -21,11 +21,12 @@ Rectangle {
 
     // What was said and what happened, oldest first.
     readonly property var stream: {
-        // Agents' changes reach the Supervisor as status lines; here, their
-        // own posts say it.
-        const said = voice.transcript.filter(e => e.who !== "status")
-                                     .map((e, i) => Object.assign({ kind: e.who, order: i }, e))
-        const happened = backend.feed.map((e, i) => Object.assign({ order: 1000000 + i }, e))
+        // The stream, kept on the primary computer, and what's still being
+        // said here. Agents' changes reach the Supervisor as status lines;
+        // here, their own posts say it.
+        const said = voice.transcript.filter(e => !e.key && e.who !== "status")
+                                     .map((e, i) => Object.assign({ kind: e.who, order: 1000000 + i }, e))
+        const happened = backend.feed.map((e, i) => Object.assign({ order: i }, e))
         const all = said.concat(happened)
         all.sort((a, b) => ((a.at || 0) - (b.at || 0)) || (a.order - b.order))
         return all
@@ -447,6 +448,22 @@ Rectangle {
             Item { Layout.fillWidth: true }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: win.line }
+
+        // Where the history is kept, when it can't be reached.
+        Text {
+            objectName: "historyNotice"
+            Layout.fillWidth: true
+            Layout.leftMargin: 16
+            Layout.rightMargin: 16
+            Layout.topMargin: 8
+            visible: backend.historyState !== "connected"
+            text: backend.historyState === "old"
+                ? qsTr("History is kept on %1, whose crewd is too old to keep it. Update it to see the same history everywhere.").arg(backend.historyComputer)
+                : qsTr("History is kept on %1, which isn't connected. What's new is saved here until it's back.").arg(backend.historyComputer)
+            color: win.faint
+            font.pixelSize: 11
+            wrapMode: Text.Wrap
+        }
 
         // Open decisions, wherever the stream is scrolled to: click to go to
         // the first.

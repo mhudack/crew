@@ -216,7 +216,7 @@ Rectangle {
                     Repeater {
                         model: [
                             { id: "sync", label: qsTr("Sync") },
-                            { id: "voice", label: qsTr("Voice") },
+                            { id: "voice", label: qsTr("Supervisor") },
                             { id: "agents", label: qsTr("Agents") },
                             { id: "display", label: qsTr("Display") },
                             { id: "updates", label: qsTr("Updates") }
@@ -319,10 +319,69 @@ Rectangle {
                         visible: settings.activeTab === "voice"
                         spacing: 0
 
+                        // Where the conversation and what happened are kept,
+                        // for every window and phone to share.
                         FieldLabel {
                             Layout.topMargin: 4
-                            text: qsTr("Speaks as")
+                            text: qsTr("History is kept on")
                         }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            FlatButton {
+                                objectName: "historyOn:"
+                                label: qsTr("This computer")
+                                checked: backend.supervisorPrimary === ""
+                                onClicked: backend.supervisorPrimary = ""
+                            }
+                            Repeater {
+                                model: backend.hosts.filter(h => !h.local && (h.directoryId.length > 0 || h.crewdId.length > 0))
+                                delegate: FlatButton {
+                                    required property var modelData
+                                    readonly property string computerId: modelData.directoryId.length > 0 ? modelData.directoryId : modelData.crewdId
+                                    objectName: "historyOn:" + modelData.name
+                                    label: modelData.name
+                                    checked: backend.supervisorPrimary === computerId
+                                    onClicked: backend.supervisorPrimary = computerId
+                                }
+                            }
+                        }
+                        Hint {
+                            objectName: "historyHint"
+                            text: (backend.supervisorPrimary === "" && backend.historyState === "connected"
+                                   ? qsTr("Kept here, for this computer's windows only. To see the same history on every device, keep it on a computer in your list, ideally one that's always on.")
+                                   : backend.historyState === "connected"
+                                   ? qsTr("Every window and phone shows the same Supervisor history, kept on %1. Pick a computer that's always on.")
+                                   : backend.historyState === "old"
+                                   ? qsTr("%1's crewd is too old to keep history. Update it from the Sync tab.")
+                                   : qsTr("%1 isn't connected. What's new is saved here until it's back."))
+                                  .arg(backend.historyComputer)
+                            color: backend.historyState === "connected" ? win.dim : win.amber
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 6
+                            spacing: 6
+                            FlatButton {
+                                id: clearHistory
+                                objectName: "historyClear"
+                                property bool armed: false
+                                label: armed ? qsTr("Clear it for every device") : qsTr("Clear history…")
+                                primary: armed
+                                onClicked: {
+                                    if (armed)
+                                        backend.clearSupervisorHistory()
+                                    armed = !armed
+                                }
+                            }
+                            FlatButton {
+                                visible: clearHistory.armed
+                                label: qsTr("Keep it")
+                                onClicked: clearHistory.armed = false
+                            }
+                        }
+
+                        FieldLabel { text: qsTr("Speaks as") }
                         Flow {
                             Layout.fillWidth: true
                             spacing: 6

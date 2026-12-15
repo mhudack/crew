@@ -1641,11 +1641,14 @@ void Voice::note(const QString &who, const QString &text, bool append) {
     }
     if (trimmed.isEmpty())
         return;
-    m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}, {"at", QDateTime::currentMSecsSinceEpoch()}});
+    const qint64 at = QDateTime::currentMSecsSinceEpoch();
+    m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}, {"at", at}});
     if (m_transcript.size() > transcriptLimit)
         m_transcript.removeFirst();
     if (append)
         m_openWho = who;
+    else if (who != QLatin1String("status"))
+        emit said(who, trimmed, at);
     else
         qCDebug(voiceLog).noquote() << who + ":" << trimmed;
     emit transcriptChanged();
@@ -1653,9 +1656,31 @@ void Voice::note(const QString &who, const QString &text, bool append) {
 
 // The line being said is over; the next starts a new one.
 void Voice::endTurn() {
+    if (m_openWho.isEmpty() || m_transcript.isEmpty()) {
+        m_openWho.clear();
+        return;
+    }
+    const QVariantMap last = m_transcript.last().toMap();
+    const QString who = std::exchange(m_openWho, QString());
+    qCDebug(voiceLog).noquote() << who + ":" << last.value("text").toString();
+    emit said(who, last.value("text").toString(), last.value("at").toLongLong());
+}
+
+void Voice::adoptTranscript(const QVariantList &said) {
+    QVariantList next;
+    for (const QVariant &v : said) {
+        QVariantMap entry = v.toMap();
+        entry.insert("who", entry.value("kind"));
+        next.append(entry);
+    }
     if (!m_openWho.isEmpty() && !m_transcript.isEmpty())
-        qCDebug(voiceLog).noquote() << m_openWho + ":" << m_transcript.last().toMap().value("text").toString();
-    m_openWho.clear();
+        next.append(m_transcript.last());
+    while (next.size() > transcriptLimit)
+        next.removeFirst();
+    if (next == m_transcript)
+        return;
+    m_transcript = next;
+    emit transcriptChanged();
 }
 
 void Voice::updateState() {

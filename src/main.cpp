@@ -84,6 +84,7 @@ int main(int argc, char *argv[]) {
     Voice::Options voiceOptions = Voice::fromEnvironment();
     voiceOptions.config = backend.config();
     Voice voice(&agents, voiceOptions);
+    backend.attachVoice(&voice);
 
     Updater updater(Updater::fromEnvironment(backend.config()));
 

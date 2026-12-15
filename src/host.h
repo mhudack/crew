@@ -94,6 +94,8 @@ public:
     const QCborArray &messages() const { return m_messages; }
     // This window finds the agent a `crewd --send` there is for.
     void setHandlesMessages(bool handles) { m_handlesMessages = handles; }
+    // Its crewd can keep the Supervisor's stream, as the primary computer.
+    bool supportsStream() const { return m_supportsStream; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
     // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
     // or via ssh fallback on older remote crewd) and pastes its path into the session.
@@ -130,6 +132,9 @@ public:
 signals:
     void agentSendRequest(const QCborMap &message);
     void messagesChanged();
+    // Entries of the Supervisor's stream; `reset` when they're all of it.
+    // `seen`: keys of posts it already had.
+    void streamReceived(const QCborArray &entries, bool reset, const QStringList &seen);
     void nameChanged();
     void crewdIdChanged();
     void addressChanged();
@@ -166,6 +171,7 @@ private:
     bool m_incompatible = false;
     bool m_supportsMessages = false;
     bool m_handlesMessages = false;
+    bool m_supportsStream = false;
     QCborArray m_messages;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;

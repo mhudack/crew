@@ -105,6 +105,8 @@ private:
         bool handlesFleet = false;
         // A window that resolves `crewd --send` across every computer.
         bool handlesMessages = false;
+        // A window or phone showing the Supervisor's stream from here.
+        bool handlesStream = false;
         bool subscribedEvents = false;
         bool awaitingFleetSnapshot = false;
         bool gone = false;
@@ -153,6 +155,13 @@ private:
     void deliverMessages();
     Value messageList() const;
     void broadcastMessages();
+    // The Supervisor's stream, kept here when this is the primary computer:
+    // what was said, what agents did, and decisions with how they ended.
+    void postToStream(Client *client, const Value &entries);
+    void clearStream();
+    void broadcastStream(const Value &entries, bool reset);
+    void loadStream();
+    void saveStream();
     void handleConfigRequest(Client *client, const Value &message);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
@@ -198,6 +207,9 @@ private:
     std::string m_socketPath;
     std::string m_hookProgram;
     std::vector<AgentMessage> m_messages;
+    std::string m_streamFile;
+    std::vector<Value> m_stream;
+    Timer m_saveStream;
     std::map<int64_t, PendingRelay> m_pendingSends;
     // When each sender's recent messages were sent, for the loop guard.
     std::map<std::string, std::deque<int64_t>> m_recentSends;

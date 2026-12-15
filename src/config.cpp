@@ -247,6 +247,10 @@ bool ConfigStore::bargeIn() const {
     return m_desktop.value(QStringLiteral("voice")).toObject().value(QStringLiteral("bargeIn")).toBool(false);
 }
 
+QString ConfigStore::supervisorPrimary() const {
+    return m_desktop.value(QStringLiteral("supervisor")).toObject().value(QStringLiteral("primary")).toString();
+}
+
 QString ConfigStore::updateChannel() const {
     const std::string raw =
         m_desktop.value(QStringLiteral("updates")).toObject().value(QStringLiteral("channel")).toString().toStdString();
@@ -282,6 +286,13 @@ void ConfigStore::setVoiceLanguage(const QString &language) {
 
 void ConfigStore::setBargeIn(bool bargeIn) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("voice.bargeIn"), bargeIn);
+}
+
+// The phone keeps its history on the same computer.
+void ConfigStore::setSupervisorPrimary(const QString &id) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("supervisor.primary"), id);
+    if (!id.isEmpty())
+        handleRequest(QStringLiteral("set"), QStringLiteral("ios"), QStringLiteral("supervisor.primary"), id);
 }
 
 void ConfigStore::setUpdateChannel(const QString &channel) {

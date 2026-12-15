@@ -281,6 +281,32 @@ everything on the socket, this is a convention between cooperating
 programs, not a sandbox: anything running as the user can type into an
 agent directly.
 
+### The Supervisor's stream (`stream`)
+
+One computer's crewd, the primary (the synced setting `supervisor.primary`),
+keeps the Supervisor's stream for every window and phone: what you and the
+Supervisor said, what agents did, and decisions with how they ended. crewd
+doesn't read the entries. It keeps the last 2000 in `supervisor-stream.json` beside
+`sessions.json`, in order, by key. The welcome says `stream: true`; a client
+that says `stream: true` in its hello gets the whole stream after the
+welcome, and each change after.
+
+| Client → crewd | |
+| --- | --- |
+| `{t:"stream_post", entries:[...]}` | Each entry is a map with a `key`. Same key as one kept: replaces it, keeping its `at`, unless its `rank` is lower. New: appended, unless one with the same `once` was posted within a minute. |
+| `{t:"stream_get"}` | The whole stream again. |
+| `{t:"stream_clear"}` | Empties it, for everyone. |
+
+| crewd → client | |
+| --- | --- |
+| `{t:"stream", list:[...], reset:true}` | The whole stream. |
+| `{t:"stream", list:[...]}` | Entries added or replaced. |
+| `{t:"stream", list:[], seen:[keys]}` | To the poster only: posts left out because they said nothing new. |
+
+A window keeps what it posts until it comes back in a `stream` message (or
+`seen`), and sends it again when it's next connected, so nothing posted while
+the primary is away, or just before quitting, is lost.
+
 ### Commands
 
 None of these has a reply; what they change comes back as `sessions` or

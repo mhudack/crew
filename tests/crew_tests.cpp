@@ -3447,6 +3447,9 @@ private slots:
         click("settingsTab:voice");
         QVERIFY(item(window->contentItem(), "settingsPanel:voice")->isVisible());
         QVERIFY(!item(window->contentItem(), "settingsPanel:sync")->isVisible());
+        // The Supervisor tab says where its history is kept.
+        QVERIFY(item(window->contentItem(), "historyOn:")->property("checked").toBool());
+        QVERIFY(item(window->contentItem(), "historyClear")->isVisible());
         click("voice:Kore");
         QCOMPARE(voice.voiceName(), QString("Kore"));
         click("bargeInOn");
@@ -4834,6 +4837,100 @@ JSON
         QCOMPARE(crewd.daemon().terminal(0)->name(), std::string("api"));
     }
 
+    void supervisorHistoryIsSharedAndKept() {
+        // Two windows (two devices) on one crewd, the primary: what's said in
+        // one shows in the other, and outlives them and the crewd.
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        Voice::Options options;
+        options.audio = false;
+        options.keyFile = rig.dir.path() + "/no-key.env";
+        BackendAgents agentsA(rig.backend.get());
+        Voice voiceA(&agentsA, options);
+        rig.backend->attachVoice(&voiceA);
+        QTRY_COMPARE(rig.backend->historyState(), QString("connected"));
+
+        Backend other(rig.dir.path() + "/other", rig.socket());
+        BackendAgents agentsB(&other);
+        Voice voiceB(&agentsB, options);
+        other.attachVoice(&voiceB);
+        QTRY_COMPARE(other.historyState(), QString("connected"));
+
+        const auto has = [](const QVariantList &list, const QString &text) {
+            for (const QVariant &v : list)
+                if (v.toMap().value("text").toString() == text)
+                    return true;
+            return false;
+        };
+        voiceA.send("hello from the laptop");
+        QVERIFY(has(rig.backend->feed(), "hello from the laptop"));
+        QTRY_VERIFY(has(other.feed(), "hello from the laptop"));
+        // The Supervisor on the other device carries on from it.
+        QTRY_VERIFY(has(voiceB.transcript(), "hello from the laptop"));
+        voiceB.send("and from the phone");
+        QTRY_VERIFY(has(voiceA.transcript(), "and from the phone"));
+        QTRY_VERIFY(QFile(rig.dir.path() + "/crewd/supervisor-stream.json").size() > 0);
+
+        // Kept somewhere that isn't there: what's new waits, the rest is gone
+        // from view until it's back.
+        other.setSupervisorPrimary("nowhere");
+        QTRY_COMPARE(other.historyState(), QString("offline"));
+        QVERIFY(other.feed().isEmpty());
+        other.setSupervisorPrimary("");
+        QTRY_VERIFY(has(other.feed(), "and from the phone"));
+
+        // Everything restarts: the crewd still has it.
+        rig.backend.reset();
+        rig.daemon.reset();
+        rig.startDaemon({});
+        rig.startWindow();
+        QTRY_VERIFY(rig.local()->connected());
+        QTRY_VERIFY(has(rig.backend->feed(), "hello from the laptop"));
+        QTRY_VERIFY(has(rig.backend->feed(), "and from the phone"));
+
+        // Cleared on one, it's cleared everywhere.
+        QTRY_VERIFY(other.historyState() == "connected" && has(other.feed(), "hello from the laptop"));
+        rig.backend->clearSupervisorHistory();
+        QTRY_VERIFY(other.feed().isEmpty());
+        QVERIFY(rig.backend->feed().isEmpty());
+    }
+
+    void supervisorHistoryWaitsForThePrimary() {
+        // The primary is away: the stream is what this window last saw, and
+        // what's said meanwhile reaches the primary once it's back.
+        Rig rig;
+        QTRY_VERIFY(rig.local()->connected());
+        Voice::Options options;
+        options.audio = false;
+        options.keyFile = rig.dir.path() + "/no-key.env";
+        {
+            BackendAgents agents(rig.backend.get());
+            Voice voice(&agents, options);
+            rig.backend->attachVoice(&voice);
+            QTRY_COMPARE(rig.backend->historyState(), QString("connected"));
+            voice.send("before");
+            // Quitting at once still keeps it.
+            rig.backend.reset();
+        }
+        rig.daemon.reset();
+        rig.startWindow();
+        BackendAgents agents(rig.backend.get());
+        Voice voice(&agents, options);
+        rig.backend->attachVoice(&voice);
+        QCOMPARE(rig.backend->historyState(), QString("offline"));
+        QCOMPARE(voice.transcript().size(), 1);
+        QCOMPARE(voice.transcript().first().toMap().value("text").toString(), QString("before"));
+        voice.send("while it was away");
+        QCOMPARE(rig.backend->feed().size(), 2);
+
+        rig.startDaemon({});
+        QTRY_VERIFY_WITH_TIMEOUT(rig.local()->connected(), 15000);
+        QTRY_COMPARE(rig.backend->historyState(), QString("connected"));
+        QTRY_COMPARE(rig.backend->feed().size(), 2);
+        Backend other(rig.dir.path() + "/other", rig.socket());
+        QTRY_COMPARE(other.feed().size(), 2);
+    }
+
     void feedPostsWhatAgentsDid() {
         // The Supervisor panel's stream: an agent that needs you without a
         // question Crew can answer, one that finishes after real work, and
@@ -4845,12 +4942,17 @@ JSON
         api->attach(10, 80);
         QTRY_VERIFY(screen(api).contains("ready"));
         auto *term = rig.crewd().terminal(0);
-        const auto events = [&](const QString &which) {
+        // A second device watching too: it's the same news, posted once.
+        Backend other(rig.dir.path() + "/other", rig.socket());
+        QTRY_COMPARE(other.historyState(), QString("connected"));
+        QTRY_VERIFY(other.session(0));
+        const auto count = [](const QVariantList &feed, const QString &which) {
             int n = 0;
-            for (const QVariant &v : rig.backend->feed())
+            for (const QVariant &v : feed)
                 n += v.toMap().value("kind") == "event" && v.toMap().value("event") == which;
             return n;
         };
+        const auto events = [&](const QString &which) { return count(rig.backend->feed(), which); };
         // Signing in: it needs you, and there's no question to answer here.
         term->hook("blocked", "auth", "Sign in");
         QTRY_COMPARE(events("needsYou"), 1);
@@ -4864,6 +4966,10 @@ JSON
         QTRY_COMPARE(api->phase(), QString("working"));
         term->hook("done", "");
         QTRY_COMPARE(events("finished"), 1);
+        QTRY_COMPARE(count(other.feed(), "finished"), 1);
+        QTest::qWait(300);
+        QCOMPARE(events("finished"), 1);
+        QCOMPARE(count(other.feed(), "finished"), 1);
         // Failing.
         term->stop();
         QTRY_COMPARE(events("failed"), 1);

@@ -147,7 +147,7 @@ void Backend::approveMessage(const QString &hostKey, const QString &id, bool ok)
     for (const QCborValue &v : host->messages())
         if (v.toMap().value("id").toString() == id)
             queued = v.toMap().value("approved").toBool();
-    resolve(QStringLiteral("m/%1/%2").arg(hostKey, id),
+    resolve(QStringLiteral("m/%1/%2").arg(host->crewdId(), id),
             ok ? QStringLiteral("sent") : queued ? QStringLiteral("cancelled") : QStringLiteral("declined"));
     host->send({{"t", "approve_message"}, {"id", id}, {"ok", ok}});
 }
@@ -165,7 +165,7 @@ void Backend::answerQuestion(const QString &hostKey, const QString &sessionId, c
     for (const QCborValue &v : session->observation().value("request").toMap().value("choices").toArray())
         if (v.toMap().value("choice").toString() == choice)
             label = v.toMap().value("label").toString();
-    const QString key = QStringLiteral("q/%1/%2/%3").arg(hostKey, sessionId, requestId);
+    const QString key = QStringLiteral("q/%1/%2/%3").arg(host->crewdId(), sessionId, requestId);
     resolve(key, QStringLiteral("answered"), label);
     host->answer(sessionId, requestId, choice, [this, name, key](bool ok) {
         if (!ok) {
