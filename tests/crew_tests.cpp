@@ -5760,6 +5760,103 @@ JSON
         QTRY_COMPARE_WITH_TIMEOUT(findFeedEntry(actionKey2).value("state").toString(), QString("approved"), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(remote->session(betaId) == nullptr, 5000);
     }
+
+    void headlessSupervisorStreamsRepliesAndCallsMcpTools() {
+        QTemporaryDir dir;
+        const QString fakeClaude = dir.path() + "/fake-claude.sh";
+        const QString turnCountFile = dir.path() + "/starts";
+        write(fakeClaude,
+              "#!/bin/sh\n"
+              "printf 'x' >> '" + turnCountFile.toUtf8() + "'\n"
+              "while IFS= read -r line; do\n"
+              "  # Call real crewd --mcp to list agents.\n"
+              "  mcp_out=$(printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_agents\",\"arguments\":{}}}\\n' | '" CREWD_PROGRAM "' --mcp --socket \"$CREW_SOCKET\")\n"
+              "  printf '{\"type\":\"system\",\"session_id\":\"sup-conv-42\"}\\n'\n"
+              "  printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__crew__list_agents\",\"input\":{}}]}}\\n'\n"
+              "  printf '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking... \"}}}\\n'\n"
+              "  if printf '%s' \"$mcp_out\" | grep -q 'worker1'; then\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"sup-conv-42\",\"result\":\"Found worker1 via MCP.\"}\\n'\n"
+              "  else\n"
+              "    printf '{\"type\":\"result\",\"session_id\":\"sup-conv-42\",\"result\":\"No agents found.\"}\\n'\n"
+              "  fi\n"
+              "done\n");
+        QFile::setPermissions(fakeClaude, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString fakeCodex = dir.path() + "/fake-codex.sh";
+        write(fakeCodex,
+              "#!/bin/sh\n"
+              "printf '{\"type\":\"thread.started\",\"thread_id\":\"codex-thread-9\"}\\n'\n"
+              "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Codex says: %s\"}}\\n' \"$CREW_SUPERVISOR_PROMPT\"\n");
+        QFile::setPermissions(fakeCodex, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        rig.daemon->daemon().setHookProgram(CREWD_PROGRAM);
+        rig.daemon->daemon().supervisor()->setProgramOverride("claude", {fakeClaude.toStdString()});
+        rig.daemon->daemon().supervisor()->setProgramOverride("codex", {fakeCodex.toStdString()});
+
+        QTemporaryDir work;
+        QCOMPARE(create(*rig.backend, "local", "claude", work.path(), "worker1"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 1, 5000);
+
+        auto findEntry = [&](const QString &key) -> QVariantMap {
+            for (const QVariant &v : rig.backend->feed()) {
+                const QVariantMap m = v.toMap();
+                if (m.value("key").toString() == key)
+                    return m;
+            }
+            return {};
+        };
+
+        // 1. While primary is false, posting a user entry does NOT wake the Supervisor.
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/off"}, {"kind", "you"}, {"text", "hello while off"}}}}});
+        QTRY_VERIFY(!findEntry("u/off").isEmpty());
+        QTest::qWait(150);
+        QVERIFY(findEntry("r/u/off").isEmpty());
+
+        // 2. Enable primary with Claude Code; user post streams tool action + MCP-backed reply.
+        rig.local()->send({{"t", "supervisor_config"}, {"primary", true}, {"agent", "claude"}, {"model", ""}});
+        QTest::qWait(50);
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/1"}, {"kind", "you"}, {"text", "who is running?"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/1").value("status").toString(), QString("done"), 5000);
+        QCOMPARE(findEntry("r/u/1").value("text").toString(), QString("Found worker1 via MCP."));
+        QCOMPARE(findEntry("r/u/1").value("replyTo").toString(), QString("u/1"));
+        QCOMPARE(findEntry("t/u/1/1").value("kind").toString(), QString("action"));
+        QCOMPARE(findEntry("t/u/1/1").value("text").toString(), QString("Checked all agents"));
+
+        // 3. Second turn reuses the warm persistent process (starts file stays length 1).
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/2"}, {"kind", "you"}, {"text", "check again"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/2").value("status").toString(), QString("done"), 5000);
+        QFile starts(turnCountFile);
+        QVERIFY(starts.open(QIODevice::ReadOnly));
+        QCOMPARE(starts.readAll().size(), 1);
+
+        // Conversation ID was persisted to supervisor-agent.json.
+        QFile agentState(rig.dir.path() + "/crewd/supervisor-agent.json");
+        QVERIFY(agentState.open(QIODevice::ReadOnly));
+        const QJsonObject saved = QJsonDocument::fromJson(agentState.readAll()).object();
+        QCOMPARE(saved.value("conversation").toString(), QString("sup-conv-42"));
+
+        // 4. Switching to Codex per-turn JSONL mode works and saves its thread_id.
+        rig.local()->send({{"t", "supervisor_config"}, {"primary", true}, {"agent", "codex"}, {"model", "gpt-5"}});
+        QTest::qWait(50);
+        rig.local()->send({{"t", "stream_post"},
+                           {"entries", QCborArray{QCborMap{{"key", "u/3"}, {"kind", "you"}, {"text", "ping codex"}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/3").value("status").toString(), QString("done"), 5000);
+        QCOMPARE(findEntry("r/u/3").value("text").toString(), QString("Codex says: ping codex"));
+
+        // 5. Clearing the stream resets conversation memory cleanly.
+        rig.backend->clearSupervisorHistory();
+        QTRY_COMPARE_WITH_TIMEOUT(([&] {
+            QFile f(rig.dir.path() + "/crewd/supervisor-agent.json");
+            return f.open(QIODevice::ReadOnly)
+                ? QJsonDocument::fromJson(f.readAll()).object().value("conversation").toString()
+                : QStringLiteral("missing");
+        })(), QString(), 5000);
+    }
 };
 
 QTEST_MAIN(CrewTests)

@@ -41,6 +41,7 @@ set(crewd_sources
   crewd/loop.cpp crewd/loop.h
   crewd/mcp.cpp crewd/mcp.h
   crewd/messages.cpp crewd/stream.cpp
+  crewd/supervisor_agent.cpp crewd/supervisor_agent.h
   crewd/observer.cpp crewd/observer.h
   crewd/protocol.h
   crewd/rows.cpp crewd/rows.h

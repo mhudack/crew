@@ -1,0 +1,861 @@
+#include "supervisor_agent.h"
+#include "system.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace crewd {
+namespace {
+
+constexpr int turnTimeoutMs = 180 * 1000;
+
+bool validAgent(const std::string &agent) {
+    return agent == "claude" || agent == "codex" || agent == "agy";
+}
+
+std::string cliDisplayName(const std::string &agent) {
+    if (agent == "claude")
+        return "Claude Code";
+    if (agent == "codex")
+        return "Codex";
+    if (agent == "agy")
+        return "Antigravity";
+    return agent;
+}
+
+void setNonblockingFd(int fd) {
+    if (fd < 0)
+        return;
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+std::string summarizeToolUse(const std::string &rawName, const Value &input) {
+    std::string name = rawName;
+    if (const size_t pos = name.rfind("__"); pos != std::string::npos)
+        name = name.substr(pos + 2);
+    const std::string agent = trimmed(input["agent"].toString());
+    const std::string computer = trimmed(input["computer"].toString());
+    const auto where = [&]() -> std::string {
+        if (!agent.empty() && !computer.empty())
+            return agent + " on " + computer;
+        if (!agent.empty())
+            return agent;
+        if (!computer.empty())
+            return computer;
+        return {};
+    };
+    if (name == "list_agents")
+        return computer.empty() ? "Checked all agents" : "Checked agents on " + computer;
+    if (name == "read_screen")
+        return "Read screen of " + (where().empty() ? "agent" : where());
+    if (name == "send_message")
+        return "Sent message to " + (where().empty() ? "agent" : where());
+    if (name == "answer_question")
+        return "Answered prompt for " + (where().empty() ? "agent" : where());
+    if (name == "start_agent") {
+        const std::string label = trimmed(input["name"].toString()).empty()
+            ? trimmed(input["agent_type"].toString())
+            : trimmed(input["name"].toString());
+        return "Started " + (label.empty() ? "agent" : label)
+            + (computer.empty() ? std::string() : " on " + computer);
+    }
+    if (name == "close_agent")
+        return "Requested closing " + (where().empty() ? "agent" : where());
+    if (name == "restart_agent")
+        return "Requested restarting " + (where().empty() ? "agent" : where());
+    if (name == "rename_agent")
+        return "Renamed " + (where().empty() ? "agent" : where()) + " to " + trimmed(input["name"].toString());
+    if (name == "get_config")
+        return "Checked Crew settings";
+    if (name == "set_config")
+        return "Updated setting " + trimmed(input["key"].toString());
+    return "Used " + name;
+}
+
+std::string extractTextBlocks(const Value &content) {
+    if (content.isString())
+        return content.toString();
+    std::string out;
+    for (const Value &block : content.list()) {
+        if (!block.isMap())
+            continue;
+        const std::string type = block["type"].toString();
+        if (type == "text" || type == "output_text") {
+            const std::string t = block["text"].toString();
+            if (!t.empty()) {
+                if (!out.empty() && out.back() != '\n')
+                    out += "\n";
+                out += t;
+            }
+        }
+    }
+    return out;
+}
+
+std::string lastNonEmptyLine(const std::string &text) {
+    size_t end = text.size();
+    while (end > 0) {
+        size_t start = text.rfind('\n', end - 1);
+        const std::string line = trimmed(text.substr(start == std::string::npos ? 0 : start + 1,
+                                                     start == std::string::npos ? end : end - start - 1));
+        if (!line.empty())
+            return line.size() > 240 ? line.substr(0, 239) + "\xe2\x80\xa6" : line;
+        if (start == std::string::npos)
+            break;
+        end = start;
+    }
+    return {};
+}
+
+} // namespace
+
+SupervisorAgent::SupervisorAgent(const std::string &stateDirectory,
+                                 const std::string &socketPath,
+                                 const std::string &crewdProgram,
+                                 const std::string &hostName,
+                                 PostFn postToStream,
+                                 StatusFn onStatusChanged)
+    : m_stateDirectory(stateDirectory),
+      m_stateFile(stateDirectory + "/supervisor-agent.json"),
+      m_mcpConfigFile(stateDirectory + "/supervisor-mcp.json"),
+      m_agySettingsFile(stateDirectory + "/supervisor-agy-settings.json"),
+      m_workDir(stateDirectory + "/supervisor-work"),
+      m_socketPath(socketPath),
+      m_crewdProgram(crewdProgram),
+      m_hostName(hostName),
+      m_post(std::move(postToStream)),
+      m_onStatus(std::move(onStatusChanged)) {
+    m_turnTimeout.setSingleShot(true);
+    m_turnTimeout.setInterval(turnTimeoutMs);
+    m_turnTimeout.setCallback([this, alive = std::weak_ptr<bool>(m_alive)] {
+        if (alive.expired() || !m_hasActiveTurn)
+            return;
+        cleanupProcess();
+        finishActiveTurn("The Supervisor timed out waiting for " + cliDisplayName(m_config.agent) + ".", "error");
+    });
+
+    // Honor test/debug overrides from environment.
+    for (const char *agent : {"claude", "agy", "codex"}) {
+        std::string key = std::string("CREW_SUPERVISOR_PROGRAM_") + agent;
+        for (char &c : key)
+            c = char(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+        if (const std::string script = env(key.c_str()); !script.empty())
+            m_programOverrides[agent] = {"/bin/sh", "-c", script};
+    }
+    if (const std::string generic = env("CREW_SUPERVISOR_PROGRAM"); !generic.empty()) {
+        for (const char *agent : {"claude", "agy", "codex"}) {
+            if (!m_programOverrides.count(agent))
+                m_programOverrides[agent] = {"/bin/sh", "-c", generic};
+        }
+    }
+
+    loadState();
+    if (m_config.primary)
+        m_state = "idle";
+}
+
+SupervisorAgent::~SupervisorAgent() {
+    stop();
+}
+
+void SupervisorAgent::setProgramOverride(const std::string &agent, const std::vector<std::string> &command) {
+    if (command.empty())
+        m_programOverrides.erase(agent);
+    else
+        m_programOverrides[agent] = command;
+}
+
+void SupervisorAgent::loadState() {
+    std::string contents;
+    if (!readFile(m_stateFile, &contents))
+        return;
+    const Value saved = Value::fromJson(contents);
+    if (!saved.isMap())
+        return;
+    m_config.primary = saved["primary"].toBool();
+    const std::string agent = trimmed(saved["agent"].toString());
+    if (validAgent(agent))
+        m_config.agent = agent;
+    m_config.model = trimmed(saved["model"].toString());
+    m_conversationId = trimmed(saved["conversation"].toString());
+}
+
+void SupervisorAgent::saveState() {
+    makePath(parentPath(m_stateFile));
+    writeFileAtomically(m_stateFile,
+                        Value::map({{"primary", m_config.primary},
+                                    {"agent", m_config.agent},
+                                    {"model", m_config.model},
+                                    {"conversation", m_conversationId}})
+                            .toJson());
+}
+
+Value SupervisorAgent::status() const {
+    return Value::map({{"active", m_config.primary},
+                       {"state", m_state},
+                       {"agent", m_config.agent},
+                       {"model", m_config.model},
+                       {"error", m_error}});
+}
+
+void SupervisorAgent::setState(const std::string &state, const std::string &error) {
+    if (m_state == state && m_error == error)
+        return;
+    m_state = state;
+    m_error = error;
+    if (m_onStatus)
+        m_onStatus(status());
+}
+
+void SupervisorAgent::configure(const Config &next) {
+    Config normalized = next;
+    if (!validAgent(normalized.agent))
+        normalized.agent = "claude";
+    normalized.model = trimmed(normalized.model);
+
+    const bool primaryChanged = normalized.primary != m_config.primary;
+    const bool agentChanged = normalized.agent != m_config.agent;
+    const bool modelChanged = normalized.model != m_config.model;
+    if (!primaryChanged && !agentChanged && !modelChanged)
+        return;
+
+    m_config = normalized;
+    if (agentChanged)
+        m_conversationId.clear();
+
+    if (!m_config.primary) {
+        m_queue.clear();
+        m_hasActiveTurn = false;
+        cleanupProcess();
+        saveState();
+        setState("off");
+        return;
+    }
+
+    if (agentChanged || modelChanged) {
+        cleanupProcess();
+        if (m_hasActiveTurn) {
+            m_queue.push_front(m_activeTurn);
+            m_hasActiveTurn = false;
+        }
+    }
+    saveState();
+    setState(m_hasActiveTurn ? "thinking" : "idle");
+    if (m_onStatus)
+        m_onStatus(status());
+    pumpQueue();
+}
+
+void SupervisorAgent::resetConversation() {
+    m_queue.clear();
+    m_hasActiveTurn = false;
+    m_activeReplyText.clear();
+    m_activeReplyRank = 0;
+    m_activeActionSeq = 0;
+    m_activeReplyPosted = false;
+    m_conversationId.clear();
+    cleanupProcess();
+    saveState();
+    setState(m_config.primary ? "idle" : "off");
+}
+
+void SupervisorAgent::stop() {
+    m_queue.clear();
+    m_hasActiveTurn = false;
+    cleanupProcess();
+}
+
+void SupervisorAgent::onUserPost(const std::string &turnKey, const std::string &text, int64_t at) {
+    if (!m_config.primary)
+        return;
+    const std::string clean = trimmed(text);
+    if (turnKey.empty() || clean.empty())
+        return;
+    if (m_hasActiveTurn && m_activeTurn.key == turnKey)
+        return;
+    for (const Turn &q : m_queue)
+        if (q.key == turnKey)
+            return;
+    m_queue.push_back(Turn{turnKey, clean, at ? at : nowMs()});
+    pumpQueue();
+}
+
+void SupervisorAgent::pumpQueue() {
+    if (!m_config.primary || m_hasActiveTurn || m_queue.empty())
+        return;
+    Turn next = std::move(m_queue.front());
+    m_queue.pop_front();
+    startTurn(next);
+}
+
+void SupervisorAgent::startTurn(const Turn &turn) {
+    m_hasActiveTurn = true;
+    m_activeTurn = turn;
+    m_activeReplyText.clear();
+    m_activeReplyRank = 0;
+    m_activeActionSeq = 0;
+    m_activeReplyPosted = false;
+    m_stderrBuf.clear();
+    setState("thinking");
+
+    writeMcpConfigs();
+    m_persistent = (m_config.agent == "claude" || m_config.agent == "agy");
+
+    std::string error;
+    if (m_persistent) {
+        if (!ensureProcess(&error)) {
+            finishActiveTurn(error, "error");
+            return;
+        }
+        Value msg = Value::map({{"type", "user"},
+                                {"message", Value::map({{"role", "user"}, {"content", turn.text}})}});
+        m_stdinBuf += msg.toCompactJson();
+        m_stdinBuf.push_back('\n');
+        onStdinWritable();
+    } else {
+        cleanupProcess();
+        const std::vector<std::string> argv = buildArgv(&turn);
+        if (argv.empty()) {
+            finishActiveTurn(cliDisplayName(m_config.agent) + " (`" + m_config.agent + "`) isn't installed on "
+                                 + m_hostName + ". Install it or pick another CLI in Settings → Supervisor.",
+                             "error");
+            return;
+        }
+        if (!spawnProcess(argv, &error)) {
+            finishActiveTurn(error, "error");
+            return;
+        }
+        // Single-shot process doesn't need stdin open.
+        if (m_stdinFd >= 0) {
+            Loop::instance().unwatch(m_stdinWatch);
+            m_stdinWatch = 0;
+            ::close(m_stdinFd);
+            m_stdinFd = -1;
+        }
+    }
+
+    m_turnTimeout.start();
+}
+
+void SupervisorAgent::writeMcpConfigs() {
+    makePath(m_stateDirectory);
+    makePath(m_workDir);
+    const std::string crewdCmd = m_crewdProgram.empty() ? "crewd" : m_crewdProgram;
+    Value server = Value::map({{"command", crewdCmd},
+                               {"args", Value::strings({"--mcp", "--socket", m_socketPath})}});
+    Value mcpRoot = Value::map({{"mcpServers", Value::map({{"crew", server}})}});
+    writeFileAtomically(m_mcpConfigFile, mcpRoot.toJson());
+    // Same mcpServers structure works for Antigravity `--settings`.
+    writeFileAtomically(m_agySettingsFile, mcpRoot.toJson());
+}
+
+std::string SupervisorAgent::resolveExecutable(const std::string &cli) const {
+    if (const std::string found = findExecutable(cli); !found.empty())
+        return found;
+    const std::string home = homePath();
+    for (const std::string &dir : {home + "/.local/bin", home + "/.npm-global/bin", home + "/.cargo/bin",
+                                   std::string("/opt/homebrew/bin"), std::string("/usr/local/bin")}) {
+        const std::string candidate = dir + "/" + cli;
+        if (::access(candidate.c_str(), X_OK) == 0)
+            return candidate;
+    }
+    return {};
+}
+
+std::string SupervisorAgent::systemPrompt() const {
+    return "You are Crew's Supervisor, orchestrating the user's coding agents across their computers. "
+           "Use your `crew` MCP tools (`list_agents`, `read_screen`, `send_message`, `answer_question`, "
+           "`start_agent`, `close_agent`, `restart_agent`, `rename_agent`, `get_config`, `set_config`) "
+           "to inspect and control agents. Keep replies concise, direct, and grounded in tool output so "
+           "they read cleanly in the stream and sound natural when spoken aloud. If a tool returns "
+           "`status: \"approval\"`, tell the user clearly that a confirmation card is waiting for them "
+           "instead of claiming the action already ran.";
+}
+
+std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) const {
+    if (const auto it = m_programOverrides.find(m_config.agent); it != m_programOverrides.end()) {
+        std::vector<std::string> argv = it->second;
+        return argv;
+    }
+
+    const std::string exe = resolveExecutable(m_config.agent);
+    if (exe.empty())
+        return {};
+
+    if (m_config.agent == "claude") {
+        std::vector<std::string> argv = {
+            exe,
+            "--print",
+            "--verbose",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--mcp-config", m_mcpConfigFile,
+            "--strict-mcp-config",
+            "--tools", "",
+            "--permission-mode", "bypassPermissions",
+            "--allow-dangerously-skip-permissions",
+            "--system-prompt", systemPrompt(),
+        };
+        if (!m_config.model.empty()) {
+            argv.push_back("--model");
+            argv.push_back(m_config.model);
+        }
+        if (!m_conversationId.empty()) {
+            argv.push_back("--resume");
+            argv.push_back(m_conversationId);
+        }
+        return argv;
+    }
+
+    if (m_config.agent == "agy") {
+        std::vector<std::string> argv = {
+            exe,
+            "--print",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--settings", m_agySettingsFile,
+        };
+        if (!m_config.model.empty()) {
+            argv.push_back("--model");
+            argv.push_back(m_config.model);
+        }
+        if (!m_conversationId.empty()) {
+            argv.push_back("--resume");
+            argv.push_back(m_conversationId);
+        }
+        return argv;
+    }
+
+    // Codex per-turn JSONL mode.
+    std::vector<std::string> argv = {
+        exe,
+        "exec",
+        "--json",
+        "--sandbox", "read-only",
+        "--skip-git-repo-check",
+        "-c", "mcp_servers.crew.command=\"" + (m_crewdProgram.empty() ? std::string("crewd") : m_crewdProgram) + "\"",
+        "-c", "mcp_servers.crew.args=[\"--mcp\",\"--socket\",\"" + m_socketPath + "\"]",
+    };
+    if (!m_config.model.empty()) {
+        argv.push_back("-m");
+        argv.push_back(m_config.model);
+    }
+    if (!m_conversationId.empty()) {
+        argv.push_back("resume");
+        argv.push_back(m_conversationId);
+    }
+    if (singleShotTurn) {
+        const std::string prompt = m_conversationId.empty()
+            ? systemPrompt() + "\n\nUser: " + singleShotTurn->text
+            : singleShotTurn->text;
+        argv.push_back(prompt);
+    }
+    return argv;
+}
+
+bool SupervisorAgent::ensureProcess(std::string *error) {
+    if (m_pid > 0 && m_stdinFd >= 0 && m_stdoutFd >= 0)
+        return true;
+    cleanupProcess();
+    const std::vector<std::string> argv = buildArgv(nullptr);
+    if (argv.empty()) {
+        if (error) {
+            *error = cliDisplayName(m_config.agent) + " (`" + m_config.agent + "`) isn't installed on " + m_hostName
+                + ". Install it or pick another CLI in Settings → Supervisor.";
+        }
+        return false;
+    }
+    return spawnProcess(argv, error);
+}
+
+bool SupervisorAgent::spawnProcess(const std::vector<std::string> &argv, std::string *error) {
+    int inPipe[2] = {-1, -1};
+    int outPipe[2] = {-1, -1};
+    int errPipe[2] = {-1, -1};
+    if (::pipe(inPipe) != 0 || ::pipe(outPipe) != 0 || ::pipe(errPipe) != 0) {
+        if (error)
+            *error = std::string("Couldn't create pipes: ") + std::strerror(errno);
+        for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1], errPipe[0], errPipe[1]})
+            if (fd >= 0)
+                ::close(fd);
+        return false;
+    }
+
+    const pid_t child = ::fork();
+    if (child < 0) {
+        if (error)
+            *error = std::string("Couldn't start Supervisor process: ") + std::strerror(errno);
+        for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1], errPipe[0], errPipe[1]})
+            ::close(fd);
+        return false;
+    }
+    if (child == 0) {
+        ::dup2(inPipe[0], STDIN_FILENO);
+        ::dup2(outPipe[1], STDOUT_FILENO);
+        ::dup2(errPipe[1], STDERR_FILENO);
+        for (int fd : {inPipe[0], inPipe[1], outPipe[0], outPipe[1], errPipe[0], errPipe[1]})
+            ::close(fd);
+        if (::chdir(m_workDir.c_str()) != 0)
+            (void)::chdir(homePath().c_str());
+        ::setenv("CREW_SOCKET", m_socketPath.c_str(), 1);
+        ::setenv("CREW_MCP_CONFIG", m_mcpConfigFile.c_str(), 1);
+        ::setenv("CREW_SUPERVISOR_AGENT", m_config.agent.c_str(), 1);
+        ::setenv("CREW_SUPERVISOR_MODEL", m_config.model.c_str(), 1);
+        ::setenv("CREW_SUPERVISOR_CONVERSATION", m_conversationId.c_str(), 1);
+        if (m_hasActiveTurn)
+            ::setenv("CREW_SUPERVISOR_PROMPT", m_activeTurn.text.c_str(), 1);
+        std::vector<char *> cargs;
+        cargs.reserve(argv.size() + 1);
+        for (const std::string &a : argv)
+            cargs.push_back(const_cast<char *>(a.c_str()));
+        cargs.push_back(nullptr);
+        ::execvp(cargs[0], cargs.data());
+        std::fprintf(stderr, "exec %s: %s\n", cargs[0], std::strerror(errno));
+        _exit(127);
+    }
+
+    ::close(inPipe[0]);
+    ::close(outPipe[1]);
+    ::close(errPipe[1]);
+    m_pid = child;
+    m_stdinFd = inPipe[1];
+    m_stdoutFd = outPipe[0];
+    m_stderrFd = errPipe[0];
+    setNonblockingFd(m_stdinFd);
+    setNonblockingFd(m_stdoutFd);
+    setNonblockingFd(m_stderrFd);
+    m_stdinBuf.clear();
+    m_stdoutBuf.clear();
+
+    m_stdinWatch = Loop::instance().watch(m_stdinFd, {}, [this] { onStdinWritable(); });
+    Loop::instance().setReadable(m_stdinWatch, false);
+    Loop::instance().setWritable(m_stdinWatch, false);
+    m_stdoutWatch = Loop::instance().watch(m_stdoutFd, [this] { onStdoutReadable(); });
+    m_stderrWatch = Loop::instance().watch(m_stderrFd, [this] { onStderrReadable(); });
+    return true;
+}
+
+void SupervisorAgent::onStdinWritable() {
+    if (m_stdinFd < 0)
+        return;
+    while (!m_stdinBuf.empty()) {
+        const ssize_t n = ::write(m_stdinFd, m_stdinBuf.data(), m_stdinBuf.size());
+        if (n > 0) {
+            m_stdinBuf.erase(0, size_t(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        break;
+    }
+    if (m_stdinWatch)
+        Loop::instance().setWritable(m_stdinWatch, !m_stdinBuf.empty());
+}
+
+void SupervisorAgent::onStderrReadable() {
+    if (m_stderrFd < 0)
+        return;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(m_stderrFd, buf, sizeof buf);
+        if (n > 0) {
+            m_stderrBuf.append(buf, size_t(n));
+            if (m_stderrBuf.size() > 8192)
+                m_stderrBuf.erase(0, m_stderrBuf.size() - 8192);
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        Loop::instance().unwatch(m_stderrWatch);
+        m_stderrWatch = 0;
+        ::close(m_stderrFd);
+        m_stderrFd = -1;
+        break;
+    }
+}
+
+void SupervisorAgent::onStdoutReadable() {
+    if (m_stdoutFd < 0)
+        return;
+    bool eof = false;
+    char buf[16384];
+    for (;;) {
+        const ssize_t n = ::read(m_stdoutFd, buf, sizeof buf);
+        if (n > 0) {
+            m_stdoutBuf.append(buf, size_t(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        eof = true;
+        break;
+    }
+    size_t pos = 0;
+    for (;;) {
+        const size_t nl = m_stdoutBuf.find('\n', pos);
+        if (nl == std::string::npos)
+            break;
+        std::string line = m_stdoutBuf.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        pos = nl + 1;
+        if (!trimmed(line).empty())
+            handleOutputLine(line);
+    }
+    if (pos > 0)
+        m_stdoutBuf.erase(0, pos);
+    if (eof) {
+        if (!trimmed(m_stdoutBuf).empty()) {
+            handleOutputLine(trimmed(m_stdoutBuf));
+            m_stdoutBuf.clear();
+        }
+        handleChildExited();
+    }
+}
+
+void SupervisorAgent::handleOutputLine(const std::string &line) {
+    bool ok = false;
+    const Value ev = Value::fromJson(line, &ok);
+    if (!ok || !ev.isMap())
+        return;
+    if (m_config.agent == "codex")
+        handleCodexEvent(ev);
+    else
+        handleClaudeAgyEvent(ev);
+}
+
+void SupervisorAgent::handleClaudeAgyEvent(const Value &ev) {
+    const std::string sid = trimmed(ev["session_id"].toString().empty()
+                                        ? ev["conversation_id"].toString()
+                                        : ev["session_id"].toString());
+    if (!sid.empty() && sid != m_conversationId) {
+        m_conversationId = sid;
+        saveState();
+    }
+
+    if (!m_hasActiveTurn)
+        return;
+
+    const std::string type = ev["type"].toString();
+    if (type == "stream_event") {
+        const Value &inner = ev["event"];
+        if (inner["type"].toString() == "content_block_delta" && inner["delta"]["type"].toString() == "text_delta") {
+            const std::string chunk = inner["delta"]["text"].toString();
+            if (!chunk.empty()) {
+                m_activeReplyText += chunk;
+                emitReplyUpdate(m_activeReplyText, "streaming");
+            }
+        }
+        return;
+    }
+
+    if (type == "assistant") {
+        const Value &content = ev["message"]["content"];
+        for (const Value &block : content.list()) {
+            if (!block.isMap())
+                continue;
+            const std::string btype = block["type"].toString();
+            if (btype == "tool_use")
+                emitAction(summarizeToolUse(block["name"].toString(), block["input"]));
+        }
+        const std::string text = extractTextBlocks(content);
+        if (!text.empty()) {
+            m_activeReplyText = text;
+            emitReplyUpdate(m_activeReplyText, "streaming");
+        }
+        return;
+    }
+
+    if (type == "result") {
+        const bool isError = ev["is_error"].toBool() || ev["subtype"].toString() == "error_during_execution";
+        std::string finalText = trimmed(ev["result"].toString());
+        if (finalText.empty())
+            finalText = trimmed(m_activeReplyText);
+        if (finalText.empty())
+            finalText = isError ? "The Supervisor ran into an error." : "Done.";
+        finishActiveTurn(finalText, isError ? "error" : "done");
+    }
+}
+
+void SupervisorAgent::handleCodexEvent(const Value &ev) {
+    const std::string type = ev["type"].toString();
+    if (type == "thread.started") {
+        const std::string tid = trimmed(ev["thread_id"].toString());
+        if (!tid.empty() && tid != m_conversationId) {
+            m_conversationId = tid;
+            saveState();
+        }
+        return;
+    }
+    if (!m_hasActiveTurn)
+        return;
+    if (type == "item.started" || type == "item.completed") {
+        const Value &item = ev["item"];
+        const std::string itemType = item["type"].toString();
+        if (itemType == "mcp_tool_call" && type == "item.started") {
+            emitAction(summarizeToolUse(item["tool"].toString(), item["arguments"]));
+        } else if ((itemType == "agent_message" || itemType == "message") && type == "item.completed") {
+            const std::string text = trimmed(item["text"].toString().empty()
+                                                 ? extractTextBlocks(item["content"])
+                                                 : item["text"].toString());
+            if (!text.empty()) {
+                m_activeReplyText = text;
+                emitReplyUpdate(m_activeReplyText, "streaming");
+            }
+        }
+    } else if (type == "error") {
+        const std::string msg = trimmed(ev["message"].toString());
+        if (!msg.empty())
+            finishActiveTurn(msg, "error");
+    }
+}
+
+void SupervisorAgent::handleChildExited() {
+    int exitCode = 0;
+    if (m_pid > 0) {
+        int status = 0;
+        if (::waitpid(m_pid, &status, WNOHANG) > 0) {
+            if (WIFEXITED(status))
+                exitCode = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status))
+                exitCode = 128 + WTERMSIG(status);
+        } else {
+            ::waitpid(m_pid, &status, 0);
+            if (WIFEXITED(status))
+                exitCode = WEXITSTATUS(status);
+        }
+        m_pid = -1;
+    }
+    cleanupProcess();
+
+    if (!m_hasActiveTurn)
+        return;
+
+    const std::string reply = trimmed(m_activeReplyText);
+    if (!m_persistent && exitCode == 0 && !reply.empty()) {
+        finishActiveTurn(reply, "done");
+        return;
+    }
+    const std::string errLine = lastNonEmptyLine(m_stderrBuf);
+    std::string msg = cliDisplayName(m_config.agent) + " exited";
+    if (exitCode != 0)
+        msg += " (code " + std::to_string(exitCode) + ")";
+    if (!errLine.empty())
+        msg += ": " + errLine;
+    else
+        msg += ". Make sure `" + m_config.agent + "` is installed and signed in on " + m_hostName + ".";
+    finishActiveTurn(msg, "error");
+}
+
+void SupervisorAgent::cleanupProcess() {
+    m_turnTimeout.stop();
+    if (m_stdinWatch) {
+        Loop::instance().unwatch(m_stdinWatch);
+        m_stdinWatch = 0;
+    }
+    if (m_stdoutWatch) {
+        Loop::instance().unwatch(m_stdoutWatch);
+        m_stdoutWatch = 0;
+    }
+    if (m_stderrWatch) {
+        Loop::instance().unwatch(m_stderrWatch);
+        m_stderrWatch = 0;
+    }
+    if (m_stdinFd >= 0) {
+        ::close(m_stdinFd);
+        m_stdinFd = -1;
+    }
+    if (m_stdoutFd >= 0) {
+        ::close(m_stdoutFd);
+        m_stdoutFd = -1;
+    }
+    if (m_stderrFd >= 0) {
+        ::close(m_stderrFd);
+        m_stderrFd = -1;
+    }
+    if (m_pid > 0) {
+        ::kill(m_pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 20; ++i) {
+            if (::waitpid(m_pid, &status, WNOHANG) > 0) {
+                m_pid = -1;
+                break;
+            }
+            ::usleep(10 * 1000);
+        }
+        if (m_pid > 0) {
+            ::kill(m_pid, SIGKILL);
+            ::waitpid(m_pid, &status, 0);
+            m_pid = -1;
+        }
+    }
+    m_stdinBuf.clear();
+    m_stdoutBuf.clear();
+}
+
+void SupervisorAgent::emitReplyUpdate(const std::string &text, const std::string &status) {
+    if (!m_post || !m_hasActiveTurn)
+        return;
+    ++m_activeReplyRank;
+    m_activeReplyPosted = true;
+    Value entry = Value::map({{"key", "r/" + m_activeTurn.key},
+                              {"kind", "crew"},
+                              {"replyTo", m_activeTurn.key},
+                              {"text", text},
+                              {"status", status},
+                              {"rank", m_activeReplyRank},
+                              {"at", nowMs()}});
+    Value batch = Value::array();
+    batch.append(entry);
+    m_post(batch);
+}
+
+void SupervisorAgent::emitAction(const std::string &summary) {
+    if (!m_post || !m_hasActiveTurn || trimmed(summary).empty())
+        return;
+    ++m_activeActionSeq;
+    Value entry = Value::map({{"key", "t/" + m_activeTurn.key + "/" + std::to_string(m_activeActionSeq)},
+                              {"kind", "action"},
+                              {"replyTo", m_activeTurn.key},
+                              {"text", summary},
+                              {"at", nowMs()}});
+    Value batch = Value::array();
+    batch.append(entry);
+    m_post(batch);
+}
+
+void SupervisorAgent::finishActiveTurn(const std::string &finalText, const std::string &status) {
+    m_turnTimeout.stop();
+    if (!m_hasActiveTurn)
+        return;
+    emitReplyUpdate(finalText, status);
+    m_hasActiveTurn = false;
+    m_activeReplyText.clear();
+    if (status == "error")
+        setState("error", finalText);
+    else
+        setState(m_config.primary ? "idle" : "off");
+    if (!m_queue.empty()) {
+        Loop::instance().post([this, alive = std::weak_ptr<bool>(m_alive)] {
+            if (!alive.expired())
+                pumpQueue();
+        });
+    }
+}
+
+} // namespace crewd

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "loop.h"
+#include "supervisor_agent.h"
 #include "terminal.h"
 #include "value.h"
 
@@ -39,7 +40,12 @@ public:
 
     // crewd's own program, which Claude Code's hooks run as `crewd --hook`
     // to say what the agent is doing. Without it, they aren't set up.
-    void setHookProgram(const std::string &path) { m_hookProgram = path; }
+    void setHookProgram(const std::string &path) {
+        m_hookProgram = path;
+        if (m_supervisor)
+            m_supervisor->setCrewdProgram(path);
+    }
+    SupervisorAgent *supervisor() const { return m_supervisor.get(); }
 
     // What windows are told about an agent.
     Value meta(const Terminal *terminal) const;
@@ -184,6 +190,7 @@ private:
     void postToStream(Client *client, const Value &entries);
     void clearStream();
     void broadcastStream(const Value &entries, bool reset);
+    void broadcastSupervisorStatus();
     void loadStream();
     void saveStream();
     void handleConfigRequest(Client *client, const Value &message);
@@ -235,6 +242,7 @@ private:
     std::string m_streamFile;
     std::vector<Value> m_stream;
     Timer m_saveStream;
+    std::unique_ptr<SupervisorAgent> m_supervisor;
     std::map<int64_t, PendingRelay> m_pendingSends;
     std::map<int64_t, PendingActionRelay> m_pendingActionRelays;
     // When each sender's recent messages were sent, for the loop guard.

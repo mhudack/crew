@@ -199,7 +199,8 @@ Value buildEventFrame(const std::string &eventType, const std::string &scope, co
 Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
                std::map<std::string, Strings> programs)
     : m_stateDirectory(stateDirectory), m_stateFile(stateDirectory + "/sessions.json"),
-      m_idFile(stateDirectory + "/id"), m_streamFile(stateDirectory + "/supervisor-stream.json"), m_socketPath(socketPath),
+      m_idFile(stateDirectory + "/id"), m_socketPath(socketPath),
+      m_streamFile(stateDirectory + "/supervisor-stream.json"),
       m_programs(std::move(programs)) {
     // Saving waits for a quiet moment, so dragging through a rename or a
     // reorder writes the file once.
@@ -234,9 +235,15 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     loadId();
     load();
     loadStream();
+    m_supervisor = std::make_unique<SupervisorAgent>(
+        m_stateDirectory, m_socketPath, m_hookProgram, hostName(),
+        [this](const Value &entries) { postToStream(nullptr, entries); },
+        [this](const Value &) { broadcastSupervisorStatus(); });
 }
 
 Daemon::~Daemon() {
+    if (m_supervisor)
+        m_supervisor->stop();
     if (m_saveLater.active())
         save();
     if (m_saveStream.active())
@@ -603,6 +610,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"messages", true},
                                  {"actions", true},
                                  {"stream", true},
+                                 {"supervisor", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -610,6 +618,11 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
         if (client->handlesStream)
             send(client, Value::map({{"t", "stream"}, {"list", Value::array(m_stream)}, {"reset", true}}));
+        if (m_supervisor) {
+            Value st = m_supervisor->status();
+            st.insert("t", "supervisor_status");
+            send(client, st);
+        }
         if (client->handlesFleet && hasEventSubscribers() && !m_fleetProvider)
             syncFleetWatch();
         return;
@@ -681,6 +694,19 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (type == "stream_clear") {
         clearStream();
+        return;
+    }
+    if (type == "supervisor_config") {
+        if (m_supervisor) {
+            SupervisorAgent::Config cfg = m_supervisor->config();
+            if (message.contains("primary"))
+                cfg.primary = message["primary"].toBool();
+            if (message.contains("agent"))
+                cfg.agent = message["agent"].toString();
+            if (message.contains("model"))
+                cfg.model = message["model"].toString();
+            m_supervisor->configure(cfg);
+        }
         return;
     }
     if (type == "approve_message") {
@@ -1590,6 +1616,8 @@ void Daemon::move(Terminal *terminal, int to) {
 }
 
 void Daemon::stopAll() {
+    if (m_supervisor)
+        m_supervisor->stop();
     for (Terminal *terminal : m_terminals)
         terminal->stop();
 }

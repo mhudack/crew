@@ -64,6 +64,12 @@ void Daemon::postToStream(Client *client, const Value &entries) {
         return;
     broadcastStream(changed, false);
     m_saveStream.start();
+    if (m_supervisor && client) {
+        for (const Value &entry : changed.list()) {
+            if (entry["kind"].toString() == "you" && !entry["replay"].toBool())
+                m_supervisor->onUserPost(entry["key"].toString(), entry["text"].toString(), entry["at"].toInt());
+        }
+    }
 }
 
 void Daemon::clearStream() {
@@ -72,8 +78,18 @@ void Daemon::clearStream() {
         m_pendingActions.clear();
         saveLater();
     }
+    if (m_supervisor)
+        m_supervisor->resetConversation();
     broadcastStream(Value::array(), true);
     m_saveStream.start();
+}
+
+void Daemon::broadcastSupervisorStatus() {
+    if (!m_supervisor)
+        return;
+    Value msg = m_supervisor->status();
+    msg.insert("t", "supervisor_status");
+    broadcast(msg);
 }
 
 void Daemon::broadcastStream(const Value &entries, bool reset) {
