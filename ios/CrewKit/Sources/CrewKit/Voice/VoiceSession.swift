@@ -112,6 +112,15 @@ public final class VoiceSession {
     /// A line of the conversation is finished: for the Supervisor's stream.
     /// Crew's own notices stay here.
     public var onLine: ((VoiceLine) -> Void)?
+    /// Thin voice bridge: when set (and `useSupervisorBridge` returns true),
+    /// Gemini Live gets only a single `ask_supervisor` tool that forwards
+    /// spoken requests into the shared stream and speaks the Supervisor's reply.
+    public var onAskSupervisor: ((_ message: String, _ reply: @escaping (String) -> Void) -> Void)?
+    public var useSupervisorBridge: (() -> Bool)?
+
+    private var supervisorBridgeActive: Bool {
+        onAskSupervisor != nil && (useSupervisorBridge?() ?? true)
+    }
     /// 24 kHz mono s16le PCM to play, in order.
     public var onAudio: ((Data) -> Void)?
     /// The person talked over the supervisor: stop playing, and drop what's
@@ -276,18 +285,47 @@ public final class VoiceSession {
             onClose: { [weak self] code, reason in self?.onQueue { $0.closed(code: code, reason: reason, generation: current) } })
         usedHandle = handle != nil
         let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
-        var instruction = configuration.prompt + "\n\n" + tools.roster()
-            + "\n\nNote: The roster above is only the initial snapshot when this voice session started. Call list_agents for current agent states unless a recent [crew] update just told you."
-            + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
-        if handle == nil {
-            let recent = recentTranscriptContext()
-            if !recent.isEmpty {
-                instruction += "\n\nRecent conversation context:\n\(recent)"
+        let instruction: String
+        let declarations: JSON
+        if supervisorBridgeActive {
+            instruction = """
+            You are Crew's thin voice layer. You do NOT inspect or control agents yourself and must never guess \
+            agent status or claim an action succeeded on your own. Whenever the user asks about agents or asks \
+            to do anything, immediately call `ask_supervisor` with their full request, wait for its response, \
+            and speak the returned reply concisely and naturally.
+
+            Always speak \(language.name) (\(language.code)), and expect the person to speak it too.
+            """
+            declarations = [[
+                "name": "ask_supervisor",
+                "description": "Forward the user's question or instruction to Crew's Supervisor agent and return its reply.",
+                "parameters": [
+                    "type": "OBJECT",
+                    "properties": [
+                        "message": [
+                            "type": "STRING",
+                            "description": "The user's request or question for the Supervisor.",
+                        ],
+                    ],
+                    "required": ["message"],
+                ],
+            ]]
+        } else {
+            var full = configuration.prompt + "\n\n" + tools.roster()
+                + "\n\nNote: The roster above is only the initial snapshot when this voice session started. Call list_agents for current agent states unless a recent [crew] update just told you."
+                + "\n\nAlways speak \(language.name) (\(language.code)), and expect the person to speak it too."
+            if handle == nil {
+                let recent = recentTranscriptContext()
+                if !recent.isEmpty {
+                    full += "\n\nRecent conversation context:\n\(recent)"
+                }
             }
+            instruction = full
+            declarations = configuration.declarations ?? GeminiLive.toolDeclarations
         }
         send(GeminiLive.setup(instruction: instruction, voice: configuration.voice,
                               vocabulary: tools.vocabulary(), handle: handle,
-                              declarations: configuration.declarations ?? GeminiLive.toolDeclarations,
+                              declarations: declarations,
                               language: language.code))
     }
 
@@ -398,13 +436,17 @@ public final class VoiceSession {
             lastSupervisor = now()
             modelTurn = true
             awaitingReplySince = nil
-            append(.supervisor, text)
+            if !supervisorBridgeActive {
+                append(.supervisor, text)
+            }
             updateState()
         case .inputTranscription(let text):
             lastSpeech = now()
             silentSinceTurn = 0
             heardPieces += 1
-            append(.you, text)
+            if !supervisorBridgeActive {
+                append(.you, text)
+            }
         case .interrupted:
             modelTurn = false
             onInterrupted?()
@@ -436,13 +478,25 @@ public final class VoiceSession {
         pendingCalls[call.id] = call.name
         updateState()
         let current = generation
-        tools.run(call.name, call.args) { [weak self] response in
+        let finish: (JSON) -> Void = { [weak self] response in
             guard let self, current == self.generation, self.pendingCalls.removeValue(forKey: call.id) != nil else { return }
             self.send(GeminiLive.toolResponse(id: call.id, name: call.name, response: response))
             // The reply comes as a turn of its own.
             self.awaitingReplySince = self.now()
             self.updateState()
         }
+        if call.name == "ask_supervisor", supervisorBridgeActive, let ask = onAskSupervisor {
+            let message = (call.args["message"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if message.isEmpty {
+                finish(["error": "Empty request."])
+            } else {
+                ask(message) { [weak self] reply in
+                    self?.onQueue { _ in finish(["reply": .string(reply)]) }
+                }
+            }
+            return
+        }
+        tools.run(call.name, call.args, completion: finish)
     }
 
     // MARK: Audio and the person

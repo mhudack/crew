@@ -133,6 +133,13 @@ public:
     // on; what's still being said here stays at the end.
     void adoptTranscript(const QVariantList &said);
 
+    // Thin voice bridge: forwards spoken/typed requests to the primary crewd's
+    // headless Supervisor via the shared stream and returns its final reply.
+    using SupervisorBridge = std::function<void(const QString &message, std::function<void(const QString &reply)> done)>;
+    using SupervisorAvailable = std::function<bool()>;
+    void setSupervisorBridge(SupervisorBridge bridge, SupervisorAvailable available = {});
+    bool usingSupervisorBridge() const;
+
     // Starts the conversation with voice on.
     Q_INVOKABLE void start();
     // Ends the conversation, voice and all.
@@ -269,4 +276,6 @@ private:
 
     QVariantList m_transcript;
     QString m_openWho;
+    SupervisorBridge m_supervisorBridge;
+    SupervisorAvailable m_supervisorAvailable;
 };

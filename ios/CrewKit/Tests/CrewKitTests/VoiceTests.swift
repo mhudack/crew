@@ -1045,4 +1045,34 @@ final class VoiceSessionTests: XCTestCase {
         let announced = liveSock.sent("clientContent").last?["clientContent"]["turns"][0]["parts"][0]["text"].string ?? ""
         XCTAssertTrue(announced.contains("[crew] auneme needs you: permission to go on"))
     }
+
+    func testThinVoiceBridgeUsesSingleAskSupervisorTool() {
+        var asked: [String] = []
+        var postedLines: [VoiceLine] = []
+        session.onLine = { postedLines.append($0) }
+        session.useSupervisorBridge = { true }
+        session.onAskSupervisor = { message, reply in
+            asked.append(message)
+            reply("API agent finished cleanly.")
+        }
+
+        session.start(configuration, voiceOn: true)
+        let setupDecls = socket.sent[0]["setup"]["tools"][0]["functionDeclarations"].array
+        XCTAssertEqual(setupDecls.count, 1)
+        XCTAssertEqual(setupDecls[0]["name"].string, "ask_supervisor")
+
+        socket.server(#"{"setupComplete": {}}"#)
+        socket.server(#"{"serverContent": {"inputTranscription": {"text": "how is api"}}}"#)
+        socket.server(#"{"toolCall": {"functionCalls": [{"id": "call-1", "name": "ask_supervisor", "args": {"message": "how is api"}}]}}"#)
+
+        XCTAssertEqual(asked, ["how is api"])
+        let resp = socket.sent("toolResponse").last!["toolResponse"]["functionResponses"][0]
+        XCTAssertEqual(resp["id"].string, "call-1")
+        XCTAssertEqual(resp["name"].string, "ask_supervisor")
+        XCTAssertEqual(resp["response"]["reply"].string, "API agent finished cleanly.")
+
+        socket.server(#"{"serverContent": {"outputTranscription": {"text": "API finished cleanly."}, "turnComplete": true}}"#)
+        // Authoritative stream entries come from askSupervisor / primary crewd, not duplicated by Gemini transcriptions.
+        XCTAssertTrue(postedLines.isEmpty)
+    }
 }

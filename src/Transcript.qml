@@ -426,7 +426,7 @@ Rectangle {
                 Text {
                     objectName: "voiceStatus"
                     Layout.fillWidth: true
-                    text: !voice.voiceOn ? (voice.state === "thinking" ? qsTr("Thinking") : "")
+                    text: !voice.voiceOn ? ((voice.state === "thinking" || backend.supervisorState === "thinking") ? qsTr("Thinking") : "")
                         : voice.muted ? qsTr("Muted")
                         : voice.state === "connecting" ? qsTr("Connecting…")
                         : voice.state === "speaking" ? qsTr("Speaking")

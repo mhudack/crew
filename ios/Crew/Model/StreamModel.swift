@@ -32,6 +32,7 @@ final class StreamModel {
     @ObservationIgnored private var workingSince: [String: Double] = [:]
     @ObservationIgnored private var connectedAt: [String: Double] = [:]
     @ObservationIgnored private var blockedTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingReplies: [String: (String) -> Void] = [:]
 
     init(app: AppModel, config: ConfigModel) {
         self.app = app
@@ -73,6 +74,11 @@ final class StreamModel {
     var place: Where {
         guard let primary, primary.state == .connected else { return .offline }
         return primary.connection.welcome?.supportsStream == true ? .connected : .old
+    }
+
+    var primarySupportsSupervisor: Bool {
+        guard let primary, primary.state == .connected else { return false }
+        return primary.connection.welcome?.supportsSupervisor == true
     }
 
     var supervisorState: String {
@@ -123,10 +129,39 @@ final class StreamModel {
         post(["kind": .string(line.kind), "text": .string(line.text), "at": .number(line.at)])
     }
 
+    /// Posts a user message to the primary stream and invokes `reply` once
+    /// the headless Supervisor posts its final reply (`status == "done" | "error"`).
+    func askSupervisor(_ text: String, reply: ((String) -> Void)? = nil) {
+        checkPrimary()
+        let entry: [String: JSON] = ["kind": "you", "text": .string(text)]
+        guard let posted = stream.post(entry, device: device) else {
+            reply?("Couldn't send message to the Supervisor.")
+            return
+        }
+        if let reply, let key = posted["key"].string, !key.isEmpty {
+            pendingReplies[key] = reply
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(180))
+                guard let self, let cb = self.pendingReplies.removeValue(forKey: key) else { return }
+                cb("The Supervisor didn't reply in time.")
+            }
+        }
+        changed()
+        if place == .connected { primary?.connection.postToStream([posted]) }
+    }
+
     private func arrived(from computer: String, _ entries: [JSON], reset: Bool, seen: [String]) {
         checkPrimary()
         guard computer == keptFor else { return }
         let changedAny = stream.arrived(entries, reset: reset, seen: seen)
+        for entry in entries {
+            let replyTo = entry["replyTo"].string ?? ""
+            let status = entry["status"].string ?? ""
+            if !replyTo.isEmpty && (status == "done" || status == "error"),
+               let cb = pendingReplies.removeValue(forKey: replyTo) {
+                cb(entry["text"].string ?? "")
+            }
+        }
         // Back: what was said meanwhile goes now.
         if reset, !stream.outbox.isEmpty, place == .connected {
             primary?.connection.postToStream(stream.outbox)

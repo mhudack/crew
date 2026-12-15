@@ -314,6 +314,7 @@
   "That doesn't look like a key.": "That doesn't look like a key.",
   "That doesn't look like a token.": "That doesn't look like a token.",
   "That isn't something ssh can reach.": "That isn't something ssh can reach.",
+  "The Supervisor didn't reply in time.": "The Supervisor didn't reply in time.",
   "The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.": "The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.",
   "The agent is stopped and taken off the list.": "The agent is stopped and taken off the list.",
   "The connection dropped.": "The connection dropped.",

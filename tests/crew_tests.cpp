@@ -5733,12 +5733,13 @@ JSON
         const QJsonObject badSend = callTool("send_message", {{"agent", "beta2"}, {"computer", "remotebox"}, {"text", "rm -rf /tmp/danger"}});
         QVERIFY(badSend.value("ok").toBool());
         QCOMPARE(badSend.value("status").toString(), QString("approval"));
-        QTRY_VERIFY_WITH_TIMEOUT(std::any_of(rig.backend->approvals().begin(), rig.backend->approvals().end(),
-                                             [](const QVariant &v) {
-                                                 const QVariantMap m = v.toMap();
-                                                 return m.value("kind") == "message" && m.value("reason") == "destructive";
-                                             }),
-                                 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QVariantList list = rig.backend->approvals();
+            return std::any_of(list.begin(), list.end(), [](const QVariant &v) {
+                const QVariantMap m = v.toMap();
+                return m.value("kind") == "message" && m.value("reason") == "destructive";
+            });
+        })(), 5000);
 
         // close_agent on a running remote agent posts a decision card instead of closing immediately.
         const QJsonObject closeReq1 = callTool("close_agent", {{"agent", "beta2"}, {"computer", "remotebox"}});
@@ -5899,6 +5900,85 @@ JSON
         const QJsonObject bad = rig.backend->config()->handleRequest("set", "desktop", "supervisor.agent", "invalid-cli");
         QVERIFY(!bad.value("ok").toBool());
         QCOMPARE(rig.backend->supervisorAgent(), QString("agy"));
+    }
+
+    void thinVoiceBridgeForwardsTypedAndVoiceToHeadlessSupervisor() {
+        QTemporaryDir dir;
+        const QString fakeCli = dir.path() + "/fake-sup.sh";
+        write(fakeCli,
+              "#!/bin/sh\n"
+              "while IFS= read -r line; do\n"
+              "  printf '{\"type\":\"result\",\"session_id\":\"bridge-1\",\"result\":\"All agents are green.\"}\\n'\n"
+              "done\n");
+        QFile::setPermissions(fakeCli, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        rig.daemon->daemon().supervisor()->setProgramOverride("claude", {fakeCli.toStdString()});
+        QTRY_VERIFY_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().primary, 5000);
+
+        // 1. Typed mode works with NO Gemini API key at all.
+        BackendAgents agents(rig.backend.get());
+        Voice::Options noKeyOpts;
+        noKeyOpts.audio = false;
+        noKeyOpts.keyFile = dir.path() + "/missing-key.env";
+        Voice typedVoice(&agents, noKeyOpts);
+        rig.backend->attachVoice(&typedVoice);
+        QVERIFY(!typedVoice.hasKey());
+        QVERIFY(typedVoice.usingSupervisorBridge());
+
+        typedVoice.send("how is everyone?");
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QVariantList list = rig.backend->feed();
+            return std::any_of(list.begin(), list.end(), [](const QVariant &v) {
+                const QVariantMap m = v.toMap();
+                return m.value("kind") == "crew"
+                    && m.value("status") == "done"
+                    && m.value("text") == "All agents are green.";
+            });
+        })(), 5000);
+        QCOMPARE(typedVoice.state(), QString("off"));
+
+        // 2. Voice mode: Gemini Live receives ONLY `ask_supervisor`, calls it, and gets the stream reply back.
+        QWebSocketServer server("fake-gemini", QWebSocketServer::NonSecureMode);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QPointer<QWebSocket> peer;
+        QList<QJsonObject> received;
+        connect(&server, &QWebSocketServer::newConnection, this, [&] {
+            peer = server.nextPendingConnection();
+            connect(peer, &QWebSocket::textMessageReceived, this, [&](const QString &msg) {
+                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
+                received << obj;
+                if (obj.contains("setup")) {
+                    peer->sendTextMessage(R"({"setupComplete":{}})");
+                    peer->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"c1","name":"ask_supervisor","args":{"message":"check fleet"}}]}})");
+                }
+            });
+        });
+
+        Voice::Options liveOpts;
+        liveOpts.audio = false;
+        liveOpts.key = "test-key";
+        liveOpts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
+        Voice liveVoice(&agents, liveOpts);
+        rig.backend->attachVoice(&liveVoice);
+        liveVoice.start();
+
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 2, 5000);
+        // Setup declared ONLY ask_supervisor (no raw fleet tools in Gemini).
+        const QJsonArray decls = received[0].value("setup").toObject()
+            .value("tools").toArray().first().toObject()
+            .value("functionDeclarations").toArray();
+        QCOMPARE(decls.size(), 1);
+        QCOMPARE(decls.first().toObject().value("name").toString(), QString("ask_supervisor"));
+
+        // Tool response carries the headless Supervisor's exact stream reply.
+        const QJsonObject toolResp = received[1].value("toolResponse").toObject()
+            .value("functionResponses").toArray().first().toObject();
+        QCOMPARE(toolResp.value("id").toString(), QString("c1"));
+        QCOMPARE(toolResp.value("name").toString(), QString("ask_supervisor"));
+        QCOMPARE(toolResp.value("response").toObject().value("reply").toString(), QString("All agents are green."));
+        liveVoice.stop();
     }
 };
 

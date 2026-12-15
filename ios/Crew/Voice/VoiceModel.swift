@@ -52,6 +52,15 @@ final class VoiceModel {
         session.onLine = { [weak self] line in
             MainActor.assumeIsolated { self?.stream.post(line) }
         }
+        session.useSupervisorBridge = { [weak self] in
+            MainActor.assumeIsolated { self?.stream.primarySupportsSupervisor ?? false }
+        }
+        session.onAskSupervisor = { [weak self] message, reply in
+            MainActor.assumeIsolated {
+                guard let self else { reply("Supervisor isn't available."); return }
+                self.stream.askSupervisor(message, reply: reply)
+            }
+        }
         stream.onChange = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -130,11 +139,17 @@ final class VoiceModel {
         setVoiceOn(true)
     }
 
-    /// Sends a typed message to the Supervisor, starting a silent session
-    /// first if one isn't running (no microphone permission needed).
+    /// Sends a typed message to the Supervisor. When the primary computer runs
+    /// the headless Supervisor, posts straight to the shared stream with no
+    /// Gemini API key needed; otherwise falls back to the legacy Gemini session.
     func send(_ typed: String) {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if !voiceOn && stream.primarySupportsSupervisor {
+            let expanded = VoiceSession.withMentions(text, agents: source.voiceAgents)
+            stream.askSupervisor(expanded)
+            return
+        }
         if !session.isOn {
             guard startSession(voiceOn: false) else { return }
         }

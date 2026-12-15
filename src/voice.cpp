@@ -598,17 +598,32 @@ QString Voice::trimScreen(const QStringList &rows, int maxLines) {
     return kept.mid(first).join('\n');
 }
 
+void Voice::setSupervisorBridge(SupervisorBridge bridge, SupervisorAvailable available) {
+    m_supervisorBridge = std::move(bridge);
+    m_supervisorAvailable = std::move(available);
+}
+
+bool Voice::usingSupervisorBridge() const {
+    return bool(m_supervisorBridge) && (!m_supervisorAvailable || m_supervisorAvailable());
+}
+
 void Voice::send(const QString &typed) {
     const QString text = typed.trimmed();
     if (text.isEmpty())
         return;
     m_cooldown.stop();
     m_silentSinceTurn = 0;
-    note("you", text);
-    m_openWho.clear();
     const QList<voice::Agent> agents = m_agents->agents();
     QStringList mentionedIds;
     const QString baseMessage = withMentions(text, agents, &mentionedIds);
+    // Typed mode with the primary headless Supervisor: post straight to the
+    // shared stream with no Gemini API key or Gemini reasoning needed.
+    if (!m_voiceOn && usingSupervisorBridge()) {
+        m_supervisorBridge(baseMessage, [](const QString &) {});
+        return;
+    }
+    note("you", text);
+    m_openWho.clear();
     const bool useFastText = !m_voiceOn && !m_options.textUrl.isEmpty();
     if (!useFastText && (!m_on || m_failed))
         startSession();
@@ -944,21 +959,43 @@ void Voice::sendSetup() {
     QJsonArray vocabulary;
     for (const QString &word : voice::vocabulary(agents))
         vocabulary.append(word);
-    QJsonArray declarations = voice::declarations();
+    QJsonArray declarations;
+    QString systemText;
+    const QString language = speaks();
+    const QString langRule = QStringLiteral("\n\nAlways speak %1 (%2), and expect the person to speak it too.")
+                                 .arg(QLocale::languageToString(QLocale(language).language()), language);
+    if (usingSupervisorBridge()) {
+        declarations = QJsonArray{QJsonObject{
+            {"name", QStringLiteral("ask_supervisor")},
+            {"description",
+             QStringLiteral("Forward the user's question or instruction to Crew's Supervisor agent and return its reply.")},
+            {"parameters",
+             QJsonObject{{"type", QStringLiteral("OBJECT")},
+                         {"properties",
+                          QJsonObject{{"message",
+                                       QJsonObject{{"type", QStringLiteral("STRING")},
+                                                   {"description",
+                                                    QStringLiteral("The user's request or question for the Supervisor.")}}}}},
+                         {"required", QJsonArray{QStringLiteral("message")}}}}}};
+        systemText = QStringLiteral(
+            "You are Crew's thin voice layer. You do NOT inspect or control agents yourself and must never guess "
+            "agent status or claim an action succeeded on your own. Whenever the user asks about agents or asks "
+            "to do anything, immediately call `ask_supervisor` with their full request, wait for its response, "
+            "and speak the returned reply concisely and naturally.") + langRule;
+    } else {
+        declarations = voice::declarations();
+        QString speak = QStringLiteral("\n\nNote: The roster above is only the initial snapshot when this voice session "
+                                       "started. Call list_agents for current agent states unless a recent [crew] update "
+                                       "just told you.") + langRule;
+        if (m_handle.isEmpty()) {
+            if (const QString recent = recentTranscriptContext(); !recent.isEmpty())
+                speak += QStringLiteral("\n\nRecent conversation context:\n") + recent;
+        }
+        systemText = voice::instruction(agents) + speak;
+    }
     QJsonObject resumption;
     if (!m_handle.isEmpty())
         resumption.insert("handle", m_handle);
-    // Say the language outright: left to guess from a quiet microphone,
-    // Gemini has answered in Korean.
-    const QString language = speaks();
-    QString speak = QStringLiteral("\n\nNote: The roster above is only the initial snapshot when this voice session "
-                                   "started. Call list_agents for current agent states unless a recent [crew] update "
-                                   "just told you.\n\nAlways speak %1 (%2), and expect the person to speak it too.")
-                        .arg(QLocale::languageToString(QLocale(language).language()), language);
-    if (m_handle.isEmpty()) {
-        if (const QString recent = recentTranscriptContext(); !recent.isEmpty())
-            speak += QStringLiteral("\n\nRecent conversation context:\n") + recent;
-    }
     const QJsonObject setup{
         {"model", m_options.model},
         {"generationConfig",
@@ -974,7 +1011,7 @@ void Voice::sendSetup() {
                       QJsonObject{{"startOfSpeechSensitivity", QStringLiteral("START_SENSITIVITY_HIGH")},
                                   {"endOfSpeechSensitivity", QStringLiteral("END_SENSITIVITY_HIGH")},
                                   {"silenceDurationMs", 350}}}}},
-        {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", voice::instruction(agents) + speak}}}}}},
+        {"systemInstruction", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", systemText}}}}}},
         {"tools", QJsonArray{QJsonObject{{"functionDeclarations", declarations}}}},
         {"inputAudioTranscription",
          QJsonObject{{"customVocabulary", vocabulary}, {"languageCodes", QJsonArray{language}}}},
@@ -1032,8 +1069,10 @@ void Voice::received(const QByteArray &data) {
         m_calls.remove(id.toString());
 
     const QJsonObject content = message.value("serverContent").toObject();
+    const bool bridged = usingSupervisorBridge();
     if (const QString heard = content.value("inputTranscription").toObject().value("text").toString(); !heard.isEmpty()) {
-        note("you", heard, true);
+        if (!bridged)
+            note("you", heard, true);
         m_lastHeard = now();
         m_silentSinceTurn = 0;
         if (!m_modelTalking) {
@@ -1055,7 +1094,8 @@ void Voice::received(const QByteArray &data) {
             m_speaker->play(pcm);
     }
     if (const QString said = content.value("outputTranscription").toObject().value("text").toString(); !said.isEmpty()) {
-        note("crew", said, true);
+        if (!bridged)
+            note("crew", said, true);
         m_awaitingReply = m_expectingReply = false;
         m_modelTalking = true;
         m_lastSpoke = now();
@@ -1091,26 +1131,37 @@ void Voice::toolCall(const QJsonObject &call) {
                                     << QJsonDocument(function.value("args").toObject()).toJson(QJsonDocument::Compact);
         QPointer<Voice> guard(this);
         const QPointer<QWebSocket> socket = m_socket;
-        m_tools.call(name, function.value("args").toObject(),
-                     [this, guard, socket, id, name](const QJsonObject &response, const QString &action) {
-                         // Cancelled, or the connection it came on is gone.
-                         if (!guard || !m_calls.remove(id) || socket != m_socket)
-                             return;
-                         if (!action.isEmpty())
-                             note("action", action);
-                         qCDebug(voiceLog).noquote()
-                             << "response" << name
-                             << QString::fromUtf8(QJsonDocument(response).toJson(QJsonDocument::Compact)).left(300);
-                         send({{"toolResponse",
-                                QJsonObject{{"functionResponses",
-                                             QJsonArray{QJsonObject{{"id", id},
-                                                                    {"name", name},
-                                                                    {"response", response},
-                                                                    {"scheduling", "WHEN_IDLE"}}}}}}});
-                         m_awaitingReply = true;
-                         m_waitingSince = now();
-                         updateState();
-                     });
+        auto finishTool = [this, guard, socket, id, name](const QJsonObject &response, const QString &action) {
+            // Cancelled, or the connection it came on is gone.
+            if (!guard || !m_calls.remove(id) || socket != m_socket)
+                return;
+            if (!action.isEmpty())
+                note("action", action);
+            qCDebug(voiceLog).noquote()
+                << "response" << name
+                << QString::fromUtf8(QJsonDocument(response).toJson(QJsonDocument::Compact)).left(300);
+            send({{"toolResponse",
+                   QJsonObject{{"functionResponses",
+                                QJsonArray{QJsonObject{{"id", id},
+                                                       {"name", name},
+                                                       {"response", response},
+                                                       {"scheduling", "WHEN_IDLE"}}}}}}});
+            m_awaitingReply = true;
+            m_waitingSince = now();
+            updateState();
+        };
+        if (name == QLatin1String("ask_supervisor") && usingSupervisorBridge()) {
+            const QString msg = function.value("args").toObject().value("message").toString().trimmed();
+            if (msg.isEmpty()) {
+                finishTool({{"error", QStringLiteral("Empty request.")}}, {});
+            } else {
+                m_supervisorBridge(msg, [finishTool](const QString &reply) {
+                    finishTool({{"reply", reply}}, {});
+                });
+            }
+            continue;
+        }
+        m_tools.call(name, function.value("args").toObject(), finishTool);
     }
     updateState();
 }

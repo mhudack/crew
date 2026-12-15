@@ -310,6 +310,7 @@
   "That doesn't look like a key.": "Det ligner ikke en nøgle.",
   "That doesn't look like a token.": "Det ligner ikke et token.",
   "That isn't something ssh can reach.": "Det er ikke noget, ssh kan nå.",
+  "The Supervisor didn't reply in time.": "Supervisor svarede ikke i tide.",
   "The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.": "Supervisor kræver en Gemini API-nøgle. Indsæt en i Indstillinger, eller skriv GEMINI_API_KEY=din-nøgle i %1.",
   "The agent is stopped and taken off the list.": "Agenten stoppes og fjernes fra listen.",
   "The connection dropped.": "Forbindelsen blev afbrudt.",

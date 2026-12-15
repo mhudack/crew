@@ -202,6 +202,7 @@ private:
     void notePhase(Session *session);
     void syncDecisions();
     void post(QVariantMap entry);
+    QString postSupervisorPrompt(const QString &text, std::function<void(const QString &)> onReply = {});
     Host *primaryHost() const;
     // Takes an entry into the stream here: by key, as the primary does.
     bool apply(QVariantMap entry);
@@ -266,6 +267,7 @@ private:
     QString m_streamPrimary;
     QTimer m_saveStreamCache;
     QPointer<Voice> m_voice;
+    QHash<QString, std::function<void(const QString &)>> m_pendingReplies;
     QHash<Host *, qint64> m_connectedAt;
     qint64 m_nextPost = 0;
     // Each agent's phase as last seen, by "<host>/<id>", for its events.

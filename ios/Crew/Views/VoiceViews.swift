@@ -242,6 +242,7 @@ struct TranscriptView: View {
     }
 
     private var showThinking: Bool {
+        if voice.stream.supervisorState == "thinking" { return true }
         if voice.state == .connecting { return true }
         if voice.state == .thinking {
             return voice.transcript.last?.role != .supervisor
