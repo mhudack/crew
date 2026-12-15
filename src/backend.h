@@ -91,8 +91,6 @@ public:
     QString localCrewdId() const { return m_localCrewdId; }
     QVariantList tailscaleHosts() const;
     Q_INVOKABLE void refreshTailscaleHosts();
-    Q_INVOKABLE void openCodexSupervisor(const QString &hostKey);
-    Q_INVOKABLE void reviewInstruction(bool accept);
 
     // Starts an agent in a folder on a computer, and shows it once it's
     // there. `created` says what's wrong, or nothing when it started.
@@ -135,9 +133,6 @@ public:
     Session *session(int index) const { return m_sessions.value(index); }
 
 signals:
-    void supervisorError(const QString &reason);
-    void reviewRequested(const QString &target, const QString &instruction);
-    void reviewEnded();
     void sessionsChanged();
     void currentChanged();
     void runningChanged();
@@ -160,12 +155,8 @@ signals:
     void completed(const QString &host, const QString &partial, const QStringList &folders);
 
 private:
-    void handleSupervisor(Host *source, const QCborMap &message);
     void handleAgentSend(Host *source, const QCborMap &message);
     void sendMessagePolicy(Host *host);
-    QPointer<Session> m_codexSupervisor;
-    std::function<void(bool)> m_review;
-    QTimer m_reviewTimeout;
     Host *addHostObject(Host *host);
     Host *hostByKey(const QString &key) const;
     void connectHostSignals(Host *host);

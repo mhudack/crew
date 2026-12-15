@@ -3254,18 +3254,6 @@ private slots:
         QCOMPARE(backend.current(), 1);
         QTRY_VERIFY(terminal->hasActiveFocus());
 
-        QTest::keyClick(window, Qt::Key_K, paletteModifiers);
-        QTRY_VERIFY(paletteField->hasActiveFocus());
-        type("open codex supervisor");
-        QVERIFY(selectedTitle().startsWith("Open Codex Supervisor on "));
-        QTest::keyClick(window, Qt::Key_Return);
-        auto *offer = window->findChild<QObject *>("codexSupervisorDialog");
-        QVERIFY(offer);
-        QTRY_VERIFY(offer->property("visible").toBool());
-        QTest::keyClick(window, Qt::Key_Escape);
-        QTRY_VERIFY(!offer->property("visible").toBool());
-        QCOMPARE(backend.sessions().size(), 2);
-
         // Words in any order find an action on any agent: this one asks
         // about closing the agent not shown.
         QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
@@ -4793,155 +4781,38 @@ JSON
         }
     }
 
-    void codexSupervisorTools() {
-        // Replace the model with a local test driver. Use the real stdio adapter,
-        // daemon socket, desktop relay and a second PTY.
-        Rig rig({{"codex", {"/bin/sh", "-c", "printf %s \"$CREW_SUPERVISOR_KEY\" > test-key; sleep 60"}},
-                 {"claude", {"/bin/sh", "-c", "printf 'fixture ready'; cat"}}});
-        rig.crewd().setHookProgram(CREWD_PROGRAM);
+    void observerHistorySurvivesARestart() {
+        // What an agent did is kept across a crewd restart; a question it
+        // was asking isn't.
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'ready'; cat"}}});
         QTRY_VERIFY(rig.local()->connected());
-        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "website"), QString());
-        auto *website = rig.local()->sessions().first();
-        website->attach(10, 80);
-        QTRY_VERIFY(screen(website).contains("fixture ready"));
-        rig.backend->openCodexSupervisor("local");
-        QTRY_COMPARE(rig.backend->sessions().size(), 2);
-        QTRY_VERIFY(rig.backend->currentSession() != website);
-        auto *supervisor = qobject_cast<Session *>(rig.backend->currentSession());
-        QVERIFY(supervisor);
-        QCOMPARE(supervisor->name(), QString("Codex Supervisor"));
-        QVERIFY(!supervisor->skipPermissions());
-        supervisor->attach(24, 100);
-        QFile key(rig.dir.path() + "/crewd/supervisor/test-key");
-        QTRY_VERIFY(key.size() > 0);
-        QVERIFY(key.open(QIODevice::ReadOnly));
-        QProcess mcp;
-        auto env = QProcessEnvironment::systemEnvironment();
-        env.insert("CREW_SESSION", supervisor->id());
-        env.insert("CREW_SOCKET", rig.socket());
-        env.insert("CREW_SUPERVISOR_KEY", QString::fromUtf8(key.readAll()));
-        mcp.setProcessEnvironment(env);
-        mcp.start(CREWD_PROGRAM, {"--supervisor-mcp"});
-        QVERIFY(mcp.waitForStarted());
-        int seq = 0;
-        const auto rpc = [&](QString method, QJsonObject params = {}) {
-            QJsonObject message{{"jsonrpc", "2.0"}, {"id", ++seq}, {"method", method}, {"params", params}};
-            mcp.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + "\n");
-        };
-        const auto receive = [&]() {
-            QElapsedTimer timer;
-            timer.start();
-            while (!mcp.canReadLine() && timer.elapsed() < 3500)
-                QTest::qWait(5);
-            return QJsonDocument::fromJson(mcp.readLine()).object()["result"].toObject();
-        };
-        const auto call = [&](QString name, QJsonObject args = {}) {
-            rpc("tools/call", {{"name", name}, {"arguments", args}});
-        };
-        const auto payload = [&]() {
-            const auto text = receive()["content"].toArray().first().toObject()["text"].toString();
-            return QJsonDocument::fromJson(text.toUtf8()).object();
-        };
-        rpc("initialize");
-        QCOMPARE(receive()["serverInfo"].toObject()["name"].toString(), QString("crew"));
-        rpc("tools/list");
-        QCOMPARE(receive()["tools"].toArray().size(), 4);
-        call("brief");
-        const auto roster = payload();
-        QCOMPARE(roster["scope"].toString(), QString("fleet"));
-        QCOMPARE(roster["agents"].toArray().size(), 1);
-        QJsonObject target{{"host", "local"}, {"id", website->id()}};
-        call("inspect", target);
-        const auto inspected = payload();
-        QVERIFY(!inspected["history"].toArray().isEmpty());
-        QVERIFY(inspected["lines"].toArray().contains(QString("fixture ready")));
-        QSignalSpy review(rig.backend.get(), &Backend::reviewRequested);
-        QTRY_VERIFY(!website->busy());
-        target.insert("text", "Review the layout");
-        call("delegate", target);
-        QTRY_COMPARE(review.size(), 1);
-        QVERIFY(!screen(website).contains("Review the layout"));
-        rig.backend->reviewInstruction(false);
-        QVERIFY(payload().contains("error"));
-        call("delegate", target);
-        QTRY_COMPARE(review.size(), 2);
-        website->writeRaw("x");
-        rig.backend->reviewInstruction(true);
-        QVERIFY(payload().contains("error"));
-        QVERIFY(!screen(website).contains("Review the layout"));
-        QTRY_VERIFY(!website->busy());
-        auto *draft = rig.crewd().terminal(0);
-        QVERIFY(!draft->delegate(draft->inputRevision(), "Do not submit a draft"));
-        website->writeRaw("\r");
-        QTRY_VERIFY(!website->busy());
-        call("delegate", target);
-        QTRY_COMPARE(review.size(), 3);
-        rig.backend->reviewInstruction(true);
-        QVERIFY(payload()["submitted"].toBool());
-        QTRY_VERIFY(screen(website).contains("Review the layout"));
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "worker"), QString());
+        auto *worker = rig.local()->sessions().first();
+        worker->attach(10, 80);
+        QTRY_VERIFY(screen(worker).contains("ready"));
         auto *term = rig.crewd().terminal(0);
         term->feed("\033[2J\033[HContinue? (y/n)");
         term->hook("blocked", "permission", "Continue?");
-        QTRY_VERIFY(website->observation().value("request").isMap());
-        QJsonObject answer{{"host", "local"}, {"id", website->id()}, {"choice", "no"},
-                           {"request", website->observation().value("request").toMap().value("id").toString()}};
-        call("answer", answer);
-        QTRY_COMPARE(review.size(), 4);
-        rig.backend->reviewInstruction(true);
-        QVERIFY(payload()["submitted"].toBool());
-        call("answer", answer);
-        QVERIFY(payload().contains("error"));
-        QCOMPARE(review.size(), 4);
-        rig.backend->openCodexSupervisor("local");
-        QTest::qWait(100);
-        QCOMPARE(rig.backend->sessions().size(), 2);
-        QTemporaryDir far;
-        const auto oldSsh = qgetenv("CREW_SSH");
-        qputenv("CREW_SSH", fakeSsh(far.path(),
-            "export CREW_PROGRAM_CLAUDE='echo remote-ready; cat'\n"
-            "exec '" CREWD_PROGRAM "' --stdio --socket '" + far.path() + "/remote.sock' --state '"
-            + far.path() + "/remote'\n").toUtf8());
-        const auto restoreSsh = qScopeGuard([&] {
-            if (oldSsh.isEmpty()) qunsetenv("CREW_SSH");
-            else qputenv("CREW_SSH", oldSsh);
-            stopCrewd(far.path() + "/remote.sock");
-        });
-        QCOMPARE(rig.backend->addHost("remotebox"), QString());
-        auto *remote = qobject_cast<Host *>(rig.backend->host("remotebox"));
-        QTRY_VERIFY(remote && remote->connected());
-        QCOMPARE(create(*rig.backend, "remotebox", "claude", far.path(), "remote worker"), QString());
-        auto *worker = remote->sessions().first();
-        worker->attach(10, 80);
-        QTRY_VERIFY(screen(worker).contains("remote-ready"));
-        call("brief");
-        QCOMPARE(payload()["agents"].toArray().size(), 2);
-        QJsonObject remoteTarget{{"host", "remotebox"}, {"id", worker->id()}};
-        call("inspect", remoteTarget);
-        QVERIFY(payload()["lines"].toArray().contains(QString("remote-ready")));
-        QTRY_VERIFY(!worker->busy());
-        remoteTarget.insert("text", "Run the tests");
-        call("delegate", remoteTarget);
-        QTRY_COMPARE(review.size(), 5);
-        rig.backend->reviewInstruction(true);
-        QVERIFY(payload()["submitted"].toBool());
-        QTRY_VERIFY(screen(worker).contains("Run the tests"));
+        QTRY_VERIFY(worker->observation().value("request").isMap());
         rig.backend.reset();
-        QTest::qWait(100);
-        call("brief");
-        QCOMPARE(payload()["scope"].toString(), QString("local"));
-        call("delegate", target);
-        QVERIFY(payload().contains("error"));
-        mcp.closeWriteChannel();
-        QVERIFY(mcp.waitForFinished());
         rig.daemon.reset();
         rig.startDaemon({});
-        rig.crewd().setHookProgram(CREWD_PROGRAM);
-        QCOMPARE(rig.crewd().terminals().size(), size_t(2));
+        QCOMPARE(rig.crewd().terminals().size(), size_t(1));
         QVERIFY(!rig.crewd().terminal(0)->observer().history().list().empty());
         QVERIFY(!rig.crewd().terminal(0)->observer().pending());
-        const auto command = rig.crewd().commandFor(rig.crewd().terminal(1)).back();
-        QVERIFY(command.find("--supervisor-mcp") != std::string::npos);
-        QVERIFY(command.find("--sandbox read-only") != std::string::npos);
+    }
+
+    void oldCodexSupervisorIsForgotten() {
+        // A Codex Supervisor saved by an earlier crewd doesn't come back as an agent.
+        QTemporaryDir dir;
+        QDir().mkpath(dir.path() + "/crewd");
+        write(dir.path() + "/crewd/sessions.json", R"({"sessions": [
+            {"id": "11111111-2222-3333-4444-555555555555", "agent": "codex", "directory": "/tmp",
+             "name": "Codex Supervisor", "supervisor": true},
+            {"id": "66666666-7777-8888-9999-000000000000", "agent": "claude", "directory": "/tmp", "name": "api"}]})");
+        EmbeddedCrewd crewd(dir.path() + "/crewd", dir.path() + "/crewd.sock", {});
+        QCOMPARE(crewd.daemon().terminals().size(), size_t(1));
+        QCOMPARE(crewd.daemon().terminal(0)->name(), std::string("api"));
     }
 
     void agentsMessageEachOther() {

@@ -17,7 +17,6 @@
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
 #include "config.h"
-#include "supervisor.h"
 #include "observer.h"
 #include "daemon.h"
 #include "protocol.h"
@@ -1137,10 +1136,6 @@ int main(int argc, char *argv[]) {
         return hookAgy();
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
-    if (argc == 2 && std::string(argv[1]) == "--supervisor-mcp")
-        return runSupervisorMcp([&](const Value &request, Value *reply) {
-            return oneShotRequest(socket, request, reply, 55000);
-        });
     bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false,
          sendMode = false;
     std::string capture;

@@ -504,7 +504,6 @@ void Host::received(const QCborMap &message) {
     if (type == "welcome") {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
-        m_supportsSupervisor = message.value("codexSupervisor").toBool();
         m_supportsMessages = message.value("messages").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
@@ -560,8 +559,6 @@ void Host::received(const QCborMap &message) {
         res.insert(QStringLiteral("t"), QStringLiteral("config_res"));
         res.insert(QStringLiteral("r"), message.value("r"));
         send(res);
-    } else if (type == "supervisor_req") {
-        emit supervisorRequest(message);
     } else if (type == "agent_send_req") {
         emit agentSendRequest(message);
     } else if (type == "messages") {

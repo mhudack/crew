@@ -41,7 +41,7 @@ void Backend::handleAgentSend(Host *source, const QCborMap &message) {
     QList<Session *> found;
     for (Session *s : std::as_const(m_sessions)) {
         Host *host = s->host();
-        if (!host || (host == source && s->id() == fromId) || s == m_codexSupervisor.data())
+        if (!host || (host == source && s->id() == fromId))
             continue;
         if (!computer.isEmpty() && host->key().compare(computer, Qt::CaseInsensitive) != 0 &&
             !host->name().contains(computer, Qt::CaseInsensitive))

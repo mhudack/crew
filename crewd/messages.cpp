@@ -115,7 +115,7 @@ Terminal *Daemon::findAgent(const std::string &spec, const Terminal *except, std
     const std::string want = lowercase(spec);
     std::vector<Terminal *> found;
     for (Terminal *t : m_terminals)
-        if (t != except && t->id() != m_supervisorId && (t->id() == spec || lowercase(t->name()) == want))
+        if (t != except && (t->id() == spec || lowercase(t->name()) == want))
             found.push_back(t);
     if (found.size() == 1)
         return found.front();
@@ -128,7 +128,7 @@ Terminal *Daemon::findAgent(const std::string &spec, const Terminal *except, std
 
 Value Daemon::enqueueMessage(const Value &from, Terminal *target, const std::string &rawText) {
     const std::string text = oneLine(rawText);
-    if (!target || target->id() == m_supervisorId || text.empty() || text.size() > messageLimit)
+    if (!target || text.empty() || text.size() > messageLimit)
         return failure("That agent can't take messages.");
     AgentMessage message;
     message.id = newUuid();

@@ -75,8 +75,6 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     // its agents in.
     m_legacyFile = directory + "/sessions.json";
 
-    m_reviewTimeout.setSingleShot(true);
-    connect(&m_reviewTimeout, &QTimer::timeout, this, [this] { reviewInstruction(false); });
     m_saveLater.setSingleShot(true);
     m_saveLater.setInterval(200);
     connect(&m_saveLater, &QTimer::timeout, this, &Backend::save);
@@ -265,9 +263,6 @@ void Backend::connectHostSignals(Host *host) {
             req.value(QStringLiteral("value")).toJsonValue());
         return QCborValue::fromJsonValue(res).toMap();
     });
-    connect(host, &Host::supervisorRequest, this, [this, host](const QCborMap &message) {
-        handleSupervisor(host, message);
-    });
     host->setHandlesMessages(true);
     connect(host, &Host::agentSendRequest, this, [this, host](const QCborMap &message) {
         handleAgentSend(host, message);
@@ -277,12 +272,6 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::sessionMetaUpdated, this, &Backend::approvalsChanged);
     connect(host, &Host::sessionsChanged, this, &Backend::approvalsChanged);
     connect(host, &Host::stateChanged, this, &Backend::approvalsChanged);
-    connect(host, &Host::stateChanged, this, [this, host] {
-        if (!host->connected() && m_codexSupervisor && m_codexSupervisor->host() == host) {
-            m_codexSupervisor.clear();
-            reviewInstruction(false);
-        }
-    });
     host->setFleetHandler([this] {
         return QCborMap{{QStringLiteral("scope"), QStringLiteral("fleet")},
                         {QStringLiteral("agents"), fleetAgentsCbor()}};

@@ -105,7 +105,7 @@ ApplicationWindow {
     // Set once the decision to quit is made, so the close request that
     // quitting sends to the window is let through.
     property bool leaving: false
-    readonly property bool overlayOpen: codexDialog.visible || helpVisible || newDialog.visible || confirmClose || commandPalette.visible
+    readonly property bool overlayOpen: helpVisible || newDialog.visible || confirmClose || commandPalette.visible
                                          || settingsSheet.visible
 
     // A shortcut as this computer writes it: on macOS, Cmd stands where Ctrl
@@ -192,99 +192,6 @@ ApplicationWindow {
         if (voice.on && !voice.voiceOn)
             voice.cooldown()
         focusTerminal(true)
-    }
-
-    function offerCodexSupervisor(computer) {
-        codexDialog.hostKey = computer.key
-        codexDialog.show("open", qsTr("Codex Supervisor on %1").arg(computer.name),
-            qsTr("Use the Codex CLI and account on this computer. This session can inspect agent activity and terminal text across connected computers. That context can go to Codex. Crew asks you before forwarding instructions or answers. Only use a computer you trust."))
-    }
-
-    Connections {
-        target: backend
-        function onSupervisorError(reason) {
-            codexDialog.show("error", qsTr("Codex Supervisor"), reason)
-        }
-        function onReviewRequested(target, instruction) {
-            if (win.overlayOpen) {
-                backend.reviewInstruction(false)
-                return
-            }
-            codexDialog.show("review", qsTr("Send to %1?").arg(target), instruction)
-        }
-        function onReviewEnded() {
-            if (codexDialog.mode === "review") codexDialog.close()
-        }
-    }
-
-    Popup {
-        id: codexDialog
-        objectName: "codexSupervisorDialog"
-        property string mode
-        property string hostKey
-        function show(kind, heading, details) {
-            mode = kind
-            codexHeading.text = heading
-            codexDetails.text = details
-            open()
-        }
-        anchors.centerIn: Overlay.overlay
-        width: Math.min(500, win.width - 40)
-        padding: 22
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape
-        onClosed: {
-            if (mode === "review") backend.reviewInstruction(false)
-            win.focusTerminal(true)
-        }
-        background: Rectangle { color: win.raised; border.color: win.line; radius: theme.radius }
-        contentItem: ColumnLayout {
-            spacing: 14
-            Text {
-                id: codexHeading
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                font.pixelSize: 18
-                font.weight: Font.DemiBold
-                color: win.ink
-            }
-            ScrollView {
-                id: reviewScroll
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(win.height * 0.48, codexDetails.implicitHeight)
-                contentWidth: availableWidth
-                Text {
-                    id: codexDetails
-                    width: reviewScroll.availableWidth
-                    wrapMode: Text.Wrap
-                    textFormat: Text.PlainText
-                    font.pixelSize: 15
-                    color: win.ink
-                }
-            }
-            RowLayout {
-                Layout.alignment: Qt.AlignRight
-                FlatButton {
-                    label: codexDialog.mode === "error" ? qsTr("Close") : qsTr("Cancel")
-                    onClicked: codexDialog.close()
-                }
-                FlatButton {
-                    visible: codexDialog.mode !== "error"
-                    primary: true
-                    label: codexDialog.mode === "review" ? qsTr("Send") : qsTr("Open Supervisor")
-                    onClicked: {
-                        if (codexDialog.mode === "review") {
-                            backend.reviewInstruction(true)
-                        } else {
-                            codexDialog.close()
-                            backend.openCodexSupervisor(codexDialog.hostKey)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     function newSession(agent) { newDialog.open(agent || backend.lastAgent) }

@@ -194,14 +194,6 @@ Rectangle {
             { title: qsTr("Quit Crew"), words: "quit exit leave", keys: "Ctrl+Q",
               run: () => win.quit() },
         ]
-        for (const computer of backend.hosts) {
-            actions.push({
-                title: qsTr("Open Codex Supervisor on %1").arg(computer.name),
-                words: "persistent supervisor codex crew " + computer.name,
-                enabled: computer.connected,
-                run: () => win.offerCodexSupervisor(computer)
-            })
-        }
         for (const action of actions)
             action.kind = "action"
         return actions

@@ -64,18 +64,6 @@ Agents can ask each other to do things: `crewd --send website "The API returns c
 
 By default each message waits for you in the Supervisor panel: **Send** or **Decline** it there. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
 
-### Codex Supervisor
-
-Choose **Open Codex…** in the desktop Supervisor panel for this computer. To use another connected computer, open the command palette with **Ctrl+Shift+K** or **⌘K** and choose **Open Codex Supervisor on …**. Pick a computer you trust that already has a signed-in Codex CLI and the updated `crewd`. Your Codex account covers inference. No Gemini key, separate server or additional machine is required.
-
-Try asking *“What changed since we last spoke? Check the failing build and draft a handoff to the website agent.”*
-
-- Crew opens one persistent Codex terminal per chosen computer. Reopen it from the palette to reconnect your desktop and its connected computers to the same conversation.
-- Codex can read recent activity and terminal text, which may include sensitive information. Your normal Codex provider and settings apply. Crew runs no background model loop.
-- Crew shows you the target and proposed instruction or answer before sending it. Actions require an updated target daemon and an agent with permissions enabled. Review expires after 40 seconds. Check the terminal to verify the outcome.
-- With the desktop disconnected, the tools can only read the host computer’s agents. The Codex conversation is separate from Gemini voice and chat.
-
-
 ## Install
 
 Install and sign in to at least one CLI on the computer where you want it to run. Check that `claude`, `codex` or `agy` works in your terminal first.

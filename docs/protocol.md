@@ -489,21 +489,3 @@ another version that's running, which stops its agents.
 - Changing what an existing field means, or requiring a new one: bump
   `protocolVersion` in `crewd/protocol.h`. Windows then offer to update
   crewd on the computers that run the old one.
-
-## Codex Supervisor
-
-The daemon advertises `codexSupervisor` in its greeting. A desktop sends
-`supervisor_open` to create or select the dedicated Codex session. The
-reply contains its session ID. Only the most recent opening client receives
-`supervisor_req` messages for that session. It replies with `supervisor_result`
-and the same request number. Disconnecting or sending `supervisor_detach`
-ends this route and cancels pending calls.
-
-Codex launches `crewd --supervisor-mcp` over stdio. The adapter uses the
-existing daemon socket with a per-daemon key and the running session ID.
-`brief` lists agents and `inspect` reads screen lines and observer events.
-Without the desktop, reads have local scope and writes fail. With it,
-`delegate` and `answer` require an explicit desktop review. The desktop
-uses the target's `peek` revision to reject intervening input. An answer
-must also match a current request ID and choice. A successful submission
-does not imply the agent completed the work.

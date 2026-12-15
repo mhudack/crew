@@ -117,8 +117,6 @@ public:
     void character(uint32_t c, VTermModifier mod);
     void writeRaw(const std::string &bytes);
     void paste(const std::string &text);
-    int64_t inputRevision() const { return m_inputRevision; }
-    bool delegate(int64_t revision, const std::string &text);
     // Types a message from another agent and presses Enter, if the agent is
     // idle with nothing half typed and no question pending. One line.
     bool sendMessage(const std::string &text);
@@ -199,7 +197,6 @@ private:
     bool m_busy = false;
     bool m_attention = false;
     Timer m_quiet, m_settle;
-    int64_t m_inputRevision = 0;
     bool m_possibleDraft = false;
     Observer m_observer;
     bool m_manualInput = false, m_ambiguous = false;

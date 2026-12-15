@@ -85,7 +85,6 @@ public:
     QString directoryId() const { return m_directoryId; }
     void setDirectoryId(const QString &id);
     void answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done);
-    bool supportsSupervisor() const { return m_supportsSupervisor; }
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
     // Its crewd keeps messages between agents (`crewd --send`).
@@ -129,7 +128,6 @@ public:
     bool fleetWatchActive() const { return m_fleetWatchActive; }
 
 signals:
-    void supervisorRequest(const QCborMap &message);
     void agentSendRequest(const QCborMap &message);
     void messagesChanged();
     void nameChanged();
@@ -166,7 +164,6 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
-    bool m_supportsSupervisor = false;
     bool m_supportsMessages = false;
     bool m_handlesMessages = false;
     QCborArray m_messages;
