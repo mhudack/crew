@@ -381,6 +381,74 @@ Rectangle {
                             }
                         }
 
+                        FieldLabel { text: qsTr("Runs with") }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Repeater {
+                                model: [
+                                    { id: "claude", label: "Claude Code" },
+                                    { id: "codex", label: "Codex" },
+                                    { id: "agy", label: "Antigravity" }
+                                ]
+                                delegate: FlatButton {
+                                    required property var modelData
+                                    objectName: "supervisorAgent:" + modelData.id
+                                    label: modelData.label
+                                    checked: backend.supervisorAgent === modelData.id
+                                    onClicked: backend.supervisorAgent = modelData.id
+                                }
+                            }
+                        }
+                        FieldLabel { text: qsTr("Model (optional)") }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 34
+                            radius: win.smallRadius
+                            color: win.raised
+                            border.color: supervisorModelField.activeFocus ? theme.accent : win.line
+                            TextInput {
+                                id: supervisorModelField
+                                objectName: "supervisorModelField"
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: win.ink
+                                selectionColor: theme.accent
+                                selectedTextColor: theme.accentForeground
+                                font.pixelSize: 13
+                                clip: true
+                                text: backend.supervisorModel
+                                onEditingFinished: backend.supervisorModel = text
+                                Keys.onReturnPressed: { backend.supervisorModel = text; focus = false }
+                                Keys.onEnterPressed: { backend.supervisorModel = text; focus = false }
+                            }
+                            Text {
+                                anchors.fill: supervisorModelField
+                                verticalAlignment: Text.AlignVCenter
+                                visible: !supervisorModelField.text.length
+                                text: qsTr("CLI default")
+                                color: win.faint
+                                font.pixelSize: 13
+                            }
+                        }
+                        Hint {
+                            objectName: "supervisorAgentHint"
+                            text: backend.supervisorState === "error" && backend.supervisorError.length > 0
+                                  ? backend.supervisorError
+                                  : backend.supervisorState === "thinking"
+                                  ? qsTr("Supervisor is thinking on %1…").arg(backend.historyComputer)
+                                  : backend.supervisorState === "old"
+                                  ? qsTr("%1's crewd is too old to run the headless Supervisor. Update it from the Sync tab.").arg(backend.historyComputer)
+                                  : backend.supervisorState === "offline"
+                                  ? qsTr("%1 isn't connected.").arg(backend.historyComputer)
+                                  : qsTr("Runs headlessly on %1 using your installed CLI and sign-in, restricted to Crew's fleet tools.").arg(backend.historyComputer)
+                            color: backend.supervisorState === "error" ? win.danger
+                                 : backend.supervisorState === "old" || backend.supervisorState === "offline" ? win.amber
+                                 : win.dim
+                        }
+
                         FieldLabel { text: qsTr("Speaks as") }
                         Flow {
                             Layout.fillWidth: true

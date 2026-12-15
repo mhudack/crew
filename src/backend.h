@@ -50,6 +50,10 @@ class Backend : public QObject {
     // list, or empty for this computer; its name; and whether it's there
     // ("connected", "offline", or "old" for a crewd that can't keep it).
     Q_PROPERTY(QString supervisorPrimary READ supervisorPrimary WRITE setSupervisorPrimary NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorAgent READ supervisorAgent WRITE setSupervisorAgent NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorModel READ supervisorModel WRITE setSupervisorModel NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorState READ supervisorState NOTIFY historyChanged)
+    Q_PROPERTY(QString supervisorError READ supervisorError NOTIFY historyChanged)
     Q_PROPERTY(QString historyComputer READ historyComputer NOTIFY historyChanged)
     Q_PROPERTY(QString historyState READ historyState NOTIFY historyChanged)
     Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
@@ -93,6 +97,12 @@ public:
     int supervisorWidth() const { return m_supervisorWidth; }
     QString supervisorPrimary() const;
     void setSupervisorPrimary(const QString &id);
+    QString supervisorAgent() const;
+    void setSupervisorAgent(const QString &agent);
+    QString supervisorModel() const;
+    void setSupervisorModel(const QString &model);
+    QString supervisorState() const;
+    QString supervisorError() const;
     QString historyComputer() const;
     QString historyState() const;
     // For everyone, on the computer that keeps it.
@@ -198,6 +208,7 @@ private:
     void streamArrived(Host *host, const QCborArray &entries, bool reset, const QStringList &seen = {});
     void sendOutbox();
     void primaryMayHaveChanged();
+    void syncSupervisorConfig();
     void loadStreamCache();
     void saveStreamCache();
     void streamChanged();

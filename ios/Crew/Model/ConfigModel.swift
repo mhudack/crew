@@ -68,6 +68,31 @@ final class ConfigModel {
         }
     }
 
+    var supervisorAgent: String {
+        get {
+            if let raw = iosConfig["supervisor"]["agent"].string,
+               let canonical = CrewConfig.canonicalSupervisorAgent(raw) {
+                return canonical
+            }
+            return "claude"
+        }
+        set {
+            guard newValue != supervisorAgent else { return }
+            _ = handleRequest(action: "set", target: "ios", key: "supervisor.agent", value: .string(newValue))
+            _ = handleRequest(action: "set", target: "desktop", key: "supervisor.agent", value: .string(newValue))
+        }
+    }
+
+    var supervisorModel: String {
+        get { (iosConfig["supervisor"]["model"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        set {
+            let clean = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard clean != supervisorModel else { return }
+            _ = handleRequest(action: "set", target: "ios", key: "supervisor.model", value: .string(clean))
+            _ = handleRequest(action: "set", target: "desktop", key: "supervisor.model", value: .string(clean))
+        }
+    }
+
     var voiceLanguage: String {
         get {
             let code = iosConfig["voice"]["language"].string ?? ""

@@ -5857,6 +5857,33 @@ JSON
                 : QStringLiteral("missing");
         })(), QString(), 5000);
     }
+
+    void supervisorCliAndModelSettingsSyncToPrimary() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QVERIFY(rig.local()->supportsSupervisor());
+
+        // Defaults: claude with empty model, pushed to primary crewd automatically.
+        QCOMPARE(rig.backend->supervisorAgent(), QString("claude"));
+        QCOMPARE(rig.backend->supervisorModel(), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().primary, 5000);
+        QCOMPARE(rig.daemon->daemon().supervisor()->config().agent, std::string("claude"));
+
+        // Updating agent & model updates both desktop and ios config and syncs live to primary crewd.
+        rig.backend->setSupervisorAgent("agy");
+        rig.backend->setSupervisorModel("gemini-4-neon");
+        QCOMPARE(rig.backend->supervisorAgent(), QString("agy"));
+        QCOMPARE(rig.backend->supervisorModel(), QString("gemini-4-neon"));
+        QCOMPARE(rig.backend->config()->ios().value("supervisor").toObject().value("agent").toString(), QString("agy"));
+        QCOMPARE(rig.backend->config()->ios().value("supervisor").toObject().value("model").toString(), QString("gemini-4-neon"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().agent, std::string("agy"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().model, std::string("gemini-4-neon"), 5000);
+
+        // Invalid supervisor.agent is rejected by ConfigStore validation.
+        const QJsonObject bad = rig.backend->config()->handleRequest("set", "desktop", "supervisor.agent", "invalid-cli");
+        QVERIFY(!bad.value("ok").toBool());
+        QCOMPARE(rig.backend->supervisorAgent(), QString("agy"));
+    }
 };
 
 QTEST_MAIN(CrewTests)

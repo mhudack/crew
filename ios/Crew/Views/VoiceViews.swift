@@ -626,6 +626,39 @@ struct VoiceSettingsView: View {
                 }
 
                 Section {
+                    Picker("Runs with", selection: Binding(
+                        get: { config.supervisorAgent },
+                        set: { config.supervisorAgent = $0; voice.stream.syncSupervisorConfig() }
+                    )) {
+                        Text("Claude Code").tag("claude")
+                        Text("Codex").tag("codex")
+                        Text("Antigravity").tag("agy")
+                    }
+                    TextField("Model (optional)", text: Binding(
+                        get: { config.supervisorModel },
+                        set: { config.supervisorModel = $0; voice.stream.syncSupervisorConfig() }
+                    ))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                } header: {
+                    Text("Agent")
+                } footer: {
+                    switch voice.stream.supervisorState {
+                    case "error":
+                        Text(voice.stream.supervisorError.isEmpty ? "The Supervisor ran into an error." : voice.stream.supervisorError)
+                            .foregroundStyle(.red)
+                    case "thinking":
+                        Text("Supervisor is thinking on \(voice.stream.computerName)…")
+                    case "old":
+                        Text("\(voice.stream.computerName)'s crewd is too old to run the headless Supervisor. Update Crew there.")
+                    case "offline":
+                        Text("\(voice.stream.computerName) isn't connected.")
+                    default:
+                        Text("Runs headlessly on \(voice.stream.computerName) using your installed CLI and sign-in, restricted to Crew's fleet tools.")
+                    }
+                }
+
+                Section {
                     if voice.hasKey && !replacing {
                         LabeledContent("Saved key", value: voice.keyHint ?? "")
                         Button("Replace key") { replacing = true }

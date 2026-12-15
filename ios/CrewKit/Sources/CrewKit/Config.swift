@@ -28,13 +28,13 @@ public enum CrewConfig {
             return [
                 "display": ["fontSize": 13],
                 "voice": ["voice": "Puck", "language": ""],
-                "supervisor": ["primary": ""],
+                "supervisor": ["primary": "", "agent": "claude", "model": ""],
             ]
         }
         return [
             "display": ["fontSize": 14, "scrollSpeed": 1.0],
             "voice": ["voice": "Puck", "language": "", "bargeIn": false],
-            "supervisor": ["primary": ""],
+            "supervisor": ["primary": "", "agent": "claude", "model": ""],
         ]
     }
 
@@ -59,6 +59,11 @@ public enum CrewConfig {
     public static func canonicalVoice(_ raw: String) -> String? {
         let want = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return GeminiLive.voices.first { $0.lowercased() == want }
+    }
+
+    public static func canonicalSupervisorAgent(_ raw: String) -> String? {
+        let want = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["claude", "codex", "agy"].contains(want) ? want : nil
     }
 
     public static func validLanguage(_ code: String) -> Bool {
@@ -142,6 +147,20 @@ public enum CrewConfig {
                 return .failure(ConfigError("voice.bargeIn must be true or false"))
             }
             normalized = .bool(flag)
+        case "supervisor.agent":
+            guard let raw = value.string, let canonical = canonicalSupervisorAgent(raw) else {
+                return .failure(ConfigError("supervisor.agent must be 'claude', 'codex', or 'agy'"))
+            }
+            normalized = .string(canonical)
+        case "supervisor.model":
+            guard let raw = value.string else {
+                return .failure(ConfigError("supervisor.model must be a string"))
+            }
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleaned.count <= 128 else {
+                return .failure(ConfigError("supervisor.model must be at most 128 characters"))
+            }
+            normalized = .string(cleaned)
         default:
             normalized = value
         }

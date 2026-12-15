@@ -52,6 +52,7 @@ final class StreamModel {
             self?.arrived(from: computer, entries, reset: reset, seen: seen)
         }
         app.onFleetChanged = { [weak self] in
+            self?.syncSupervisorConfig()
             self?.noteFleetChanges()
         }
     }
@@ -74,14 +75,38 @@ final class StreamModel {
         return primary.connection.welcome?.supportsStream == true ? .connected : .old
     }
 
+    var supervisorState: String {
+        guard let primary, primary.state == .connected else { return "offline" }
+        guard primary.connection.welcome?.supportsSupervisor == true else { return "old" }
+        return primary.supervisorState.isEmpty ? "idle" : primary.supervisorState
+    }
+
+    var supervisorError: String {
+        guard let primary, primary.state == .connected else { return "" }
+        return primary.supervisorError
+    }
+
+    /// Sends `supervisor_config` to every connected host that supports the headless Supervisor.
+    func syncSupervisorConfig() {
+        let primaryHost = primary
+        let agent = config.supervisorAgent
+        let model = config.supervisorModel
+        for host in app.orderedHosts where host.state == .connected && host.connection.welcome?.supportsSupervisor == true {
+            host.connection.configureSupervisor(primary: host.computer.id == primaryHost?.computer.id,
+                                                agent: agent, model: model)
+        }
+    }
+
     /// Another computer keeps it now: start from what that one has.
     func checkPrimary() {
         let now = primaryID
-        guard now != keptFor else { return }
-        keptFor = now
-        stream.reset()
-        changed()
-        if place == .connected { primary?.connection.getStream() }
+        if now != keptFor {
+            keptFor = now
+            stream.reset()
+            changed()
+            if place == .connected { primary?.connection.getStream() }
+        }
+        syncSupervisorConfig()
     }
 
     // MARK: Posting and receiving

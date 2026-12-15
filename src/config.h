@@ -37,6 +37,8 @@ public:
     // The computer that keeps the Supervisor's history: a computer's id from
     // the synced list, or empty for this one.
     QString supervisorPrimary() const;
+    QString supervisorAgent() const;
+    QString supervisorModel() const;
     QString updateChannel() const;
     bool autoCheckUpdates() const;
 
@@ -47,6 +49,8 @@ public:
     void setVoiceLanguage(const QString &language);
     void setBargeIn(bool bargeIn);
     void setSupervisorPrimary(const QString &id);
+    void setSupervisorAgent(const QString &agent);
+    void setSupervisorModel(const QString &model);
     void setUpdateChannel(const QString &channel);
     void setAutoCheckUpdates(bool enabled);
 

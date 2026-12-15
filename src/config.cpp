@@ -251,6 +251,17 @@ QString ConfigStore::supervisorPrimary() const {
     return m_desktop.value(QStringLiteral("supervisor")).toObject().value(QStringLiteral("primary")).toString();
 }
 
+QString ConfigStore::supervisorAgent() const {
+    const std::string raw =
+        m_desktop.value(QStringLiteral("supervisor")).toObject().value(QStringLiteral("agent")).toString().toStdString();
+    const std::string canonical = crewd::config::canonicalSupervisorAgent(raw);
+    return canonical.empty() ? QStringLiteral("claude") : QString::fromStdString(canonical);
+}
+
+QString ConfigStore::supervisorModel() const {
+    return m_desktop.value(QStringLiteral("supervisor")).toObject().value(QStringLiteral("model")).toString().trimmed();
+}
+
 QString ConfigStore::updateChannel() const {
     const std::string raw =
         m_desktop.value(QStringLiteral("updates")).toObject().value(QStringLiteral("channel")).toString().toStdString();
@@ -293,6 +304,16 @@ void ConfigStore::setSupervisorPrimary(const QString &id) {
     handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("supervisor.primary"), id);
     if (!id.isEmpty())
         handleRequest(QStringLiteral("set"), QStringLiteral("ios"), QStringLiteral("supervisor.primary"), id);
+}
+
+void ConfigStore::setSupervisorAgent(const QString &agent) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("supervisor.agent"), agent);
+    handleRequest(QStringLiteral("set"), QStringLiteral("ios"), QStringLiteral("supervisor.agent"), agent);
+}
+
+void ConfigStore::setSupervisorModel(const QString &model) {
+    handleRequest(QStringLiteral("set"), QStringLiteral("desktop"), QStringLiteral("supervisor.model"), model.trimmed());
+    handleRequest(QStringLiteral("set"), QStringLiteral("ios"), QStringLiteral("supervisor.model"), model.trimmed());
 }
 
 void ConfigStore::setUpdateChannel(const QString &channel) {

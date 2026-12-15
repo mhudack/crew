@@ -13,6 +13,8 @@ final class HostModel {
     private(set) var agents: [Agent] = []
     private(set) var recent: [String] = []
     private(set) var messages: [JSON] = []
+    private(set) var supervisorState: String = ""
+    private(set) var supervisorError: String = ""
     /// Goes up when a terminal's screen changes, by agent id; views read it
     /// to redraw.
     private(set) var screenVersions: [String: Int] = [:]
@@ -78,6 +80,13 @@ final class HostModel {
                 guard let self else { return }
                 self.messages = self.connection.messages
                 self.onMessages?()
+            }
+        }
+        connection.onSupervisorStatus = { [weak self] status in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.supervisorState = status["state"].string ?? ""
+                self.supervisorError = status["error"].string ?? ""
             }
         }
         connection.onScreen = { [weak self] id in

@@ -100,6 +100,10 @@ public:
     void setHandlesActions(bool handles) { m_handlesActions = handles; }
     // Its crewd can keep the Supervisor's stream, as the primary computer.
     bool supportsStream() const { return m_supportsStream; }
+    // Its crewd can run the headless Supervisor CLI agent.
+    bool supportsSupervisor() const { return m_supportsSupervisor; }
+    QString supervisorState() const { return m_supervisorState; }
+    QString supervisorError() const { return m_supervisorError; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
     // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
     // or via ssh fallback on older remote crewd) and pastes its path into the session.
@@ -140,6 +144,7 @@ signals:
     // Entries of the Supervisor's stream; `reset` when they're all of it.
     // `seen`: keys of posts it already had.
     void streamReceived(const QCborArray &entries, bool reset, const QStringList &seen);
+    void supervisorStatusChanged();
     void nameChanged();
     void crewdIdChanged();
     void addressChanged();
@@ -179,6 +184,9 @@ private:
     bool m_supportsActions = false;
     bool m_handlesActions = false;
     bool m_supportsStream = false;
+    bool m_supportsSupervisor = false;
+    QString m_supervisorState;
+    QString m_supervisorError;
     QCborArray m_messages;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;

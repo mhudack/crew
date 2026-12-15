@@ -161,6 +161,13 @@ std::string canonicalUpdateChannel(const std::string &channel) {
     return {};
 }
 
+std::string canonicalSupervisorAgent(const std::string &agent) {
+    const std::string want = lowercase(trimmed(agent));
+    if (want == "claude" || want == "codex" || want == "agy")
+        return want;
+    return {};
+}
+
 bool validLanguage(const std::string &code) {
     if (code.empty())
         return true;
@@ -187,14 +194,14 @@ Value defaults(const std::string &target) {
         return Value::map({
             {"display", Value::map({{"fontSize", int64_t(13)}})},
             {"voice", Value::map({{"voice", "Puck"}, {"language", ""}})},
-            {"supervisor", Value::map({{"primary", ""}})},
+            {"supervisor", Value::map({{"primary", ""}, {"agent", "claude"}, {"model", ""}})},
         });
     }
     return Value::map({
         {"display", Value::map({{"fontSize", int64_t(14)}, {"scrollSpeed", 1.0}, {"tabs", "vertical"}})},
         {"voice", Value::map({{"voice", "Puck"}, {"language", ""}, {"bargeIn", false}})},
         {"updates", Value::map({{"channel", "stable"}, {"autoCheck", true}})},
-        {"supervisor", Value::map({{"primary", ""}})},
+        {"supervisor", Value::map({{"primary", ""}, {"agent", "claude"}, {"model", ""}})},
     });
 }
 
@@ -320,6 +327,21 @@ bool setKey(const std::string &target, Value &doc, const std::string &dottedKey,
         if (!value.isString() || trimmed(value.toString()).size() > 128) {
             if (error)
                 *error = "supervisor.primary must be a computer id from the synced list, or empty for this computer";
+            return false;
+        }
+        normalized = Value(trimmed(value.toString()));
+    } else if (dottedKey == "supervisor.agent") {
+        const std::string canonical = value.isString() ? canonicalSupervisorAgent(value.toString()) : std::string();
+        if (canonical.empty()) {
+            if (error)
+                *error = "supervisor.agent must be 'claude', 'codex', or 'agy'";
+            return false;
+        }
+        normalized = Value(canonical);
+    } else if (dottedKey == "supervisor.model") {
+        if (!value.isString() || trimmed(value.toString()).size() > 128) {
+            if (error)
+                *error = "supervisor.model must be a model name (up to 128 chars) or empty for CLI default";
             return false;
         }
         normalized = Value(trimmed(value.toString()));

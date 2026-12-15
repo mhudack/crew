@@ -29,11 +29,15 @@ public final class Connection {
     public private(set) var screens: [String: Screen] = [:]
     /// Pending or queued agent-to-agent messages reported by this crewd.
     public private(set) var messages: [JSON] = []
+    /// Live status of the headless Supervisor agent running on this crewd.
+    public private(set) var supervisorStatus: JSON = [:]
 
     /// The state, the agents or recent changed.
     public var onChange: (() -> Void)?
     /// The list of pending agent messages changed.
     public var onMessages: (() -> Void)?
+    /// The headless Supervisor status on this crewd changed.
+    public var onSupervisorStatus: ((_ status: JSON) -> Void)?
     /// A terminal's screen changed.
     public var onScreen: ((_ id: String) -> Void)?
     public var onBell: ((_ id: String) -> Void)?
@@ -279,6 +283,9 @@ public final class Connection {
         case "messages":
             messages = message["list"].array.map(\.json)
             onMessages?()
+        case "supervisor_status":
+            supervisorStatus = message.json
+            onSupervisorStatus?(supervisorStatus)
         case "agent_send_req":
             if let handler = onAgentSendRequest {
                 let reqID = message["r"]
@@ -392,6 +399,10 @@ public final class Connection {
     }
     public func getStream() { send(["t": "stream_get"]) }
     public func clearStream() { send(["t": "stream_clear"]) }
+    /// Configures whether this crewd runs the headless Supervisor and with which CLI/model.
+    public func configureSupervisor(primary: Bool, agent: String, model: String) {
+        send(["t": "supervisor_config", "primary": .bool(primary), "agent": CBOR(agent), "model": CBOR(model)])
+    }
     /// Sends, or declines, a message one agent wrote to another.
     public func approveMessage(_ id: String, ok: Bool) {
         send(["t": "approve_message", "id": CBOR(id), "ok": .bool(ok)])

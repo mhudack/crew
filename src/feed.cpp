@@ -77,6 +77,49 @@ void Backend::setSupervisorPrimary(const QString &id) {
         m_config->setSupervisorPrimary(id);
 }
 
+QString Backend::supervisorAgent() const { return m_config ? m_config->supervisorAgent() : QStringLiteral("claude"); }
+
+void Backend::setSupervisorAgent(const QString &agent) {
+    if (m_config && agent != supervisorAgent())
+        m_config->setSupervisorAgent(agent);
+}
+
+QString Backend::supervisorModel() const { return m_config ? m_config->supervisorModel() : QString(); }
+
+void Backend::setSupervisorModel(const QString &model) {
+    if (m_config && model.trimmed() != supervisorModel())
+        m_config->setSupervisorModel(model);
+}
+
+QString Backend::supervisorState() const {
+    Host *host = primaryHost();
+    if (!host || !host->connected())
+        return QStringLiteral("offline");
+    if (!host->supportsSupervisor())
+        return QStringLiteral("old");
+    const QString st = host->supervisorState();
+    return st.isEmpty() ? QStringLiteral("idle") : st;
+}
+
+QString Backend::supervisorError() const {
+    Host *host = primaryHost();
+    return host && host->connected() ? host->supervisorError() : QString();
+}
+
+void Backend::syncSupervisorConfig() {
+    Host *primary = primaryHost();
+    const QString agent = supervisorAgent();
+    const QString model = supervisorModel();
+    for (Host *host : std::as_const(m_hosts)) {
+        if (!host || !host->connected() || !host->supportsSupervisor())
+            continue;
+        host->send({{"t", "supervisor_config"},
+                    {"primary", host == primary},
+                    {"agent", agent},
+                    {"model", model}});
+    }
+}
+
 Host *Backend::primaryHost() const {
     const QString id = supervisorPrimary();
     return id.isEmpty() ? m_localHost : hostByKey(id);
@@ -112,6 +155,7 @@ void Backend::primaryMayHaveChanged() {
         if (Host *host = primaryHost(); host && host->connected() && host->supportsStream())
             host->send({{"t", "stream_get"}});
     }
+    syncSupervisorConfig();
     emit historyChanged();
 }
 
