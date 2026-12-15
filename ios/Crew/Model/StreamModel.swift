@@ -28,6 +28,10 @@ final class StreamModel {
     @ObservationIgnored private var keptFor: String
     @ObservationIgnored private let device: String
     @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var lastPhases: [String: String] = [:]
+    @ObservationIgnored private var workingSince: [String: Double] = [:]
+    @ObservationIgnored private var connectedAt: [String: Double] = [:]
+    @ObservationIgnored private var blockedTasks: [String: Task<Void, Never>] = [:]
 
     init(app: AppModel, config: ConfigModel) {
         self.app = app
@@ -46,6 +50,9 @@ final class StreamModel {
         }
         app.onStream = { [weak self] computer, entries, reset, seen in
             self?.arrived(from: computer, entries, reset: reset, seen: seen)
+        }
+        app.onFleetChanged = { [weak self] in
+            self?.noteFleetChanges()
         }
     }
 
@@ -167,8 +174,169 @@ final class StreamModel {
         post(entry)
     }
 
+    /// Approves or declines a destructive action proposed by the Supervisor.
+    func approveAction(_ decision: JSON, ok: Bool) {
+        let item = decision["item"]
+        let host = host(crewd: item["host"].string ?? "") ?? primary
+        guard let host, host.state == .connected else { return }
+        host.connection.approveAction(item["id"].string ?? "", ok: ok)
+    }
+
     func show(_ item: JSON) {
         guard let host = host(crewd: item["host"].string ?? "") else { return }
         app.path = [AgentRef(computer: host.computer.id, agent: item["session"].string ?? "")]
+    }
+
+    // MARK: Agent Events & Decisions from Phone
+
+    private func noteFleetChanges() {
+        let now = (Date().timeIntervalSince1970 * 1000).rounded()
+        for host in app.orderedHosts {
+            let crewd = host.connection.welcome?.id ?? ""
+            if host.state == .connected {
+                if connectedAt[host.computer.id] == nil { connectedAt[host.computer.id] = now }
+            } else {
+                connectedAt.removeValue(forKey: host.computer.id)
+            }
+            guard host.state == .connected, !crewd.isEmpty else { continue }
+            for agent in host.agents {
+                notePhase(host: host, crewd: crewd, agent: agent, now: now)
+            }
+        }
+        syncDecisions(now: now)
+    }
+
+    private func notePhase(host: HostModel, crewd: String, agent: Agent, now: Double) {
+        let key = "\(host.computer.id)/\(agent.id)"
+        let phase = agent.phase.rawValue
+        let prev = lastPhases[key]
+        lastPhases[key] = phase
+        let started = workingSince[key] ?? 0
+        if phase == "working" && prev != "working" {
+            workingSince[key] = now
+        } else if phase != "working" {
+            workingSince.removeValue(forKey: key)
+        }
+        guard let prev, prev != phase, prev != "offline", phase != "offline" else { return }
+        let base: [String: JSON] = [
+            "kind": "event",
+            "host": .string(crewd),
+            "computer": .string(host.name),
+            "session": .string(agent.id),
+            "agent": .string(agent.name),
+        ]
+        func postNews(_ event: String, detail: String) {
+            var entry = base
+            entry["event"] = .string(event)
+            entry["detail"] = .string(detail)
+            entry["once"] = .string("\(crewd)/\(agent.id)/\(event)")
+            post(entry)
+        }
+        if phase == "failed" {
+            postNews("failed", detail: agent.message)
+        } else if prev == "working" && (phase == "idle" || phase == "unread")
+            && (agent.activity == "done" || (started > 0 && now - started >= 15000)) {
+            postNews("finished", detail: agent.title)
+        } else if phase == "blocked" {
+            blockedTasks[key]?.cancel()
+            blockedTasks[key] = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self,
+                      let currentHost = self.app.host(host.computer.id),
+                      let currentAgent = currentHost.agent(agent.id),
+                      currentAgent.phase == .blocked else { return }
+                let req = currentAgent.observation["request"]
+                if !(req["id"].string ?? "").isEmpty && !req["choices"].array.isEmpty { return }
+                postNews("needsYou", detail: currentAgent.message)
+            }
+        }
+    }
+
+    private func syncDecisions(now: Double) {
+        var live: [String: JSON] = [:]
+        var order: [String] = []
+        for host in app.orderedHosts {
+            guard host.state == .connected, let crewd = host.connection.welcome?.id, !crewd.isEmpty else { continue }
+            for msg in host.messages {
+                let id = msg["id"].string ?? ""
+                guard !id.isEmpty else { continue }
+                let from = msg["from"]
+                let item: JSON = [
+                    "kind": "message",
+                    "host": .string(crewd),
+                    "computer": .string(host.name),
+                    "id": .string(id),
+                    "from": .string(from["name"].string ?? ""),
+                    "fromComputer": .string(from["computer"].string ?? ""),
+                    "to": .string(msg["to"]["name"].string ?? ""),
+                    "text": .string(msg["text"].string ?? ""),
+                    "reason": .string(msg["reason"].string ?? ""),
+                    "queued": .bool(msg["approved"].bool ?? false),
+                ]
+                let key = "m/\(crewd)/\(id)"
+                live[key] = item
+                order.append(key)
+            }
+            for agent in host.agents where agent.running && agent.kind != "auth" {
+                let req = agent.observation["request"]
+                let reqId = req["id"].string ?? ""
+                let choices = req["choices"].array
+                guard !reqId.isEmpty, !choices.isEmpty else { continue }
+                let item: JSON = [
+                    "kind": "question",
+                    "host": .string(crewd),
+                    "computer": .string(host.name),
+                    "session": .string(agent.id),
+                    "agent": .string(agent.name),
+                    "request": .string(reqId),
+                    "question": .string(req["question"].string ?? ""),
+                    "choices": .array(choices),
+                ]
+                let key = "q/\(crewd)/\(agent.id)/\(reqId)"
+                live[key] = item
+                order.append(key)
+            }
+        }
+
+        var posted: Set<String> = []
+        var updates: [[String: JSON]] = []
+        for entry in stream.entries {
+            guard entry["kind"] == "decision" else { continue }
+            let itemKind = entry["item"]["kind"].string ?? ""
+            if itemKind == "action" { continue }
+            let key = entry["key"].string ?? ""
+            posted.insert(key)
+            let state = entry["state"].string ?? ""
+            guard state == "open" || state == "queued" else { continue }
+            if let item = live[key] {
+                let nextState = (item["queued"].bool ?? false) ? "queued" : "open"
+                if nextState != state || item != entry["item"], var obj = entry.object {
+                    obj["state"] = .string(nextState)
+                    obj["item"] = item
+                    obj["rank"] = 0
+                    updates.append(obj)
+                }
+            } else if let host = host(crewd: entry["item"]["host"].string ?? ""),
+                      let since = connectedAt[host.computer.id], now - since >= 3000,
+                      var obj = entry.object {
+                let isMsg = itemKind == "message"
+                obj["state"] = .string(isMsg && state == "queued" ? "delivered" : "closed")
+                obj["ended"] = .number(now)
+                obj["rank"] = 1
+                updates.append(obj)
+            }
+        }
+        for update in updates { post(update) }
+        for key in order where !posted.contains(key) {
+            guard let item = live[key] else { continue }
+            let queued = item["queued"].bool ?? false
+            post([
+                "kind": "decision",
+                "key": .string(key),
+                "item": item,
+                "rank": 0,
+                "state": .string(queued ? "queued" : "open"),
+            ])
+        }
     }
 }

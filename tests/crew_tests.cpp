@@ -36,7 +36,9 @@
 #include "config.h"
 #include "embeddedcrewd.h"
 #include "macbridge.h"
+#include "../crewd/actions.h"
 #include "../crewd/config.h"
+#include "../crewd/mcp.h"
 #include "rows.h"
 #include "sync.h"
 #include "tailscale.h"
@@ -5564,6 +5566,199 @@ JSON
         QQmlComponent menuComp(&engine, QUrl("qrc:/MacMenuBar.qml"));
         QVERIFY2(menuComp.status() == QQmlComponent::Ready, qPrintable(menuComp.errorString()));
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void mcpToolsRelayAndGateDestructiveActions() {
+        // 1. Server-side destructive command detection.
+        QVERIFY(crewd::isDestructiveCommand("rm -rf /tmp/project"));
+        QVERIFY(crewd::isDestructiveCommand("git push --force origin main"));
+        QVERIFY(crewd::isDestructiveCommand("git reset --hard HEAD~3"));
+        QVERIFY(crewd::isDestructiveCommand("DROP TABLE users;"));
+        QVERIFY(crewd::isDestructiveCommand("kubectl delete pod api"));
+        QVERIFY(!crewd::isDestructiveCommand("git status"));
+        QVERIFY(!crewd::isDestructiveCommand("run the unit tests and report back"));
+
+        // 2. Two crewd daemons (primary local + simulated remote) joined by Backend.
+        QTemporaryDir remoteDir;
+        const QString remoteSock = remoteDir.path() + "/remote.sock";
+        const QString remoteState = remoteDir.path() + "/remote";
+        const QString sshScript = remoteDir.path() + "/ssh";
+        write(sshScript,
+              "#!/bin/sh\n"
+              "export CREW_SCOPE=0\n"
+              "export CREW_PROGRAM_CLAUDE='printf \"ready-on-remote\\n\"; while IFS= read -r l; do printf \"echo:%s\\n\" \"$l\"; done'\n"
+              "exec '" CREWD_PROGRAM "' --stdio --socket '" + remoteSock.toUtf8() + "' --state '"
+                  + remoteState.toUtf8() + "'\n");
+        QFile::setPermissions(sshScript, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QByteArray oldSsh = qgetenv("CREW_SSH");
+        qputenv("CREW_SSH", sshScript.toUtf8());
+        const auto restoreEnv = qScopeGuard([&] {
+            if (oldSsh.isEmpty())
+                qunsetenv("CREW_SSH");
+            else
+                qputenv("CREW_SSH", oldSsh);
+            QProcess::execute(CREWD_PROGRAM, {"--stop", "--socket", remoteSock});
+        });
+
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'ready-local\\n'; sleep 60"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QVERIFY(rig.local()->supportsActions());
+        QCOMPARE(rig.backend->addHost("remotebox"), QString());
+        Host *remote = qobject_cast<Host *>(rig.backend->host("remotebox"));
+        QVERIFY(remote);
+        QTRY_VERIFY_WITH_TIMEOUT(remote->connected(), 5000);
+        QVERIFY(remote->supportsActions());
+
+        QTemporaryDir work;
+        QCOMPARE(create(*rig.backend, "local", "claude", work.path(), "alpha"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 1, 5000);
+
+        // Start a real `crewd --mcp` subprocess talking to the primary crewd socket.
+        QProcess mcp;
+        mcp.start(CREWD_PROGRAM, {"--mcp", "--socket", rig.daemon->socketPath()});
+        QVERIFY(mcp.waitForStarted(5000));
+        auto stopMcp = qScopeGuard([&] {
+            mcp.closeWriteChannel();
+            if (!mcp.waitForFinished(3000)) {
+                mcp.kill();
+                mcp.waitForFinished(2000);
+            }
+        });
+
+        int rpcId = 1;
+        auto callRpc = [&](const QJsonObject &req) -> QJsonObject {
+            QByteArray line = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            mcp.write(line);
+            mcp.waitForBytesWritten(3000);
+            QByteArray buf;
+            const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 10000;
+            while (!buf.contains('\n') && QDateTime::currentMSecsSinceEpoch() < deadline) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (mcp.bytesAvailable() > 0 || mcp.waitForReadyRead(50))
+                    buf += mcp.readAllStandardOutput();
+            }
+            const int nl = buf.indexOf('\n');
+            return nl >= 0 ? QJsonDocument::fromJson(buf.left(nl)).object() : QJsonObject();
+        };
+        auto callTool = [&](const QString &name, const QJsonObject &args) -> QJsonObject {
+            const QJsonObject res = callRpc({
+                {"jsonrpc", "2.0"},
+                {"id", rpcId++},
+                {"method", "tools/call"},
+                {"params", QJsonObject{{"name", name}, {"arguments", args}}},
+            });
+            const QString text = res.value("result").toObject().value("content").toArray().first().toObject().value("text").toString();
+            return QJsonDocument::fromJson(text.toUtf8()).object();
+        };
+
+        // Initialize + verify exposed tool list excludes approval tools.
+        const QJsonObject initRes = callRpc({
+            {"jsonrpc", "2.0"},
+            {"id", rpcId++},
+            {"method", "initialize"},
+            {"params", QJsonObject{{"protocolVersion", "2024-11-05"}}},
+        });
+        QCOMPARE(initRes.value("result").toObject().value("serverInfo").toObject().value("name").toString(),
+                 QString("crew"));
+
+        const QJsonObject listToolsRes = callRpc({{"jsonrpc", "2.0"}, {"id", rpcId++}, {"method", "tools/list"}});
+        QStringList toolNames;
+        for (const QJsonValue &v : listToolsRes.value("result").toObject().value("tools").toArray())
+            toolNames << v.toObject().value("name").toString();
+        QVERIFY(toolNames.contains("list_agents"));
+        QVERIFY(toolNames.contains("read_screen"));
+        QVERIFY(toolNames.contains("send_message"));
+        QVERIFY(toolNames.contains("start_agent"));
+        QVERIFY(toolNames.contains("close_agent"));
+        QVERIFY(toolNames.contains("restart_agent"));
+        QVERIFY(!toolNames.contains("approve_action"));
+        QVERIFY(!toolNames.contains("approve_message"));
+
+        // Start a remote agent via MCP tool relay.
+        const QJsonObject started = callTool("start_agent", {
+            {"agent_type", "claude"},
+            {"directory", work.path()},
+            {"name", "beta"},
+            {"computer", "remotebox"},
+        });
+        QVERIFY2(started.value("ok").toBool(), qPrintable(QJsonDocument(started).toJson()));
+        const QString betaId = started.value("id").toString();
+        QVERIFY(!betaId.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.backend->sessions().size(), 2, 5000);
+
+        // Attach beta so it starts running and outputs its greeting.
+        Session *beta = remote->session(betaId);
+        QVERIFY(beta);
+        beta->attach(10, 80);
+        QTRY_VERIFY_WITH_TIMEOUT(beta->running(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(callTool("read_screen", {{"agent", "beta"}, {"computer", "remotebox"}})
+                                     .value("lines").toArray().contains("ready-on-remote"),
+                                 5000);
+
+        // list_agents spans both local and remote hosts.
+        const QJsonObject listed = callTool("list_agents", {});
+        QCOMPARE(listed.value("scope").toString(), QString("fleet"));
+        QCOMPARE(listed.value("agents").toArray().size(), 2);
+
+        // rename_agent works across hosts.
+        const QJsonObject renamed = callTool("rename_agent", {{"agent", "beta"}, {"computer", "remotebox"}, {"name", "beta2"}});
+        QVERIFY(renamed.value("ok").toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(beta->name(), QString("beta2"), 5000);
+
+        // send_message: with askBeforeAgentMessages=false, safe text queues/delivers,
+        // while destructive text ALWAYS waits for human approval.
+        rig.backend->setAskBeforeAgentMessages(false);
+        QTest::qWait(150);
+        const QJsonObject safeSend = callTool("send_message", {{"agent", "beta2"}, {"computer", "remotebox"}, {"text", "run unit tests"}});
+        QVERIFY(safeSend.value("ok").toBool());
+        QVERIFY(safeSend.value("status").toString() == "delivered" || safeSend.value("status").toString() == "queued");
+
+        const QJsonObject badSend = callTool("send_message", {{"agent", "beta2"}, {"computer", "remotebox"}, {"text", "rm -rf /tmp/danger"}});
+        QVERIFY(badSend.value("ok").toBool());
+        QCOMPARE(badSend.value("status").toString(), QString("approval"));
+        QTRY_VERIFY_WITH_TIMEOUT(std::any_of(rig.backend->approvals().begin(), rig.backend->approvals().end(),
+                                             [](const QVariant &v) {
+                                                 const QVariantMap m = v.toMap();
+                                                 return m.value("kind") == "message" && m.value("reason") == "destructive";
+                                             }),
+                                 5000);
+
+        // close_agent on a running remote agent posts a decision card instead of closing immediately.
+        const QJsonObject closeReq1 = callTool("close_agent", {{"agent", "beta2"}, {"computer", "remotebox"}});
+        QVERIFY(closeReq1.value("ok").toBool());
+        QCOMPARE(closeReq1.value("status").toString(), QString("approval"));
+        const QString actionId1 = closeReq1.value("id").toString();
+        const QString actionKey1 = closeReq1.value("key").toString();
+        QVERIFY(!actionId1.isEmpty());
+        QVERIFY(remote->session(betaId) != nullptr);
+
+        auto findFeedEntry = [&](const QString &key) -> QVariantMap {
+            for (const QVariant &v : rig.backend->feed()) {
+                const QVariantMap m = v.toMap();
+                if (m.value("key").toString() == key)
+                    return m;
+            }
+            return {};
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(findFeedEntry(actionKey1).value("state").toString(), QString("open"), 5000);
+
+        // Declining keeps the remote agent running and records "declined".
+        rig.backend->approveAction(rig.local()->crewdId(), actionId1, false);
+        QTRY_COMPARE_WITH_TIMEOUT(findFeedEntry(actionKey1).value("state").toString(), QString("declined"), 5000);
+        QVERIFY(remote->session(betaId) != nullptr);
+
+        // Requesting close again and approving closes the remote agent and records "approved".
+        const QJsonObject closeReq2 = callTool("close_agent", {{"agent", "beta2"}, {"computer", "remotebox"}});
+        QVERIFY(closeReq2.value("ok").toBool());
+        QCOMPARE(closeReq2.value("status").toString(), QString("approval"));
+        const QString actionId2 = closeReq2.value("id").toString();
+        const QString actionKey2 = closeReq2.value("key").toString();
+        QTRY_COMPARE_WITH_TIMEOUT(findFeedEntry(actionKey2).value("state").toString(), QString("open"), 5000);
+
+        rig.backend->approveAction(rig.local()->crewdId(), actionId2, true);
+        QTRY_COMPARE_WITH_TIMEOUT(findFeedEntry(actionKey2).value("state").toString(), QString("approved"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(remote->session(betaId) == nullptr, 5000);
     }
 };
 

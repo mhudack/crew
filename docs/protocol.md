@@ -263,10 +263,12 @@ agents, by id or exact name.
 
 The crewd where the agent runs keeps the message. Text is one line of at
 most 4000 bytes. A message needs approval when the person asked for it, when
-the sender sent more than 8 in 5 minutes (`reason: "many"`), or when the
-agent runs without permission prompts (`reason: "unprompted"`). An approved
-message is typed in with a header naming the sender, then Enter, when the
-agent is idle with no draft and no pending question; one at a time, in
+the sender sent more than 8 in 5 minutes (`reason: "many"`), when the text
+looks destructive (`reason: "destructive"`), or when the agent runs without
+permission prompts (`reason: "unprompted"`). `agent_send` may also set
+`supervisor: true` instead of `from` when sent on behalf of the Supervisor. An
+approved message is typed in with a header naming the sender, then Enter, when
+the agent is idle with no draft and no pending question; one at a time, in
 order. Messages for an agent that's closed are dropped.
 
 ```
@@ -306,6 +308,33 @@ welcome, and each change after.
 A window keeps what it posts until it comes back in a `stream` message (or
 `seen`), and sends it again when it's next connected, so nothing posted while
 the primary is away, or just before quitting, is lost.
+
+### Fleet actions & MCP (`actions`, `crewd --mcp`)
+
+`crewd --mcp` runs a stdio JSON-RPC 2.0 MCP server exposing Crew's fleet tools
+(`list_agents`, `read_screen`, `send_message`, `answer_question`, `start_agent`,
+`close_agent`, `restart_agent`, `rename_agent`, `get_config`, `set_config`).
+`crewd` advertises `actions: true` in `welcome`; a desktop window or iPhone
+that sets `actions: true` in `hello` resolves relayed `fleet_action_req`
+requests across all its connected computers.
+
+```
+MCP/CLI → crewd:   {t: "fleet_action", r, action, agent?, computer?, ...}
+crewd → client:    {t: "fleet_action_req", r, action, confirmed, ...}
+client → crewd:    {t: "fleet_action_res", r, ok, needsApproval?, summary?, reason?, target?, ...}
+crewd → MCP/CLI:   {t: "fleet_action_res", r, ok, status?, id?, ...}
+client → crewd:    {t: "approve_action", id, ok}
+```
+
+When a destructive action (`close` on a running agent, `restart` on a busy
+agent, or `start` with `skip: true`) arrives with `confirmed: false`, the
+handler returns `needsApproval: true` instead of executing. `crewd` stores the
+pending action, posts a decision card (`key: "a/<crewdId>/<id>"`,
+`item.kind: "action"`) to the Supervisor's stream, and returns
+`{ok: true, status: "approval", id}` to the caller. Approving or declining from
+any desktop window or iPhone sends `approve_action`; on approval `crewd`
+re-issues the action with `confirmed: true` and updates the decision card in
+the stream. `approve_action` and `approve_message` are never exposed via MCP.
 
 ### Commands
 

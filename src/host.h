@@ -94,6 +94,10 @@ public:
     const QCborArray &messages() const { return m_messages; }
     // This window finds the agent a `crewd --send` there is for.
     void setHandlesMessages(bool handles) { m_handlesMessages = handles; }
+    // Its crewd supports fleet-wide Supervisor actions (`fleet_action`).
+    bool supportsActions() const { return m_supportsActions; }
+    // This window handles relayed fleet actions (`fleet_action_req`).
+    void setHandlesActions(bool handles) { m_handlesActions = handles; }
     // Its crewd can keep the Supervisor's stream, as the primary computer.
     bool supportsStream() const { return m_supportsStream; }
     void peek(const QString &id, int lines, std::function<void(const QStringList &)> done);
@@ -131,6 +135,7 @@ public:
 
 signals:
     void agentSendRequest(const QCborMap &message);
+    void fleetActionRequest(const QCborMap &message);
     void messagesChanged();
     // Entries of the Supervisor's stream; `reset` when they're all of it.
     // `seen`: keys of posts it already had.
@@ -171,6 +176,8 @@ private:
     bool m_incompatible = false;
     bool m_supportsMessages = false;
     bool m_handlesMessages = false;
+    bool m_supportsActions = false;
+    bool m_handlesActions = false;
     bool m_supportsStream = false;
     QCborArray m_messages;
     bool m_supportsPeek = false;

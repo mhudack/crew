@@ -360,5 +360,87 @@ final class CrewdTests: XCTestCase {
         wait("fleet_watch deactivated") { !connection.isFleetWatchActive }
         XCTAssertEqual(on { watchStates }, [true, false])
     }
+
+    func testRelaysFleetActionsAndApprovalsViaMcp() throws {
+        var streamEntries: [JSON] = []
+        var confirmedActions: [String] = []
+        on {
+            connection.onStream = { entries, reset, _ in
+                if reset { streamEntries = entries } else { streamEntries.append(contentsOf: entries) }
+            }
+            connection.onFleetActionRequest = { req, reply in
+                let action = req["action"].string ?? ""
+                let confirmed = req["confirmed"].bool ?? false
+                if action == "close" && !confirmed {
+                    reply([
+                        "ok": true,
+                        "needsApproval": true,
+                        "reason": "running",
+                        "summary": "Close running agent API on hetzner",
+                        "target": ["host": "hetzner-id", "computer": "hetzner", "session": "api-1", "agent": "API"],
+                    ])
+                } else {
+                    confirmedActions.append("\(action):\(req["agent"].string ?? "")")
+                    reply(["ok": true, "id": .string(req["agent"].string ?? ""), "name": "API"])
+                }
+            }
+            connection.connect()
+        }
+        wait("the welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsActions }, true)
+
+        let crewd = ProcessInfo.processInfo.environment["CREWD"]!
+        let sockPath = folder.appendingPathComponent("crewd.sock").path
+
+        let mcp = Process()
+        mcp.executableURL = URL(fileURLWithPath: crewd)
+        mcp.arguments = ["--mcp", "--socket", sockPath]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        mcp.standardInput = inPipe
+        mcp.standardOutput = outPipe
+        try mcp.run()
+        defer {
+            inPipe.fileHandleForWriting.closeFile()
+            mcp.terminate()
+            mcp.waitUntilExit()
+        }
+
+        let closeCall: JSON = [
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": ["name": "close_agent", "arguments": ["agent": "API", "computer": "hetzner"]],
+        ]
+        let line = try JSONEncoder().encode(closeCall) + Data("\n".utf8)
+        inPipe.fileHandleForWriting.write(line)
+        inPipe.fileHandleForWriting.closeFile()
+        mcp.waitUntilExit()
+        XCTAssertEqual(mcp.terminationStatus, 0)
+
+        let respText = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resp = try JSON.parse(Data(respText.utf8))
+        let payloadText = resp["result"]["content"][0]["text"].string ?? ""
+        let payload = try JSON.parse(Data(payloadText.utf8))
+        XCTAssertEqual(payload["ok"].bool, true)
+        XCTAssertEqual(payload["status"].string, "approval")
+        let actionId = payload["id"].string ?? ""
+        let actionKey = payload["key"].string ?? ""
+        XCTAssertFalse(actionId.isEmpty)
+
+        // Decision card arrived on the shared stream.
+        wait("action decision card") {
+            streamEntries.contains { $0["key"].string == actionKey && $0["state"].string == "open" }
+        }
+        XCTAssertTrue(on { confirmedActions.isEmpty })
+
+        // Approving from the client relays confirmed=true and resolves the stream entry.
+        on { connection.approveAction(actionId, ok: true) }
+        wait("action approved") {
+            streamEntries.contains { $0["key"].string == actionKey && $0["state"].string == "approved" }
+        }
+        XCTAssertEqual(on { confirmedActions }, ["close:api-1"])
+    }
 }
 #endif

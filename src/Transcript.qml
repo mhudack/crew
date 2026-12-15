@@ -208,6 +208,7 @@ Rectangle {
         property var entry
         readonly property var item: entry.item
         readonly property bool isMessage: item.kind === "message"
+        readonly property bool isAction: item.kind === "action"
         readonly property bool open: entry.state === "open"
         readonly property bool live: open || entry.state === "queued"
         objectName: "decision:" + entry.state
@@ -240,6 +241,7 @@ Rectangle {
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
                         text: decision.isMessage ? panel.route(decision.item)
+                            : decision.isAction ? qsTr("Supervisor asks to confirm")
                             : qsTr("%1 asks").arg(panel.where(decision.item.agent, decision.item.computer))
                     }
                     Text {
@@ -255,9 +257,17 @@ Rectangle {
                     wrapMode: Text.Wrap
                     color: win.amber
                     font.pixelSize: 11
-                    text: !decision.isMessage || !decision.open ? ""
-                        : decision.item.reason === "many" ? qsTr("%1 has sent a lot of messages lately.").arg(decision.item.from)
-                        : decision.item.reason === "unprompted" ? qsTr("%1 runs without permission prompts.").arg(decision.item.to)
+                    text: !decision.open ? ""
+                        : decision.isMessage ? (
+                            decision.item.reason === "many" ? qsTr("%1 has sent a lot of messages lately.").arg(decision.item.from)
+                            : decision.item.reason === "destructive" ? qsTr("This message looks destructive.")
+                            : decision.item.reason === "unprompted" ? qsTr("%1 runs without permission prompts.").arg(decision.item.to)
+                            : "")
+                        : decision.isAction ? (
+                            decision.item.reason === "running" ? qsTr("This agent is currently running.")
+                            : decision.item.reason === "busy" ? qsTr("This agent is currently busy.")
+                            : decision.item.reason === "unprompted" ? qsTr("This agent will run without permission prompts.")
+                            : "")
                         : ""
                 }
                 Text {
@@ -268,7 +278,9 @@ Rectangle {
                     elide: Text.ElideRight
                     color: win.ink
                     font.pixelSize: 13
-                    text: decision.isMessage ? decision.item.text : decision.item.question
+                    text: decision.isMessage ? decision.item.text
+                        : decision.isAction ? decision.item.summary
+                        : decision.item.question
                 }
                 Text {
                     Layout.fillWidth: true
@@ -296,9 +308,22 @@ Rectangle {
                         label: decision.open ? qsTr("Decline") : qsTr("Cancel")
                         onClicked: { panel.problem = ""; backend.approveMessage(decision.item.host, decision.item.id, false) }
                     }
+                    FlatButton {
+                        objectName: "approvalActionApprove"
+                        visible: decision.isAction && decision.open
+                        primary: true
+                        label: qsTr("Approve")
+                        onClicked: { panel.problem = ""; backend.approveAction(decision.item.host, decision.item.id, true) }
+                    }
+                    FlatButton {
+                        objectName: "approvalActionDecline"
+                        visible: decision.isAction && decision.open
+                        label: qsTr("Decline")
+                        onClicked: { panel.problem = ""; backend.approveAction(decision.item.host, decision.item.id, false) }
+                    }
                     // A question: the agent's own choices.
                     Repeater {
-                        model: decision.isMessage ? [] : decision.item.choices
+                        model: decision.isMessage || decision.isAction ? [] : decision.item.choices
                         delegate: FlatButton {
                             required property var modelData
                             objectName: "approvalChoice:" + modelData.label
@@ -312,7 +337,7 @@ Rectangle {
                     }
                     FlatButton {
                         objectName: "approvalShow"
-                        visible: !decision.isMessage
+                        visible: !decision.isMessage && !decision.isAction
                         label: qsTr("Show")
                         description: qsTr("Show %1's terminal").arg(decision.item.agent || "")
                         onClicked: backend.showAgent(decision.item.host, decision.item.session)
@@ -328,7 +353,7 @@ Rectangle {
             width: parent.width
             spacing: 6
             Text {
-                text: decision.entry.state === "declined" || decision.entry.state === "cancelled" ? "✕" : "✓"
+                text: decision.entry.state === "declined" || decision.entry.state === "cancelled" || decision.entry.state === "failed" ? "✕" : "✓"
                 color: win.faint
                 font.pixelSize: 12
             }
@@ -338,8 +363,14 @@ Rectangle {
                 wrapMode: Text.Wrap
                 color: win.dim
                 font.pixelSize: 12
-                readonly property string what: decision.isMessage ? panel.route(decision.item) : ""
-                text: decision.entry.state === "declined" ? qsTr("Declined %1").arg(what)
+                readonly property string what: decision.isMessage ? panel.route(decision.item)
+                                             : decision.isAction ? (decision.item.summary || "") : ""
+                text: decision.isAction ? (
+                        decision.entry.state === "approved" ? qsTr("Approved: %1").arg(what)
+                        : decision.entry.state === "declined" ? qsTr("Declined: %1").arg(what)
+                        : decision.entry.state === "failed" ? qsTr("Failed: %1 (%2)").arg(what).arg(decision.entry.detail || "")
+                        : qsTr("%1: no longer waiting").arg(what))
+                    : decision.entry.state === "declined" ? qsTr("Declined %1").arg(what)
                     : decision.entry.state === "cancelled" ? qsTr("Cancelled %1").arg(what)
                     : decision.entry.state === "delivered" ? qsTr("Delivered %1").arg(what)
                     : decision.entry.state === "answered" ? qsTr("Answered “%1” to %2").arg(decision.entry.detail).arg(decision.item.agent)

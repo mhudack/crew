@@ -12,6 +12,7 @@ final class HostModel {
     private(set) var state: Connection.State = .disconnected
     private(set) var agents: [Agent] = []
     private(set) var recent: [String] = []
+    private(set) var messages: [JSON] = []
     /// Goes up when a terminal's screen changes, by agent id; views read it
     /// to redraw.
     private(set) var screenVersions: [String: Int] = [:]
@@ -30,6 +31,8 @@ final class HostModel {
     @ObservationIgnored var onHostKey: ((String) -> Void)?
     /// The state or the agents changed.
     @ObservationIgnored var onChange: (() -> Void)?
+    /// Pending agent-to-agent messages changed.
+    @ObservationIgnored var onMessages: (() -> Void)?
     /// An agent's rendered terminal screen changed (qualified id: "computer/agent").
     @ObservationIgnored var onScreenChange: ((String) -> Void)?
     /// Handles a relayed `crewd --config` request from an agent on this computer.
@@ -38,6 +41,10 @@ final class HostModel {
     @ObservationIgnored var onFleetRequest: (() -> JSON)?
     /// Called when crewd toggles fleet event streaming on or off.
     @ObservationIgnored var onFleetWatch: ((Bool) -> Void)?
+    /// Handles a relayed `crewd --send` request from an agent on this computer.
+    @ObservationIgnored var onAgentSendRequest: ((JSON, @escaping (JSON) -> Void) -> Void)?
+    /// Handles a relayed fleet action request (`fleet_action_req`).
+    @ObservationIgnored var onFleetActionRequest: ((JSON, @escaping (JSON) -> Void) -> Void)?
     /// The Supervisor's stream, from this computer's crewd.
     @ObservationIgnored var onStream: (([JSON], Bool, [String]) -> Void)?
     /// Terminals a view has attached, and ones the voice supervisor is
@@ -66,6 +73,13 @@ final class HostModel {
         connection.onChange = { [weak self] in
             MainActor.assumeIsolated { self?.changed() }
         }
+        connection.onMessages = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.messages = self.connection.messages
+                self.onMessages?()
+            }
+        }
         connection.onScreen = { [weak self] id in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -87,6 +101,24 @@ final class HostModel {
         connection.onFleetWatch = { [weak self] active in
             MainActor.assumeIsolated {
                 self?.onFleetWatch?(active)
+            }
+        }
+        connection.onAgentSendRequest = { [weak self] req, reply in
+            MainActor.assumeIsolated {
+                if let handler = self?.onAgentSendRequest {
+                    handler(req, reply)
+                } else {
+                    reply(["ok": false, "error": "Messaging isn't available."])
+                }
+            }
+        }
+        connection.onFleetActionRequest = { [weak self] req, reply in
+            MainActor.assumeIsolated {
+                if let handler = self?.onFleetActionRequest {
+                    handler(req, reply)
+                } else {
+                    reply(["ok": false, "error": "Fleet actions aren't available."])
+                }
             }
         }
         connection.onStream = { [weak self] entries, reset, seen in

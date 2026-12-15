@@ -27,9 +27,13 @@ public final class Connection {
     public private(set) var recent: [String] = []
     /// The terminals attached, by agent id.
     public private(set) var screens: [String: Screen] = [:]
+    /// Pending or queued agent-to-agent messages reported by this crewd.
+    public private(set) var messages: [JSON] = []
 
     /// The state, the agents or recent changed.
     public var onChange: (() -> Void)?
+    /// The list of pending agent messages changed.
+    public var onMessages: (() -> Void)?
     /// A terminal's screen changed.
     public var onScreen: ((_ id: String) -> Void)?
     public var onBell: ((_ id: String) -> Void)?
@@ -43,6 +47,12 @@ public final class Connection {
     /// and with `false` if the connection closes while active.
     public var onFleetWatch: ((_ active: Bool) -> Void)?
     public private(set) var isFleetWatchActive = false
+    /// Handles a relayed `crewd --send` request from an agent on this computer.
+    /// Set before `connect()` so `hello` advertises `messages: true`.
+    public var onAgentSendRequest: ((_ request: JSON, _ reply: @escaping (JSON) -> Void) -> Void)?
+    /// Handles a relayed fleet action request (`fleet_action_req`).
+    /// Set before `connect()` so `hello` advertises `actions: true`.
+    public var onFleetActionRequest: ((_ request: JSON, _ reply: @escaping (JSON) -> Void) -> Void)?
     /// Entries of the Supervisor's stream this crewd keeps: all of it when
     /// `reset`, else what changed; `seen` are keys of posts it already had.
     /// Set before `connect()` so `hello` asks for it.
@@ -102,6 +112,12 @@ public final class Connection {
         if onFleetRequest != nil || onFleetWatch != nil {
             hello["fleet"] = .bool(true)
         }
+        if onAgentSendRequest != nil {
+            hello["messages"] = .bool(true)
+        }
+        if onFleetActionRequest != nil {
+            hello["actions"] = .bool(true)
+        }
         if onStream != nil {
             hello["stream"] = .bool(true)
         }
@@ -115,6 +131,10 @@ public final class Connection {
         if isFleetWatchActive {
             isFleetWatchActive = false
             onFleetWatch?(false)
+        }
+        if !messages.isEmpty {
+            messages = []
+            onMessages?()
         }
         setState(.disconnected)
     }
@@ -139,6 +159,10 @@ public final class Connection {
         if isFleetWatchActive {
             isFleetWatchActive = false
             onFleetWatch?(false)
+        }
+        if !messages.isEmpty {
+            messages = []
+            onMessages?()
         }
         if case .incompatible = state { return }
         setState(.failed(reason: reason))
@@ -252,6 +276,31 @@ public final class Connection {
             }
         case "stream":
             onStream?(message["list"].array.map(\.json), message["reset"].bool, message["seen"].array.map(\.string))
+        case "messages":
+            messages = message["list"].array.map(\.json)
+            onMessages?()
+        case "agent_send_req":
+            if let handler = onAgentSendRequest {
+                let reqID = message["r"]
+                handler(message.json) { [weak self] res in
+                    guard let self else { return }
+                    var map = (CBOR(json: res).mapValue ?? [:])
+                    map["t"] = .text("agent_send_res")
+                    map["r"] = reqID
+                    self.send(.map(map))
+                }
+            }
+        case "fleet_action_req":
+            if let handler = onFleetActionRequest {
+                let reqID = message["r"]
+                handler(message.json) { [weak self] res in
+                    guard let self else { return }
+                    var map = (CBOR(json: res).mapValue ?? [:])
+                    map["t"] = .text("fleet_action_res")
+                    map["r"] = reqID
+                    self.send(.map(map))
+                }
+            }
         case "fleet_watch":
             let active = message["active"].bool
             isFleetWatchActive = active
@@ -287,13 +336,42 @@ public final class Connection {
 
     /// Reads the last `lines` non-blank lines across scrollback + screen without
     /// attaching, resizing, or starting the agent.
-    public func peek(_ id: String, lines: Int = 120, completion: @escaping ([String]?) -> Void) {
+    public func peek(_ id: String, lines: Int = 120, history: Bool = false, completion: @escaping ([String]?) -> Void) {
         let clamped = max(1, min(200, lines))
-        request(["t": "peek", "id": CBOR(id), "lines": CBOR(clamped)]) { reply in
+        var msg: [String: CBOR] = ["t": "peek", "id": CBOR(id), "lines": CBOR(clamped)]
+        if history { msg["history"] = .bool(true) }
+        request(.map(msg)) { reply in
             if reply["lines"].array.isEmpty && !reply.contains("lines") {
                 completion(nil)
             } else {
                 completion(reply["lines"].array.map(\.string))
+            }
+        }
+    }
+
+    /// Reads the last `lines` non-blank lines plus optional observer history.
+    public func peekDetail(_ id: String, lines: Int = 60, history: Bool = false,
+                           completion: @escaping (_ lines: [String]?, _ history: JSON?) -> Void) {
+        let clamped = max(1, min(200, lines))
+        var msg: [String: CBOR] = ["t": "peek", "id": CBOR(id), "lines": CBOR(clamped)]
+        if history { msg["history"] = .bool(true) }
+        request(.map(msg)) { reply in
+            if reply["lines"].array.isEmpty && !reply.contains("lines") {
+                completion(nil, nil)
+            } else {
+                let hist: JSON? = reply.contains("history") ? reply["history"].json : nil
+                completion(reply["lines"].array.map(\.string), hist)
+            }
+        }
+    }
+
+    /// Delivers a relayed agent/supervisor message to an agent on this crewd.
+    public func agentMessage(from: JSON, to: String, text: String, completion: @escaping (JSON) -> Void) {
+        request(["t": "agent_message", "from": CBOR(json: from), "to": CBOR(to), "text": CBOR(text)]) { reply in
+            if reply == .null {
+                completion(["ok": false, "error": "Lost the connection. The message may not have been sent."])
+            } else {
+                completion(reply.json)
             }
         }
     }
@@ -317,6 +395,10 @@ public final class Connection {
     /// Sends, or declines, a message one agent wrote to another.
     public func approveMessage(_ id: String, ok: Bool) {
         send(["t": "approve_message", "id": CBOR(id), "ok": .bool(ok)])
+    }
+    /// Approves or declines a destructive action proposed by the Supervisor.
+    public func approveAction(_ id: String, ok: Bool) {
+        send(["t": "approve_action", "id": CBOR(id), "ok": .bool(ok)])
     }
     public func restart(_ id: String) { send(["t": "restart", "id": CBOR(id)]) }
     public func rename(_ id: String, to name: String) { send(["t": "rename", "id": CBOR(id), "name": CBOR(name)]) }

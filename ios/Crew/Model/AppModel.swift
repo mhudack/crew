@@ -30,6 +30,8 @@ final class AppModel {
     @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
     /// The Supervisor's stream, from a computer's crewd, by computer id.
     @ObservationIgnored var onStream: ((String, [JSON], Bool, [String]) -> Void)?
+    /// Any computer's agents, connection state, or pending messages changed (for StreamModel).
+    @ObservationIgnored var onFleetChanged: (() -> Void)?
     /// Computers currently subscribing to fleet-wide agent events (`crewd --events`).
     @ObservationIgnored private var fleetWatchers: Set<String> = []
     @ObservationIgnored private var fleetTracked: [String: JSON] = [:]
@@ -52,7 +54,11 @@ final class AppModel {
         host.onHostKey = { [weak self] hostKey in self?.pin(computer.id, hostKey) }
         host.onChange = { [weak self] in
             self?.onAgentsChanged?()
+            self?.onFleetChanged?()
             self?.publishFleetDiff()
+        }
+        host.onMessages = { [weak self] in
+            self?.onFleetChanged?()
         }
         host.onScreenChange = { [weak self] id in self?.onScreenChanged?(id) }
         host.onConfigRequest = { [weak self] req in
@@ -63,6 +69,12 @@ final class AppModel {
         }
         host.onFleetWatch = { [weak self] active in
             self?.setHostFleetWatch(computer.id, active: active)
+        }
+        host.onAgentSendRequest = { [weak self] req, reply in
+            self?.handleAgentSend(source: computer.id, request: req, reply: reply)
+        }
+        host.onFleetActionRequest = { [weak self] req, reply in
+            self?.handleFleetAction(source: computer.id, request: req, reply: reply)
         }
         host.onStream = { [weak self] entries, reset, seen in
             self?.onStream?(computer.id, entries, reset, seen)
@@ -360,6 +372,249 @@ final class AppModel {
             for e in events {
                 watcher.sendFleetEvent(event: e.event, agent: e.agent, prevState: e.prevState, prevPhase: e.prevPhase)
             }
+        }
+    }
+
+    // MARK: Relayed Agent Messaging & Fleet Actions
+
+    private func hostMatches(_ host: HostModel, computer: String) -> Bool {
+        if computer.isEmpty { return true }
+        let lower = computer.lowercased()
+        return host.computer.id.lowercased() == lower
+            || (host.connection.welcome?.id.lowercased() == lower)
+            || host.name.lowercased().contains(lower)
+    }
+
+    private func handleAgentSend(source sourceId: String, request: JSON, reply: @escaping (JSON) -> Void) {
+        let sourceHost = hosts[sourceId]
+        var fromObj = request["from"].object ?? [:]
+        if let name = sourceHost?.name { fromObj["computer"] = .string(name) }
+        let fromId = fromObj["id"]?.string ?? ""
+        let to = (request["to"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let computer = (request["computer"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var found: [(HostModel, Agent)] = []
+        for host in orderedHosts {
+            guard hostMatches(host, computer: computer) else { continue }
+            for agent in host.agents {
+                if host.computer.id == sourceId && agent.id == fromId { continue }
+                if agent.id == to || agent.name.caseInsensitiveCompare(to) == .orderedSame {
+                    found.append((host, agent))
+                }
+            }
+        }
+        if found.isEmpty {
+            let suffix = computer.isEmpty ? "" : " on \(computer)"
+            reply(["ok": false, "error": .string("No agent called \"\(to)\"\(suffix). `crewd --agents` lists them.")])
+            return
+        }
+        if found.count > 1 {
+            let list = found.map { "\($0.1.name) on \($0.0.name) (\($0.1.id))" }.joined(separator: ", ")
+            reply(["ok": false, "error": .string("Several agents are called \"\(to)\": \(list). Use the id, or --computer.")])
+            return
+        }
+        let (dest, target) = found[0]
+        guard dest.state == .connected else {
+            reply(["ok": false, "error": .string("\(target.name) is on \(dest.name), which isn't connected.")])
+            return
+        }
+        guard dest.connection.welcome?.supportsMessages == true else {
+            reply(["ok": false, "error": .string("\(target.name) is on \(dest.name), whose crewd is too old for messages.")])
+            return
+        }
+        dest.connection.agentMessage(from: .object(fromObj), to: target.id, text: request["text"].string ?? "") { result in
+            MainActor.assumeIsolated {
+                var out = result.object ?? ["ok": false]
+                if var toMap = out["to"]?.object {
+                    toMap["computer"] = .string(dest.name)
+                    out["to"] = .object(toMap)
+                }
+                out.removeValue(forKey: "t")
+                out.removeValue(forKey: "r")
+                reply(.object(out))
+            }
+        }
+    }
+
+    private func handleFleetAction(source sourceId: String, request: JSON, reply: @escaping (JSON) -> Void) {
+        let action = (request["action"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let computer = (request["computer"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let confirmed = request["confirmed"].bool ?? false
+
+        if action == "start" {
+            let dest: HostModel?
+            if computer.isEmpty {
+                dest = hosts[sourceId]
+            } else {
+                let matched = orderedHosts.filter { hostMatches($0, computer: computer) }
+                if matched.isEmpty {
+                    reply(["ok": false, "error": .string("No computer called \"\(computer)\".")])
+                    return
+                }
+                if matched.count > 1 {
+                    reply(["ok": false, "error": .string("Several computers match \"\(computer)\". Be more specific.")])
+                    return
+                }
+                dest = matched[0]
+            }
+            guard let targetHost = dest, targetHost.state == .connected else {
+                reply(["ok": false, "error": .string("\(dest?.name ?? computer) isn't connected.")])
+                return
+            }
+            let agentType = (request["agent"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dir = (request["dir"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (request["name"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let skip = request["skip"].bool ?? false
+            let crewdId = targetHost.connection.welcome?.id ?? ""
+            if skip && !confirmed {
+                let label = name.isEmpty ? agentType : name
+                reply([
+                    "ok": true,
+                    "needsApproval": true,
+                    "reason": "unprompted",
+                    "summary": .string("Start \(label) without permission prompts on \(targetHost.name) in \(dir)"),
+                    "target": ["host": .string(crewdId), "computer": .string(targetHost.name), "agent": .string(label)],
+                ])
+                return
+            }
+            targetHost.connection.create(agent: agentType, directory: dir, name: name, skipPermissions: skip) { res in
+                MainActor.assumeIsolated {
+                    switch res {
+                    case .success(let id):
+                        reply([
+                            "ok": true, "id": .string(id),
+                            "name": .string(name.isEmpty ? agentType : name),
+                            "agent": .string(agentType), "dir": .string(dir),
+                            "host": .string(crewdId), "computer": .string(targetHost.name),
+                        ])
+                    case .failure(let problem):
+                        reply(["ok": false, "error": .string("Couldn't start agent: \(problem.code) \(problem.argument)".trimmingCharacters(in: .whitespaces))])
+                    }
+                }
+            }
+            return
+        }
+
+        let spec = (request["agent"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spec.isEmpty else {
+            reply(["ok": false, "error": "Specify which agent."])
+            return
+        }
+        var found: [(HostModel, Agent)] = []
+        for host in orderedHosts {
+            guard hostMatches(host, computer: computer) else { continue }
+            for agent in host.agents {
+                if agent.id == spec || agent.name.caseInsensitiveCompare(spec) == .orderedSame {
+                    found.append((host, agent))
+                }
+            }
+        }
+        if found.isEmpty {
+            let suffix = computer.isEmpty ? "" : " on \(computer)"
+            reply(["ok": false, "error": .string("No agent called \"\(spec)\"\(suffix).")])
+            return
+        }
+        if found.count > 1 {
+            let list = found.map { "\($0.1.name) on \($0.0.name) (\($0.1.id))" }.joined(separator: ", ")
+            reply(["ok": false, "error": .string("Several agents are called \"\(spec)\": \(list). Use the id or computer.")])
+            return
+        }
+        let (host, target) = found[0]
+        guard host.state == .connected else {
+            reply(["ok": false, "error": .string("\(target.name) is on \(host.name), which isn't connected.")])
+            return
+        }
+        let crewdId = host.connection.welcome?.id ?? ""
+        let targetMeta: JSON = [
+            "host": .string(crewdId),
+            "computer": .string(host.name),
+            "session": .string(target.id),
+            "agent": .string(target.name),
+        ]
+
+        switch action {
+        case "peek":
+            let lines = max(1, min(200, Int(request["lines"].number ?? 60)))
+            let includeHistory = request["history"].bool ?? false
+            host.connection.peekDetail(target.id, lines: lines, history: includeHistory) { peekLines, history in
+                MainActor.assumeIsolated {
+                    guard let peekLines else {
+                        reply(["ok": false, "error": "Lost connection while reading the screen."])
+                        return
+                    }
+                    var out: [String: JSON] = [
+                        "ok": true,
+                        "lines": .array(peekLines.map { .string($0) }),
+                        "id": .string(target.id),
+                        "name": .string(target.name),
+                        "host": .string(crewdId),
+                        "computer": .string(host.name),
+                        "running": .bool(target.running),
+                        "busy": .bool(target.busy),
+                        "phase": .string(target.phase.rawValue),
+                        "activity": .string(target.activity),
+                        "observation": target.observation,
+                    ]
+                    if let history { out["history"] = history }
+                    reply(.object(out))
+                }
+            }
+        case "answer":
+            let reqId = (request["request"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let choice = (request["choice"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !reqId.isEmpty, !choice.isEmpty else {
+                reply(["ok": false, "error": "Both request and choice are required."])
+                return
+            }
+            host.connection.answer(target.id, requestID: reqId, choice: choice) { ok in
+                MainActor.assumeIsolated {
+                    if ok {
+                        reply(["ok": true, "id": .string(target.id), "name": .string(target.name),
+                               "host": .string(crewdId), "computer": .string(host.name)])
+                    } else {
+                        reply(["ok": false, "error": "That prompt is no longer waiting or the choice didn't match."])
+                    }
+                }
+            }
+        case "close":
+            if target.running && !confirmed {
+                reply([
+                    "ok": true,
+                    "needsApproval": true,
+                    "reason": "running",
+                    "summary": .string("Close running agent \(target.name) on \(host.name)"),
+                    "target": targetMeta,
+                ])
+                return
+            }
+            host.connection.close(target.id)
+            reply(["ok": true, "id": .string(target.id), "name": .string(target.name),
+                   "host": .string(crewdId), "computer": .string(host.name)])
+        case "restart":
+            if target.busy && !confirmed {
+                reply([
+                    "ok": true,
+                    "needsApproval": true,
+                    "reason": "busy",
+                    "summary": .string("Restart busy agent \(target.name) on \(host.name)"),
+                    "target": targetMeta,
+                ])
+                return
+            }
+            host.connection.restart(target.id)
+            reply(["ok": true, "id": .string(target.id), "name": .string(target.name),
+                   "host": .string(crewdId), "computer": .string(host.name)])
+        case "rename":
+            let newName = (request["name"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !newName.isEmpty else {
+                reply(["ok": false, "error": "New name can't be empty."])
+                return
+            }
+            host.connection.rename(target.id, to: newName)
+            reply(["ok": true, "id": .string(target.id), "name": .string(newName),
+                   "host": .string(crewdId), "computer": .string(host.name)])
+        default:
+            reply(["ok": false, "error": .string("Unknown fleet action \"\(action)\".")])
         }
     }
 }

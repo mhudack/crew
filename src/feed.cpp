@@ -341,6 +341,9 @@ void Backend::syncDecisions() {
         const QVariantMap entry = v.toMap();
         if (entry.value("kind") != QLatin1String("decision"))
             continue;
+        // Supervisor action cards (`a/...`) are owned and updated by the primary crewd.
+        if (entry.value("item").toMap().value("kind").toString() == QLatin1String("action"))
+            continue;
         const QString key = entry.value("key").toString();
         posted.insert(key);
         const QString state = entry.value("state").toString();

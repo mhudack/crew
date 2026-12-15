@@ -17,6 +17,7 @@
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
 #include "config.h"
+#include "mcp.h"
 #include "observer.h"
 #include "daemon.h"
 #include "protocol.h"
@@ -1107,6 +1108,7 @@ void usage(FILE *out) {
                  "       crewd --agents [OPTIONS]    Print JSON snapshot of all agents (local & remote).\n"
                  "       crewd --events [OPTIONS]    Stream live NDJSON agent state-change events.\n"
                  "       crewd --send AGENT MESSAGE  Ask another agent to do something.\n"
+                 "       crewd --mcp                 Run the stdio MCP tool server for the Supervisor.\n"
                  "       crewd --observe             Print recent activity without terminal content.\n"
                  "       crewd --capture-prompt ID   Print a redacted prompt layout for tests.\n"
                  "       crewd --hook STATE [KIND]\n"
@@ -1137,7 +1139,7 @@ int main(int argc, char *argv[]) {
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
     bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false,
-         sendMode = false;
+         sendMode = false, mcpMode = false;
     std::string capture;
     std::vector<std::string> subArgs;
     for (int i = 1; i < argc; ++i) {
@@ -1173,6 +1175,8 @@ int main(int argc, char *argv[]) {
             value(&capture);
             if (capture.empty())
                 return 2;
+        } else if (arg == "--mcp") {
+            mcpMode = true;
         } else if (arg == "--observe") {
             observe = true;
         } else if (arg == "--stdio") {
@@ -1227,6 +1231,8 @@ int main(int argc, char *argv[]) {
         return runEventsCli(socket, subArgs);
     if (sendMode)
         return runSendCli(socket, subArgs);
+    if (mcpMode)
+        return runMcpServer(socket);
     if (stdio)
         return relay(executablePath(argv[0]), socket, state);
     if (stopping)

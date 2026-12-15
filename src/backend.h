@@ -103,6 +103,8 @@ public:
     void setSupervisorWidth(int width);
     // Sends (or declines, or cancels) a message between agents.
     Q_INVOKABLE void approveMessage(const QString &hostKey, const QString &id, bool ok);
+    // Approves or declines a destructive action proposed by the Supervisor.
+    Q_INVOKABLE void approveAction(const QString &hostKey, const QString &id, bool ok);
     // Picks one of the choices an agent's question offered.
     Q_INVOKABLE void answerQuestion(const QString &hostKey, const QString &sessionId, const QString &requestId,
                                     const QString &choice);
@@ -185,6 +187,7 @@ signals:
 
 private:
     void handleAgentSend(Host *source, const QCborMap &message);
+    void handleFleetAction(Host *source, const QCborMap &message);
     void sendMessagePolicy(Host *host);
     void notePhase(Session *session);
     void syncDecisions();

@@ -35,9 +35,11 @@ target_compile_options(vterm PRIVATE -w)
 # crewd: the agents' terminals, in plain C++. The window shares only its
 # protocol.h, and links the rest for look mode and the tests.
 set(crewd_sources
+  crewd/actions.cpp crewd/actions.h
   crewd/config.cpp crewd/config.h
   crewd/daemon.cpp crewd/daemon.h
   crewd/loop.cpp crewd/loop.h
+  crewd/mcp.cpp crewd/mcp.h
   crewd/messages.cpp crewd/stream.cpp
   crewd/observer.cpp crewd/observer.h
   crewd/protocol.h

@@ -269,6 +269,8 @@ void Host::attachDevice(QIODevice *device) {
         hello.insert(QStringLiteral("fleet"), true);
     if (m_handlesMessages)
         hello.insert(QStringLiteral("messages"), true);
+    if (m_handlesActions)
+        hello.insert(QStringLiteral("actions"), true);
     hello.insert(QStringLiteral("stream"), true);
     m_channel->send(hello);
 }
@@ -506,6 +508,7 @@ void Host::received(const QCborMap &message) {
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
         m_supportsMessages = message.value("messages").toBool();
+        m_supportsActions = message.value("actions").toBool();
         m_supportsStream = message.value("stream").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
@@ -563,6 +566,8 @@ void Host::received(const QCborMap &message) {
         send(res);
     } else if (type == "agent_send_req") {
         emit agentSendRequest(message);
+    } else if (type == "fleet_action_req") {
+        emit fleetActionRequest(message);
     } else if (type == "stream") {
         QStringList seen;
         for (const QCborValue &key : message.value("seen").toArray())

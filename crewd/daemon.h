@@ -105,6 +105,9 @@ private:
         bool handlesFleet = false;
         // A window that resolves `crewd --send` across every computer.
         bool handlesMessages = false;
+        // A window or phone that resolves fleet actions (`peek`, `answer`,
+        // `start`, `close`, `restart`, `rename`) across every computer.
+        bool handlesActions = false;
         // A window or phone showing the Supervisor's stream from here.
         bool handlesStream = false;
         bool subscribedEvents = false;
@@ -133,6 +136,21 @@ private:
         Client *handler = nullptr;
         std::unique_ptr<Timer> timeout;
     };
+    struct PendingAction {
+        std::string id;
+        Value request;
+        Value decisionEntry;
+        int64_t created = 0;
+    };
+    struct PendingActionRelay {
+        Client *requester = nullptr;
+        Value requestId;
+        Client *handler = nullptr;
+        Value originalRequest;
+        std::string approvalActionId;
+        Value decisionEntry;
+        std::unique_ptr<Timer> timeout;
+    };
 
     void accept();
     void serve(int fd);
@@ -152,6 +170,12 @@ private:
     // Queues a message for `target`; returns {ok, id, status, to}.
     Value enqueueMessage(const Value &from, Terminal *target, const std::string &text);
     void approveMessage(const std::string &id, bool ok);
+    void handleFleetAction(Client *client, const Value &message);
+    Client *findActionHandler(Client *preferred) const;
+    void finishFleetAction(int64_t relayId, const Value &result);
+    Value executeLocalAction(const Value &message, bool confirmed);
+    Value queueActionApproval(const Value &request, const Value &checkResult);
+    void approveAction(Client *approver, const std::string &id, bool ok);
     void deliverMessages();
     Value messageList() const;
     void broadcastMessages();
@@ -207,10 +231,12 @@ private:
     std::string m_socketPath;
     std::string m_hookProgram;
     std::vector<AgentMessage> m_messages;
+    std::vector<PendingAction> m_pendingActions;
     std::string m_streamFile;
     std::vector<Value> m_stream;
     Timer m_saveStream;
     std::map<int64_t, PendingRelay> m_pendingSends;
+    std::map<int64_t, PendingActionRelay> m_pendingActionRelays;
     // When each sender's recent messages were sent, for the loop guard.
     std::map<std::string, std::deque<int64_t>> m_recentSends;
     bool m_askBeforeMessages = true;

@@ -58,7 +58,7 @@ void Daemon::postToStream(Client *client, const Value &entries) {
     }
     if (m_stream.size() > streamLimit)
         m_stream.erase(m_stream.begin(), m_stream.begin() + (m_stream.size() - streamLimit));
-    if (seen.size())
+    if (seen.size() && client)
         send(client, Value::map({{"t", "stream"}, {"list", Value::array()}, {"seen", seen}}));
     if (!changed.size())
         return;
@@ -68,6 +68,10 @@ void Daemon::postToStream(Client *client, const Value &entries) {
 
 void Daemon::clearStream() {
     m_stream.clear();
+    if (!m_pendingActions.empty()) {
+        m_pendingActions.clear();
+        saveLater();
+    }
     broadcastStream(Value::array(), true);
     m_saveStream.start();
 }

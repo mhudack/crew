@@ -4,6 +4,7 @@
 // that agent is idle. A window that's connected finds agents on every
 // computer; without one, only this computer's agents can be reached.
 
+#include "actions.h"
 #include "daemon.h"
 #include "system.h"
 
@@ -43,8 +44,9 @@ void Daemon::agentSend(Client *client, const Value &message) {
         result.insert("r", request);
         send(client, result);
     };
-    Terminal *sender = byId(message["from"].toString());
-    if (!sender) {
+    const bool fromSupervisor = message["supervisor"].toBool();
+    Terminal *sender = fromSupervisor ? nullptr : byId(message["from"].toString());
+    if (!fromSupervisor && !sender) {
         reply(failure("Only an agent running in Crew can send messages."));
         return;
     }
@@ -62,7 +64,9 @@ void Daemon::agentSend(Client *client, const Value &message) {
         reply(failure("Say which agent it's for."));
         return;
     }
-    const Value from = Value::map({{"id", sender->id()}, {"name", sender->name()}, {"computer", hostName()}});
+    const Value from = fromSupervisor
+        ? Value::map({{"id", "supervisor"}, {"name", "Supervisor"}, {"computer", hostName()}})
+        : Value::map({{"id", sender->id()}, {"name", sender->name()}, {"computer", hostName()}});
 
     Client *window = nullptr;
     for (const auto &candidate : m_clients)
@@ -145,6 +149,8 @@ Value Daemon::enqueueMessage(const Value &from, Terminal *target, const std::str
     recent.push_back(message.created);
     if (recent.size() > loopLimit)
         message.reason = "many";
+    else if (isDestructiveCommand(text))
+        message.reason = "destructive";
     else if (target->skipPermissions())
         message.reason = "unprompted";
     message.approved = !m_askBeforeMessages && message.reason.empty();
@@ -191,9 +197,12 @@ void Daemon::deliverMessages() {
             ++it;
             continue;
         }
-        const std::string line = "[Crew] Message from agent \"" + it->from["name"].toString() + "\" on " +
-            it->from["computer"].toString() + ", not from the user (reply with: crewd --send " +
-            it->from["id"].toString() + " \"...\"): " + it->text;
+        const bool fromSupervisor = it->from["id"].toString() == "supervisor";
+        const std::string line = fromSupervisor
+            ? "[Crew] Message from Supervisor: " + it->text
+            : "[Crew] Message from agent \"" + it->from["name"].toString() + "\" on " +
+                  it->from["computer"].toString() + ", not from the user (reply with: crewd --send " +
+                  it->from["id"].toString() + " \"...\"): " + it->text;
         if (target->sendMessage(line)) {
             it = m_messages.erase(it);
             changed = true;
