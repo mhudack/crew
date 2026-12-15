@@ -29,7 +29,7 @@ The desktop app is native to **macOS and Linux**. You can run everything locally
 
 A small background service called `crewd` watches each terminal on the computer where it runs. It keeps recent activity in memory, even when no window is open. You can see which agents need you without sending their output to a model.
 
-When Crew recognizes a yes/no prompt or a numbered menu, you can answer through Supervisor or tap **Review** on iPhone. Crew checks the prompt again just before sending the key. If the choices changed or someone already answered from another device, the old reply won’t go through. You can always type directly into the terminal.
+When Crew recognizes a yes/no prompt or a numbered menu, it shows the question with its choices as buttons in the desktop Supervisor panel. You can also answer through Supervisor or tap **Review** on iPhone. Crew checks the prompt again just before sending the key. If the choices changed or someone already answered from another device, the old reply won’t go through. You can always type directly into the terminal.
 
 [How Crew recognizes prompts and handles stale replies](docs/observer.md)
 
@@ -62,7 +62,7 @@ The desktop app reads `GEMINI_API_KEY` from its environment or `~/.config/crew/g
 
 Agents can ask each other to do things: `crewd --send website "The API returns cards now; update the layout"`. Crew teaches them the command, finds the agent on any connected computer, and types the message in once that agent is idle, saying who it's from so the agent can reply the same way.
 
-By default each message waits for your approval. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
+By default each message waits for you in the Supervisor panel: **Send** or **Decline** it there. To let them through without asking, choose **Send without asking** in **Settings → Agents**. A burst of messages from one agent, or a message for an agent running without permission prompts, still waits for you.
 
 ### Codex Supervisor
 

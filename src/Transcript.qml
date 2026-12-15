@@ -192,6 +192,181 @@ Rectangle {
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: win.line; visible: !!win.session }
 
+        // What's waiting for you to decide: messages between agents, and
+        // agents' questions Crew recognized. The buttons answer them.
+        ColumnLayout {
+            id: approvals
+            objectName: "approvals"
+            Layout.fillWidth: true
+            Layout.fillHeight: false
+            visible: backend.approvals.length > 0 || problem.length > 0
+            spacing: 0
+
+            // Why the last answer didn't go through.
+            property string problem: ""
+            Connections {
+                target: backend
+                function onApprovalFailed(reason) { approvals.problem = reason }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                Layout.leftMargin: 16
+                Layout.rightMargin: 16
+                Layout.topMargin: 10
+                text: qsTr("Waiting for you")
+                color: win.faint
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+                visible: backend.approvals.length > 0
+            }
+            Text {
+                objectName: "approvalProblem"
+                Layout.fillWidth: true
+                Layout.leftMargin: 16
+                Layout.rightMargin: 16
+                Layout.topMargin: 8
+                visible: approvals.problem.length > 0
+                text: approvals.problem
+                textFormat: Text.PlainText
+                color: win.amber
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Flickable {
+                id: cardScroll
+                readonly property real wanted: Math.min(cards.implicitHeight + 16, panel.height * 0.45)
+                Layout.fillWidth: true
+                Layout.fillHeight: false
+                Layout.preferredHeight: wanted
+                Layout.maximumHeight: wanted
+                contentHeight: cards.implicitHeight + 16
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                Column {
+                    id: cards
+                    x: 12
+                    y: 8
+                    width: cardScroll.width - 24
+                    spacing: 8
+
+                    Repeater {
+                        model: backend.approvals
+                        delegate: Rectangle {
+                            id: card
+                            required property var modelData
+                            readonly property bool isMessage: modelData.kind === "message"
+                            readonly property bool several: backend.hosts.length > 1
+                            objectName: "approval:" + (isMessage ? modelData.id : modelData.request)
+                            width: cards.width
+                            height: body.implicitHeight + 20
+                            radius: win.smallRadius
+                            color: win.bg
+                            border.color: card.isMessage && card.modelData.queued ? win.line : Qt.alpha(win.amber, 0.6)
+
+                            ColumnLayout {
+                                id: body
+                                x: 10
+                                y: 10
+                                width: parent.width - 20
+                                spacing: 6
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: win.ink
+                                    font.pixelSize: 12
+                                    font.weight: Font.DemiBold
+                                    text: card.isMessage
+                                          ? qsTr("%1 → %2").arg(card.modelData.from + (card.several ? " · " + card.modelData.fromComputer : ""))
+                                                           .arg(card.modelData.to + (card.several ? " · " + card.modelData.computer : ""))
+                                          : qsTr("%1 asks").arg(card.modelData.agent + (card.several ? " · " + card.modelData.computer : ""))
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: text.length > 0
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: win.amber
+                                    font.pixelSize: 11
+                                    text: !card.isMessage ? ""
+                                        : card.modelData.queued ? ""
+                                        : card.modelData.reason === "many" ? qsTr("%1 has sent a lot of messages lately.").arg(card.modelData.from)
+                                        : card.modelData.reason === "unprompted" ? qsTr("%1 runs without permission prompts.").arg(card.modelData.to)
+                                        : ""
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 8
+                                    elide: Text.ElideRight
+                                    color: win.dim
+                                    font.pixelSize: 12
+                                    text: card.isMessage ? card.modelData.text : card.modelData.question
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    visible: card.isMessage && card.modelData.queued
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: win.faint
+                                    font.pixelSize: 11
+                                    text: qsTr("Approved. Waiting until %1 is idle.").arg(card.modelData.to || "")
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    // A message: send or decline it; once approved, it can still be cancelled.
+                                    FlatButton {
+                                        objectName: "approvalSend"
+                                        visible: card.isMessage && !card.modelData.queued
+                                        primary: true
+                                        label: qsTr("Send")
+                                        description: qsTr("Send this message to %1").arg(card.modelData.to || "")
+                                        onClicked: { approvals.problem = ""; backend.approveMessage(card.modelData.host, card.modelData.id, true) }
+                                    }
+                                    FlatButton {
+                                        objectName: "approvalDecline"
+                                        visible: card.isMessage
+                                        label: card.modelData.queued ? qsTr("Cancel") : qsTr("Decline")
+                                        onClicked: { approvals.problem = ""; backend.approveMessage(card.modelData.host, card.modelData.id, false) }
+                                    }
+                                    // A question: its own choices, as the agent offered them.
+                                    Repeater {
+                                        model: card.isMessage ? [] : card.modelData.choices
+                                        delegate: FlatButton {
+                                            required property var modelData
+                                            objectName: "approvalChoice:" + modelData.label
+                                            label: modelData.label
+                                            onClicked: {
+                                                approvals.problem = ""
+                                                backend.answerQuestion(card.modelData.host, card.modelData.session,
+                                                                       card.modelData.request, modelData.choice)
+                                            }
+                                        }
+                                    }
+                                    FlatButton {
+                                        objectName: "approvalShow"
+                                        visible: !card.isMessage
+                                        label: qsTr("Show")
+                                        description: qsTr("Show %1's terminal").arg(card.modelData.agent || "")
+                                        onClicked: backend.showAgent(card.modelData.host, card.modelData.session)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle { Layout.fillWidth: true; height: 1; color: win.line }
+        }
+
         // No key yet, or something else in the way.
         ColumnLayout {
             objectName: "voiceProblem"

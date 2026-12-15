@@ -787,7 +787,7 @@ Rectangle {
                             }
                         }
                         Hint {
-                            text: qsTr("Agents can ask each other to do things with crewd --send. A burst of messages from one agent, or one for an agent running without permission prompts, always waits for you.")
+                            text: qsTr("Agents can ask each other to do things with crewd --send. Messages you need to approve wait in the Supervisor panel. A burst of messages from one agent, or one for an agent running without permission prompts, always waits for you.")
                         }
                     }
 

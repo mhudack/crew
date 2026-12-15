@@ -33,6 +33,11 @@ class Backend : public QObject {
     Q_PROPERTY(QString lastAgent READ lastAgent NOTIFY lastAgentChanged)
     // Whether a message one agent sends another (`crewd --send`) waits for
     // the person to approve it. It's told to every computer's crewd.
+    // What's waiting for the person to decide, on every computer: messages
+    // between agents, and agents' questions Crew recognized (a permission
+    // prompt, a yes/no or a menu). Each a map with `kind` "message" or
+    // "question".
+    Q_PROPERTY(QVariantList approvals READ approvals NOTIFY approvalsChanged)
     Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
                    NOTIFY askBeforeAgentMessagesChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
@@ -69,6 +74,13 @@ public:
     void setSupervisorOpen(bool open);
     QString lastAgent() const { return m_lastAgent; }
     bool askBeforeAgentMessages() const { return m_askBeforeAgentMessages; }
+    QVariantList approvals() const;
+    // Sends (or declines, or cancels) a message between agents.
+    Q_INVOKABLE void approveMessage(const QString &hostKey, const QString &id, bool ok);
+    // Picks one of the choices an agent's question offered.
+    Q_INVOKABLE void answerQuestion(const QString &hostKey, const QString &sessionId, const QString &requestId,
+                                    const QString &choice);
+    Q_INVOKABLE void showAgent(const QString &hostKey, const QString &sessionId);
     void setAskBeforeAgentMessages(bool ask);
     QList<QObject *> hosts() const;
     QString lastHost() const { return m_lastHost; }
@@ -135,6 +147,9 @@ signals:
     void supervisorOpenChanged();
     void lastAgentChanged();
     void askBeforeAgentMessagesChanged();
+    void approvalsChanged();
+    // An answer didn't go through: the question had changed or gone.
+    void approvalFailed(const QString &reason);
     void hostsChanged();
     void lastHostChanged();
     void syncStateChanged();

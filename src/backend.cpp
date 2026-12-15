@@ -273,6 +273,10 @@ void Backend::connectHostSignals(Host *host) {
         handleAgentSend(host, message);
     });
     connect(host, &Host::stateChanged, this, [this, host] { sendMessagePolicy(host); });
+    connect(host, &Host::messagesChanged, this, &Backend::approvalsChanged);
+    connect(host, &Host::sessionMetaUpdated, this, &Backend::approvalsChanged);
+    connect(host, &Host::sessionsChanged, this, &Backend::approvalsChanged);
+    connect(host, &Host::stateChanged, this, &Backend::approvalsChanged);
     connect(host, &Host::stateChanged, this, [this, host] {
         if (!host->connected() && m_codexSupervisor && m_codexSupervisor->host() == host) {
             m_codexSupervisor.clear();

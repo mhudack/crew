@@ -91,3 +91,76 @@ void Backend::handleAgentSend(Host *source, const QCborMap &message) {
         reply(result);
     });
 }
+
+QVariantList Backend::approvals() const {
+    QVariantList out;
+    for (Host *host : std::as_const(m_hosts)) {
+        if (!host->connected())
+            continue;
+        for (const QCborValue &value : host->messages()) {
+            const QCborMap m = value.toMap();
+            const QCborMap from = m.value("from").toMap();
+            out.append(QVariantMap{{"kind", "message"},
+                                   {"host", host->key()},
+                                   {"computer", host->name()},
+                                   {"id", m.value("id").toString()},
+                                   {"from", from.value("name").toString()},
+                                   {"fromComputer", from.value("computer").toString()},
+                                   {"to", m.value("to").toMap().value("name").toString()},
+                                   {"text", m.value("text").toString()},
+                                   {"reason", m.value("reason").toString()},
+                                   // Approved, and waiting for its agent to be idle.
+                                   {"queued", m.value("approved").toBool()}});
+        }
+    }
+    for (const Session *s : m_sessions) {
+        Host *host = s->host();
+        if (!host || !host->connected() || !s->running() || s->kind() == QLatin1String("auth"))
+            continue;
+        const QCborMap request = s->observation().value("request").toMap();
+        const QString requestId = request.value("id").toString();
+        QVariantList choices;
+        for (const QCborValue &value : request.value("choices").toArray()) {
+            const QCborMap choice = value.toMap();
+            choices.append(QVariantMap{{"choice", choice.value("choice").toString()},
+                                       {"label", choice.value("label").toString()}});
+        }
+        if (requestId.isEmpty() || choices.isEmpty())
+            continue;
+        out.append(QVariantMap{{"kind", "question"},
+                               {"host", host->key()},
+                               {"computer", host->name()},
+                               {"session", s->id()},
+                               {"agent", s->name()},
+                               {"request", requestId},
+                               {"question", request.value("question").toString()},
+                               {"choices", choices}});
+    }
+    return out;
+}
+
+void Backend::approveMessage(const QString &hostKey, const QString &id, bool ok) {
+    if (Host *host = hostByKey(hostKey); host && host->connected())
+        host->send({{"t", "approve_message"}, {"id", id}, {"ok", ok}});
+}
+
+void Backend::answerQuestion(const QString &hostKey, const QString &sessionId, const QString &requestId,
+                             const QString &choice) {
+    Host *host = hostByKey(hostKey);
+    Session *session = host ? host->session(sessionId) : nullptr;
+    if (!session || !host->connected()) {
+        emit approvalFailed(tr("That agent isn't connected. Nothing was sent."));
+        return;
+    }
+    const QString name = session->name();
+    host->answer(sessionId, requestId, choice, [this, name](bool ok) {
+        if (!ok)
+            emit approvalFailed(tr("%1's question changed, so nothing was sent. Check its terminal.").arg(name));
+    });
+}
+
+void Backend::showAgent(const QString &hostKey, const QString &sessionId) {
+    if (Host *host = hostByKey(hostKey))
+        if (Session *session = host->session(sessionId))
+            select(session);
+}

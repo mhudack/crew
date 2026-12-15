@@ -3373,6 +3373,55 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!input->hasActiveFocus());
 
+        // What's waiting for you shows in the panel, with buttons that answer
+        // it: a message from another agent, sent once approved...
+        auto *approvals = item(window->contentItem(), "approvals");
+        QVERIFY(approvals && !approvals->isVisible());
+        const auto press = [&](const char *name) {
+            auto *button = item(window->contentItem(), name);
+            QVERIFY2(button && button->isVisible(), name);
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              button->mapToScene(QPointF(button->width() / 2, button->height() / 2)).toPoint());
+        };
+        Session *asked = backend.session(0);
+        crewd::Terminal *askedTerminal = nullptr;
+        for (auto *t : rig.crewd().terminals())
+            if (QString::fromStdString(t->id()) == asked->id())
+                askedTerminal = t;
+        QVERIFY(askedTerminal);
+        asked->writeRaw("\r");
+        bool queued = false;
+        rig.local()->request({{"t", "agent_message"}, {"to", asked->id()}, {"text", "Please run the linter"},
+                              {"from", QCborMap{{"id", "elsewhere"}, {"name", "helper"}, {"computer", "far"}}}},
+                             [&](const QCborMap &reply) { queued = reply.value("status").toString() == "approval"; });
+        QTRY_VERIFY(queued);
+        QTRY_VERIFY(approvals->isVisible());
+        QCOMPARE(backend.approvals().size(), 1);
+        QTest::qWait(1200);
+        QVERIFY(!screen(askedTerminal).contains("Please run the linter"));
+        press("approvalSend");
+        QTRY_VERIFY(screen(askedTerminal).contains("Please run the linter"));
+        QTRY_VERIFY(!approvals->isVisible());
+
+        // ...and an agent's permission question, answered with its own choice,
+        // once the agent (cat) is done repeating the message.
+        QTRY_COMPARE(screen(askedTerminal).count("Please run the linter"), 2);
+        QTRY_VERIFY(!askedTerminal->busy());
+        // Where an agent asks: at the bottom of its screen.
+        askedTerminal->feed("\033[2J\033[" + std::to_string(askedTerminal->rows()) + ";1HContinue? (y/n)");
+        askedTerminal->hook("blocked", "permission", "Continue?");
+        QTRY_VERIFY(approvals->isVisible());
+        QCOMPARE(backend.approvals().first().toMap().value("kind").toString(), QString("question"));
+        QStringList labels;
+        for (const QVariant &c : backend.approvals().first().toMap().value("choices").toList())
+            labels << c.toMap().value("label").toString();
+        QVERIFY2(labels.contains("No"), qPrintable(labels.join(',')));
+        press("approvalChoice:No");
+        QTRY_VERIFY(screen(askedTerminal).contains("(y/n)n"));
+        // The agent goes on, and the question goes with it.
+        askedTerminal->hook("working", "");
+        QTRY_VERIFY(!approvals->isVisible());
+
         // Settings: Ctrl+, (Cmd+, on macOS, which Qt calls Ctrl too).
         auto *settings = item(window->contentItem(), "settings");
         QVERIFY(settings && !settings->isVisible());
