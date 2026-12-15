@@ -3439,6 +3439,22 @@ private slots:
         const auto click = [&](const char *name) {
             auto *target = item(window->contentItem(), name);
             QVERIFY2(target && target->isVisible(), name);
+            if (auto *flick = item(window->contentItem(), "settingsFlick")) {
+                for (QQuickItem *p = target->parentItem(); p; p = p->parentItem()) {
+                    if (p == flick) {
+                        QTest::qWait(20);
+                        const qreal top = target->mapToItem(flick, QPointF(0, 0)).y();
+                        const qreal bottom = top + target->height();
+                        if (top < 0 || bottom > flick->height()) {
+                            const qreal curY = flick->property("contentY").toReal();
+                            const qreal maxY = qMax<qreal>(0, flick->property("contentHeight").toReal() - flick->height());
+                            flick->setProperty("contentY", qBound<qreal>(0, curY + top - flick->height() / 3, maxY));
+                            QTest::qWait(20);
+                        }
+                        break;
+                    }
+                }
+            }
             QTest::mouseClick(window, Qt::LeftButton, {},
                               target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint());
         };
