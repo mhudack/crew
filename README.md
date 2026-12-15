@@ -45,6 +45,8 @@ When Crew recognizes a yes/no prompt or a numbered menu, it shows the question w
 
 > Start a new Claude Code agent in `~/work/api` on devbox and call it review.
 
+On desktop the Supervisor panel is one stream: what you and the Supervisor said, what it did, agents that finished, need you or failed, and decisions waiting for you. Decisions arrive as cards with buttons, and once decided, they become a line saying how they ended. Drag the panel's left edge to make it wider.
+
 Supervisor can read live terminal screens, brief you on recent activity, start agents, give them instructions and answer recognized prompts. It can also bring an agent to the foreground or close it. It asks for confirmation before closing an agent or carrying out actions it recognizes as destructive. Check the terminal before approving a sensitive operation.
 
 **Gemini setup and privacy.** Add your own [Gemini API key](https://aistudio.google.com/apikey) in **Settings → Voice**. The Supervisor panel uses Gemini for typed and spoken conversations. While Supervisor is active, Google can receive your messages, microphone audio when enabled, agent names, recent activity, prompts and terminal text. Use the terminals directly if you want to keep that context out of Supervisor.

@@ -548,7 +548,7 @@ void Voice::noticeAlreadyWaiting() {
         const QString line = agent.question.isEmpty()
                                  ? QStringLiteral("%1 needs you").arg(agent.name)
                                  : QStringLiteral("%1 needs you: %2").arg(agent.name, agent.question);
-        note("note", line);
+        note("status", line);
     }
 }
 
@@ -1124,7 +1124,7 @@ void Voice::announce() {
     QStringList ids;
     const QString text = m_announcer.take(&ids);
     for (const QString &line : text.split('\n'))
-        note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
+        note("status", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
     const QList<voice::Agent> all = m_agents->agents();
     QList<voice::Agent> targets;
     QSet<QString> seen;
@@ -1196,7 +1196,7 @@ void Voice::announceTyped() {
     if (text.isEmpty())
         return;
     for (const QString &line : text.split('\n'))
-        note("note", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
+        note("status", line.startsWith(QLatin1String("[crew] ")) ? line.mid(7) : line);
     const QList<voice::Agent> all = m_agents->agents();
     for (const QString &id : std::as_const(ids)) {
         for (const voice::Agent &a : all)
@@ -1641,7 +1641,7 @@ void Voice::note(const QString &who, const QString &text, bool append) {
     }
     if (trimmed.isEmpty())
         return;
-    m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}});
+    m_transcript.append(QVariantMap{{"who", who}, {"text", trimmed}, {"at", QDateTime::currentMSecsSinceEpoch()}});
     if (m_transcript.size() > transcriptLimit)
         m_transcript.removeFirst();
     if (append)

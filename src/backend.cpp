@@ -67,6 +67,15 @@ QString crewdProgram() {
 } // namespace
 
 Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObject *parent) : QObject(parent) {
+    // Many changes at once make one pass over what's waiting.
+    connect(this, &Backend::approvalsChanged, this, [this] {
+        if (std::exchange(m_decisionsPending, true))
+            return;
+        QTimer::singleShot(0, this, [this] {
+            m_decisionsPending = false;
+            syncDecisions();
+        });
+    });
     const QString directory = stateDirectory.isEmpty()
         ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/crew"
         : stateDirectory;
@@ -269,6 +278,7 @@ void Backend::connectHostSignals(Host *host) {
     });
     connect(host, &Host::stateChanged, this, [this, host] { sendMessagePolicy(host); });
     connect(host, &Host::messagesChanged, this, &Backend::approvalsChanged);
+    connect(host, &Host::sessionMetaUpdated, this, &Backend::notePhase);
     connect(host, &Host::sessionMetaUpdated, this, &Backend::approvalsChanged);
     connect(host, &Host::sessionsChanged, this, &Backend::approvalsChanged);
     connect(host, &Host::stateChanged, this, &Backend::approvalsChanged);
@@ -1153,6 +1163,7 @@ void Backend::load() {
             m_tabOrder << k;
     m_supervisorOpen = state.value("supervisorOpen").toBool(false);
     m_askBeforeAgentMessages = state.value("askBeforeAgentMessages").toBool(true);
+    m_supervisorWidth = qBound(260, state.value("supervisorWidth").toInt(340), 1000);
 }
 
 void Backend::save() {
@@ -1184,7 +1195,8 @@ void Backend::save() {
     }
     QJsonObject state{{"fontSize", m_fontSize}, {"lastAgent", m_lastAgent}, {"lastHost", m_lastHost},
                       {"hosts", remotes}, {"seen", seen}, {"supervisorOpen", m_supervisorOpen},
-                      {"askBeforeAgentMessages", m_askBeforeAgentMessages}};
+                      {"askBeforeAgentMessages", m_askBeforeAgentMessages},
+                      {"supervisorWidth", m_supervisorWidth}};
     if (!m_tabOrder.isEmpty())
         state.insert("tabOrder", QJsonArray::fromStringList(m_tabOrder));
     if (Session *shown = m_sessions.value(m_current); shown && shown->host())

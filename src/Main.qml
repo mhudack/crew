@@ -735,7 +735,9 @@ ApplicationWindow {
                 Transcript {
                     id: supervisor
                     visible: win.showTranscript
-                    Layout.preferredWidth: 320
+                    // Dragged wider or narrower by its left edge; the
+                    // terminal keeps at least 420 pixels.
+                    Layout.preferredWidth: Math.max(260, Math.min(backend.supervisorWidth, win.width - 420))
                     Layout.fillHeight: true
                     onClosed: win.closeSupervisor()
                 }

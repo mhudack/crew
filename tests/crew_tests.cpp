@@ -3361,15 +3361,22 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!input->hasActiveFocus());
 
-        // What's waiting for you shows in the panel, with buttons that answer
-        // it: a message from another agent, sent once approved...
-        auto *approvals = item(window->contentItem(), "approvals");
-        QVERIFY(approvals && !approvals->isVisible());
+        // The Supervisor panel is one stream: decisions come in as cards with
+        // buttons, and become a line saying how they ended. First a message
+        // from another agent, sent once approved...
+        auto *chip = item(window->contentItem(), "waitingChip");
+        QVERIFY(chip && !chip->isVisible());
         const auto press = [&](const char *name) {
             auto *button = item(window->contentItem(), name);
             QVERIFY2(button && button->isVisible(), name);
             QTest::mouseClick(window, Qt::LeftButton, {},
                               button->mapToScene(QPointF(button->width() / 2, button->height() / 2)).toPoint());
+        };
+        const auto feedHas = [&](const QString &kind, const QString &key, const QString &value) {
+            for (const QVariant &v : backend.feed())
+                if (v.toMap().value("kind") == kind && v.toMap().value(key) == value)
+                    return true;
+            return false;
         };
         Session *asked = backend.session(0);
         crewd::Terminal *askedTerminal = nullptr;
@@ -3383,32 +3390,44 @@ private slots:
                               {"from", QCborMap{{"id", "elsewhere"}, {"name", "helper"}, {"computer", "far"}}}},
                              [&](const QCborMap &reply) { queued = reply.value("status").toString() == "approval"; });
         QTRY_VERIFY(queued);
-        QTRY_VERIFY(approvals->isVisible());
-        QCOMPARE(backend.approvals().size(), 1);
+        QTRY_VERIFY(chip->isVisible());
+        QTRY_VERIFY(item(window->contentItem(), "decision:open"));
         QTest::qWait(1200);
         QVERIFY(!screen(askedTerminal).contains("Please run the linter"));
         press("approvalSend");
         QTRY_VERIFY(screen(askedTerminal).contains("Please run the linter"));
-        QTRY_VERIFY(!approvals->isVisible());
+        QTRY_VERIFY(!chip->isVisible());
+        QTRY_VERIFY(feedHas("decision", "state", "delivered"));
+        QTRY_VERIFY(item(window->contentItem(), "decision:delivered"));
 
-        // ...and an agent's permission question, answered with its own choice,
-        // once the agent (cat) is done repeating the message.
+        // ...then an agent's permission question, answered with its own
+        // choice, once the agent (cat) is done repeating the message.
         QTRY_COMPARE(screen(askedTerminal).count("Please run the linter"), 2);
         QTRY_VERIFY(!askedTerminal->busy());
         // Where an agent asks: at the bottom of its screen.
         askedTerminal->feed("\033[2J\033[" + std::to_string(askedTerminal->rows()) + ";1HContinue? (y/n)");
         askedTerminal->hook("blocked", "permission", "Continue?");
-        QTRY_VERIFY(approvals->isVisible());
-        QCOMPARE(backend.approvals().first().toMap().value("kind").toString(), QString("question"));
-        QStringList labels;
-        for (const QVariant &c : backend.approvals().first().toMap().value("choices").toList())
-            labels << c.toMap().value("label").toString();
-        QVERIFY2(labels.contains("No"), qPrintable(labels.join(',')));
+        QTRY_VERIFY(chip->isVisible());
         press("approvalChoice:No");
         QTRY_VERIFY(screen(askedTerminal).contains("(y/n)n"));
-        // The agent goes on, and the question goes with it.
+        QTRY_VERIFY(feedHas("decision", "state", "answered"));
+        // The agent goes on, the question goes with it, and when it's done
+        // that's in the stream too.
         askedTerminal->hook("working", "");
-        QTRY_VERIFY(!approvals->isVisible());
+        QTRY_VERIFY(!chip->isVisible());
+        askedTerminal->hook("done", "");
+        QTRY_VERIFY(feedHas("event", "event", "finished"));
+
+        // The panel's left edge drags it wider.
+        auto *edge = item(window->contentItem(), "supervisorResize");
+        QVERIFY(edge && edge->isVisible());
+        const int before = backend.supervisorWidth();
+        const QPoint grab = edge->mapToScene(QPointF(edge->width() / 2, 200)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, grab);
+        QTest::mouseMove(window, grab - QPoint(40, 0));
+        QTest::mouseMove(window, grab - QPoint(80, 0));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, grab - QPoint(80, 0));
+        QTRY_VERIFY(backend.supervisorWidth() > before + 40);
 
         // Settings: Ctrl+, (Cmd+, on macOS, which Qt calls Ctrl too).
         auto *settings = item(window->contentItem(), "settings");
@@ -4813,6 +4832,45 @@ JSON
         EmbeddedCrewd crewd(dir.path() + "/crewd", dir.path() + "/crewd.sock", {});
         QCOMPARE(crewd.daemon().terminals().size(), size_t(1));
         QCOMPARE(crewd.daemon().terminal(0)->name(), std::string("api"));
+    }
+
+    void feedPostsWhatAgentsDid() {
+        // The Supervisor panel's stream: an agent that needs you without a
+        // question Crew can answer, one that finishes after real work, and
+        // one that fails. Nothing for what agents were already doing.
+        Rig rig({{"claude", {"/bin/sh", "-c", "printf 'ready\\n'; cat"}}});
+        QTRY_VERIFY(rig.local()->connected());
+        QCOMPARE(create(*rig.backend, "local", "claude", rig.dir.path(), "api"), QString());
+        auto *api = rig.local()->sessions().first();
+        api->attach(10, 80);
+        QTRY_VERIFY(screen(api).contains("ready"));
+        auto *term = rig.crewd().terminal(0);
+        const auto events = [&](const QString &which) {
+            int n = 0;
+            for (const QVariant &v : rig.backend->feed())
+                n += v.toMap().value("kind") == "event" && v.toMap().value("event") == which;
+            return n;
+        };
+        // Signing in: it needs you, and there's no question to answer here.
+        term->hook("blocked", "auth", "Sign in");
+        QTRY_COMPARE(events("needsYou"), 1);
+        // A short burst of work ending without "done" isn't news; "done" is.
+        term->hook("working", "");
+        QTRY_COMPARE(api->phase(), QString("working"));
+        term->hook("idle", "");
+        QTest::qWait(200);
+        QCOMPARE(events("finished"), 0);
+        term->hook("working", "");
+        QTRY_COMPARE(api->phase(), QString("working"));
+        term->hook("done", "");
+        QTRY_COMPARE(events("finished"), 1);
+        // Failing.
+        term->stop();
+        QTRY_COMPARE(events("failed"), 1);
+        for (const QVariant &v : rig.backend->feed()) {
+            QCOMPARE(v.toMap().value("agent").toString(), QString("api"));
+            QVERIFY(v.toMap().value("at").toLongLong() > 0);
+        }
     }
 
     void agentsMessageEachOther() {

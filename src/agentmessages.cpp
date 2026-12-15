@@ -140,8 +140,16 @@ QVariantList Backend::approvals() const {
 }
 
 void Backend::approveMessage(const QString &hostKey, const QString &id, bool ok) {
-    if (Host *host = hostByKey(hostKey); host && host->connected())
-        host->send({{"t", "approve_message"}, {"id", id}, {"ok", ok}});
+    Host *host = hostByKey(hostKey);
+    if (!host || !host->connected())
+        return;
+    bool queued = false;
+    for (const QCborValue &v : host->messages())
+        if (v.toMap().value("id").toString() == id)
+            queued = v.toMap().value("approved").toBool();
+    resolve(QStringLiteral("m/%1/%2").arg(hostKey, id),
+            ok ? QStringLiteral("sent") : queued ? QStringLiteral("cancelled") : QStringLiteral("declined"));
+    host->send({{"t", "approve_message"}, {"id", id}, {"ok", ok}});
 }
 
 void Backend::answerQuestion(const QString &hostKey, const QString &sessionId, const QString &requestId,
@@ -153,9 +161,17 @@ void Backend::answerQuestion(const QString &hostKey, const QString &sessionId, c
         return;
     }
     const QString name = session->name();
-    host->answer(sessionId, requestId, choice, [this, name](bool ok) {
-        if (!ok)
+    QString label = choice;
+    for (const QCborValue &v : session->observation().value("request").toMap().value("choices").toArray())
+        if (v.toMap().value("choice").toString() == choice)
+            label = v.toMap().value("label").toString();
+    const QString key = QStringLiteral("q/%1/%2/%3").arg(hostKey, sessionId, requestId);
+    resolve(key, QStringLiteral("answered"), label);
+    host->answer(sessionId, requestId, choice, [this, name, key](bool ok) {
+        if (!ok) {
+            m_resolutions.remove(key);
             emit approvalFailed(tr("%1's question changed, so nothing was sent. Check its terminal.").arg(name));
+        }
     });
 }
 

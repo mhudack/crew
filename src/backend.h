@@ -38,6 +38,13 @@ class Backend : public QObject {
     // prompt, a yes/no or a menu). Each a map with `kind` "message" or
     // "question".
     Q_PROPERTY(QVariantList approvals READ approvals NOTIFY approvalsChanged)
+    // The Supervisor panel's stream, besides what was said: agents that
+    // finished, need you or failed (`kind` "event"), and every decision
+    // (`kind` "decision", with `state` open, queued, or how it ended), each
+    // with `at`, when it happened, in Unix milliseconds. Oldest first.
+    Q_PROPERTY(QVariantList feed READ feed NOTIFY feedChanged)
+    // How wide the Supervisor panel is, in pixels; remembered.
+    Q_PROPERTY(int supervisorWidth READ supervisorWidth WRITE setSupervisorWidth NOTIFY supervisorWidthChanged)
     Q_PROPERTY(bool askBeforeAgentMessages READ askBeforeAgentMessages WRITE setAskBeforeAgentMessages
                    NOTIFY askBeforeAgentMessagesChanged)
     Q_PROPERTY(QList<QObject *> hosts READ hosts NOTIFY hostsChanged)
@@ -75,6 +82,9 @@ public:
     QString lastAgent() const { return m_lastAgent; }
     bool askBeforeAgentMessages() const { return m_askBeforeAgentMessages; }
     QVariantList approvals() const;
+    QVariantList feed() const { return m_feed; }
+    int supervisorWidth() const { return m_supervisorWidth; }
+    void setSupervisorWidth(int width);
     // Sends (or declines, or cancels) a message between agents.
     Q_INVOKABLE void approveMessage(const QString &hostKey, const QString &id, bool ok);
     // Picks one of the choices an agent's question offered.
@@ -143,6 +153,8 @@ signals:
     void lastAgentChanged();
     void askBeforeAgentMessagesChanged();
     void approvalsChanged();
+    void feedChanged();
+    void supervisorWidthChanged();
     // An answer didn't go through: the question had changed or gone.
     void approvalFailed(const QString &reason);
     void hostsChanged();
@@ -157,6 +169,10 @@ signals:
 private:
     void handleAgentSend(Host *source, const QCborMap &message);
     void sendMessagePolicy(Host *host);
+    void notePhase(Session *session);
+    void syncDecisions();
+    void post(QVariantMap entry);
+    void resolve(const QString &key, const QString &state, const QString &detail = {});
     Host *addHostObject(Host *host);
     Host *hostByKey(const QString &key) const;
     void connectHostSignals(Host *host);
@@ -201,6 +217,16 @@ private:
     QString m_tabLayout = QStringLiteral("vertical");
     bool m_supervisorOpen = false;
     bool m_askBeforeAgentMessages = true;
+    int m_supervisorWidth = 340;
+    QVariantList m_feed;
+    qint64 m_nextPost = 0;
+    // Each agent's phase as last seen, by "<host>/<id>", for its events.
+    QHash<QString, QString> m_phases;
+    // When each agent that's working started, for whether "finished" is news.
+    QHash<QString, qint64> m_workingSince;
+    // How each decision decided here ended, by its key, until it's gone.
+    QHash<QString, QVariantMap> m_resolutions;
+    bool m_decisionsPending = false;
     QString m_lastAgent = QStringLiteral("claude");
     QString m_lastHost = QStringLiteral("local");
     // Other computers' agents as last seen, by computer: from window.json.
