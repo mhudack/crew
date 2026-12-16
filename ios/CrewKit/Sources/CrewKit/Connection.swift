@@ -31,6 +31,8 @@ public final class Connection {
     public private(set) var messages: [JSON] = []
     /// Live status of the headless Supervisor agent running on this crewd.
     public private(set) var supervisorStatus: JSON = [:]
+    /// Watched structured transcripts, by agent id.
+    public private(set) var transcripts: [String: TranscriptState] = [:]
 
     /// The state, the agents or recent changed.
     public var onChange: (() -> Void)?
@@ -40,6 +42,8 @@ public final class Connection {
     public var onSupervisorStatus: ((_ status: JSON) -> Void)?
     /// A terminal's screen changed.
     public var onScreen: ((_ id: String) -> Void)?
+    /// An agent's structured transcript changed.
+    public var onTranscript: ((_ id: String) -> Void)?
     public var onBell: ((_ id: String) -> Void)?
     /// Handles a relayed `crewd --config` request from an agent on this computer.
     /// Set before `connect()` so `hello` advertises `config: true`.
@@ -70,6 +74,8 @@ public final class Connection {
     private var replies: [Int64: (CBOR) -> Void] = [:]
     /// The size each attached terminal was asked for.
     private var wanted: [String: (rows: Int, columns: Int)] = [:]
+    /// Agents whose structured transcript is watched, mapped to requested item limit.
+    private var watchedTranscripts: [String: Int] = [:]
     private var viewing: String?
 
     public init(queue: DispatchQueue = .main, transport: @escaping () -> Transport) {
@@ -223,6 +229,11 @@ public final class Connection {
             for (id, size) in wanted {
                 send(["t": "attach", "id": CBOR(id), "rows": CBOR(size.rows), "cols": CBOR(size.columns)])
             }
+            if welcome?.supportsTranscript == true {
+                for (id, limit) in watchedTranscripts {
+                    send(["t": "transcript_watch", "id": CBOR(id), "limit": CBOR(limit)])
+                }
+            }
         case "incompatible":
             setState(.incompatible(version: message["v"].intValue))
             dropTransport()
@@ -233,6 +244,10 @@ public final class Connection {
             for id in screens.keys where !ids.contains(id) {
                 screens[id] = nil
                 wanted[id] = nil
+            }
+            for id in transcripts.keys where !ids.contains(id) {
+                transcripts[id] = nil
+                watchedTranscripts[id] = nil
             }
             onChange?()
         case "meta":
@@ -257,6 +272,20 @@ public final class Connection {
             onScreen?(id)
         case "bell":
             onBell?(message["id"].string)
+        case "transcript_snapshot":
+            let id = message["id"].string
+            guard watchedTranscripts[id] != nil else { return }
+            var state = transcripts[id] ?? TranscriptState()
+            state.applySnapshot(message)
+            transcripts[id] = state
+            onTranscript?(id)
+        case "transcript_append":
+            let id = message["id"].string
+            guard watchedTranscripts[id] != nil else { return }
+            var state = transcripts[id] ?? TranscriptState()
+            state.applyAppend(message)
+            transcripts[id] = state
+            onTranscript?(id)
         case "reply":
             if let r = message["r"].int, let reply = replies.removeValue(forKey: r) {
                 reply(message)
@@ -454,6 +483,23 @@ public final class Connection {
         guard wanted.removeValue(forKey: id) != nil else { return }
         screens[id] = nil
         send(["t": "detach", "id": CBOR(id)])
+    }
+
+    /// Subscribes to normalized structured transcript events for an agent.
+    public func watchTranscript(_ id: String, limit: Int = 250) {
+        let clamped = max(10, min(1000, limit))
+        watchedTranscripts[id] = clamped
+        if welcome?.supportsTranscript == true {
+            send(["t": "transcript_watch", "id": CBOR(id), "limit": CBOR(clamped)])
+        }
+    }
+
+    public func unwatchTranscript(_ id: String) {
+        guard watchedTranscripts.removeValue(forKey: id) != nil else { return }
+        transcripts[id] = nil
+        if welcome?.supportsTranscript == true {
+            send(["t": "transcript_unwatch", "id": CBOR(id)])
+        }
     }
 
     /// The user is looking at this agent: clears its attention.

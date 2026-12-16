@@ -11,6 +11,7 @@
 #include "loop.h"
 #include "supervisor_agent.h"
 #include "terminal.h"
+#include "transcript.h"
 #include "value.h"
 
 namespace crewd {
@@ -120,6 +121,7 @@ private:
         bool awaitingFleetSnapshot = false;
         bool gone = false;
         std::map<Terminal *, Watch> watching;
+        std::map<Terminal *, int> transcriptWatches;
         Terminal *viewing = nullptr;
     };
     // A message from one agent to another, waiting for the person to approve
@@ -224,6 +226,12 @@ private:
     void line(Terminal *terminal, const Value &what);
     void flush();
     void checkIdle();
+    void watchTranscript(Client *client, Terminal *terminal, int limit);
+    void unwatchTranscript(Client *client, Terminal *terminal);
+    void pruneTranscripts();
+    void pollTranscripts();
+    void updateTranscriptConversation(Terminal *terminal);
+    std::string claudeHomeDir() const;
 
     void loadId();
     void load();
@@ -285,6 +293,10 @@ private:
     Timer m_agyWatch;
     int64_t m_agyHistoryMtime = -1;
     int64_t m_agyHistorySize = -1;
+    std::map<Terminal *, std::unique_ptr<TranscriptStream>> m_transcripts;
+    Timer m_transcriptPoll;
+    mutable bool m_claudeHomeResolved = false;
+    mutable std::string m_claudeHome;
     // For what the loop calls later, to tell whether crewd is still here.
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };

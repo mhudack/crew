@@ -40,6 +40,7 @@
 #include "../crewd/actions.h"
 #include "../crewd/config.h"
 #include "../crewd/mcp.h"
+#include "../crewd/transcript.h"
 #include "rows.h"
 #include "streammodel.h"
 #include "sync.h"
@@ -7055,6 +7056,44 @@ JSON
                                                .value("functionDeclarations").toArray();
         QVERIFY(standaloneDecls.size() > 1);
         voice.stop();
+    }
+
+    void transcriptParsing() {
+        const std::string claude =
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-16T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Hello\"}}\n"
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-16T10:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/a/Foo.swift\",\"old_string\":\"x\",\"new_string\":\"y\"}}]}}\n"
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-16T10:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n"
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-16T10:00:03Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}\n";
+        const auto cItems = crewd::TranscriptStream::parseText("claude", claude);
+        QCOMPARE(int(cItems.size()), 5);
+        QCOMPARE(cItems[0]["kind"].toString(), std::string("user"));
+        QCOMPARE(cItems[2]["kind"].toString(), std::string("tool_call"));
+        QCOMPARE(cItems[2]["category"].toString(), std::string("edit"));
+        QCOMPARE(cItems[2]["files"].at(0).toString(), std::string("/a/Foo.swift"));
+        QCOMPARE(cItems[4]["text"].toString(), std::string("Done."));
+
+        const std::string codex =
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-16T10:00:00Z\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Patch it\"}]}}}\n"
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-16T10:00:01Z\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"apply_patch\",\"input\":\"*** Update File: crewd/daemon.cpp\"}}\n"
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-16T10:00:02Z\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":\"Process exited with code 1\"}}\n"
+            "{\"type\":\"response_item\",\"timestamp\":\"2026-12-16T10:00:03Z\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Failed.\"}]}}\n";
+        const auto xItems = crewd::TranscriptStream::parseText("codex", codex);
+        QCOMPARE(int(xItems.size()), 4);
+        QCOMPARE(xItems[0]["text"].toString(), std::string("Patch it"));
+        QCOMPARE(xItems[1]["files"].at(0).toString(), std::string("crewd/daemon.cpp"));
+        QCOMPARE(xItems[2]["is_error"].toBool(), true);
+        QCOMPARE(xItems[3]["text"].toString(), std::string("Failed."));
+
+        const std::string agy =
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-16T10:00:00Z\",\"content\":\"<USER_REQUEST>\\nCheck it\\n</USER_REQUEST>\"}\n"
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-16T10:00:01Z\",\"thinking\":\"Checking\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"/a/Bar.swift\\\"\"}}]}\n"
+            "{\"step_index\":2,\"type\":\"GENERIC\",\"created_at\":\"2026-12-16T10:00:02Z\",\"exit_code\":0,\"content\":\"Created At: 2026-12-16T10:00:02Z\\nCompleted At: 2026-12-16T10:00:02Z\\nfile contents\"}\n";
+        const auto aItems = crewd::TranscriptStream::parseText("agy", agy);
+        QCOMPARE(int(aItems.size()), 4);
+        QCOMPARE(aItems[0]["text"].toString(), std::string("Check it"));
+        QCOMPARE(aItems[2]["category"].toString(), std::string("read"));
+        QCOMPARE(aItems[3]["call_id"].toString(), aItems[2]["call_id"].toString());
+        QCOMPARE(aItems[3]["text"].toString(), std::string("file contents"));
     }
 };
 

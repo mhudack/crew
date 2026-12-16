@@ -18,6 +18,8 @@ final class HostModel {
     /// Goes up when a terminal's screen changes, by agent id; views read it
     /// to redraw.
     private(set) var screenVersions: [String: Int] = [:]
+    /// Live normalized transcripts, by agent id.
+    private(set) var transcripts: [String: TranscriptState] = [:]
     /// What was typed in each agent's message box and not sent yet.
     var drafts: [String: String] = [:]
 
@@ -97,6 +99,14 @@ final class HostModel {
                 self.onScreenChange?("\(self.computer.id)/\(id)")
             }
         }
+        connection.onTranscript = { [weak self] id in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let state = self.connection.transcripts[id] {
+                    self.transcripts[id] = state
+                }
+            }
+        }
         connection.onConfigRequest = { [weak self] req in
             MainActor.assumeIsolated {
                 self?.onConfigRequest?(req) ?? ["ok": false, "error": "config isn't available"]
@@ -142,6 +152,10 @@ final class HostModel {
     func agent(_ id: String) -> Agent? { agents.first { $0.id == id } }
 
     func screen(_ id: String) -> Screen? { connection.screens[id] }
+
+    func transcript(_ id: String) -> TranscriptState { transcripts[id] ?? TranscriptState() }
+
+    var supportsTranscript: Bool { connection.welcome?.supportsTranscript == true }
 
     /// Calls `watcher` whenever agent `id`'s screen changes; nil stops.
     func watchScreen(_ id: String, _ watcher: (() -> Void)?) { screenWatchers[id] = watcher }
@@ -220,6 +234,23 @@ final class HostModel {
         if voiceReading[id] == nil { connection.detach(id) }
     }
 
+    func watchTranscript(_ id: String, limit: Int = 250) {
+        connection.watchTranscript(id, limit: limit)
+    }
+
+    func unwatchTranscript(_ id: String) {
+        connection.unwatchTranscript(id)
+        transcripts[id] = nil
+    }
+
+    /// Starts an unstarted agent at a desktop-friendly size without stealing
+    /// resize from an already-running session.
+    func startIfNeeded(_ id: String) {
+        guard let found = agent(id), !found.started else { return }
+        connection.attach(id, rows: Self.readingSize.rows, columns: Self.readingSize.columns)
+        connection.detach(id)
+    }
+
     /// The size the voice supervisor reads a terminal at when nothing here
     /// shows it. (Attaching sets the terminal's size; crewd has no way to
     /// look without.)
@@ -279,6 +310,7 @@ final class HostModel {
     /// A message: the text as a paste (crewd brackets it when the terminal
     /// asks for that), then Enter on its own.
     func say(_ id: String, _ text: String) { connection.say(id, text) }
+    func interrupt(_ id: String) { connection.key(id, .escape) }
     func key(_ id: String, _ key: Key, _ modifiers: Modifiers = []) { connection.key(id, key, modifiers) }
     func character(_ id: String, _ scalar: Unicode.Scalar, _ modifiers: Modifiers = []) {
         connection.character(id, scalar, modifiers)

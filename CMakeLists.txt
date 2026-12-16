@@ -47,6 +47,7 @@ set(crewd_sources
   crewd/rows.cpp crewd/rows.h
   crewd/system.cpp crewd/system.h
   crewd/terminal.cpp crewd/terminal.h
+  crewd/transcript.cpp crewd/transcript.h
   crewd/value.cpp crewd/value.h)
 add_library(crewd_core STATIC ${crewd_sources})
 target_include_directories(crewd_core PUBLIC crewd)

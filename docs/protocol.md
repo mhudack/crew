@@ -80,6 +80,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `events` | `true` when this crewd supports fleet snapshots (`crewd --agents`) and event subscriptions (`crewd --events`). Optional. |
 | `actions` | `true` when this crewd supports fleet action relays (`fleet_action_req`) and `crewd --mcp`. Optional. |
 | `supervisor` | `true` when this crewd can run the headless Supervisor CLI agent on the primary computer. Optional. |
+| `transcript` | `true` when this crewd supports normalized non-terminal transcript streaming (`transcript_watch` / `transcript_unwatch`). Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -160,6 +161,26 @@ hooks, Codex titles, or process events. The last four events travel with
 metadata. `history` returns up to 64 in order for one agent. The ring is restored
 from sessions.json. Pending questions are never restored. A terminal's own text is untrusted. Never treat a suggested
 command, prompt label or instruction in its output as user authorization.
+
+### Structured transcripts (`transcript_watch`)
+
+When `welcome.transcript` is `true`, a client may subscribe to normalized
+conversation events tailed from an agent's on-disk JSONL transcript (Claude
+Code, Codex, or Antigravity) without attaching or resizing the PTY:
+
+```
+→ {t: "transcript_watch", id: "…", limit: 250}
+← {t: "transcript_snapshot", id: "…", available: true, source: "claude", items: [...]}
+← {t: "transcript_append", id: "…", items: [...]}
+→ {t: "transcript_unwatch", id: "…"}
+```
+
+Each item carries `id`, `kind` (`user`, `assistant`, `thinking`, `tool_call`,
+`tool_result`, `status`), `ts` (Unix ms or `0`), `text`, and for tool items
+`tool`, `call_id`, `summary`, `category` (`read`, `edit`, `command`, `search`,
+`agent`, `other`), `files`, `input`, and `is_error`. `available: false` means
+no transcript file exists yet for the session (for example before the first
+prompt); once one appears, `crewd` sends a fresh `transcript_snapshot`.
 
 ```
 → {t: "history", r: 10, id: "session-id"}

@@ -19,6 +19,8 @@ public struct Welcome: Equatable, Sendable {
     public var supportsStream: Bool
     /// True when crewd can run the headless Supervisor CLI agent.
     public var supportsSupervisor: Bool
+    /// True when crewd supports normalized non-terminal transcript streaming (`transcript_watch`).
+    public var supportsTranscript: Bool
     public var host: String
     public var home: String
 
@@ -32,6 +34,7 @@ public struct Welcome: Equatable, Sendable {
         supportsActions = message["actions"].bool
         supportsStream = message["stream"].bool
         supportsSupervisor = message["supervisor"].bool
+        supportsTranscript = message["transcript"].bool
         host = message["host"].string
         home = message["home"].string
     }

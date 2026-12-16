@@ -232,6 +232,8 @@ Daemon::Daemon(const std::string &stateDirectory, const std::string &socketPath,
     // Messages between agents wait for their agent to be idle.
     m_deliver.setInterval(1000);
     m_deliver.setCallback([this] { deliverMessages(); });
+    m_transcriptPoll.setInterval(400);
+    m_transcriptPoll.setCallback([this] { pollTranscripts(); });
     loadId();
     load();
     loadStream();
@@ -478,6 +480,10 @@ void Daemon::drop(Client *client) {
         client->awaitingFleetSnapshot = false;
         fleetStateChanged = true;
     }
+    if (!client->transcriptWatches.empty()) {
+        client->transcriptWatches.clear();
+        pruneTranscripts();
+    }
     if (fleetStateChanged)
         syncFleetWatch(providerDropped);
     // Whoever is looping over the clients may still hold it; it goes later.
@@ -624,6 +630,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"actions", true},
                                  {"stream", true},
                                  {"supervisor", true},
+                                 {"transcript", true},
                                  {"host", hostName()},
                                  {"home", homePath()},
                                  {"pid", int64_t(::getpid())}}));
@@ -810,6 +817,11 @@ void Daemon::handle(Client *client, const Value &message) {
         send(client, snapshot(terminal));
     } else if (type == "detach") {
         client->watching.erase(terminal);
+    } else if (type == "transcript_watch") {
+        const int want = std::clamp(message.contains("limit") ? number("limit") : 250, 10, 1000);
+        watchTranscript(client, terminal, want);
+    } else if (type == "transcript_unwatch") {
+        unwatchTranscript(client, terminal);
     } else if (type == "resize") {
         terminal->resize(number("rows"), number("cols"));
     } else if (type == "view") {
@@ -1720,11 +1732,14 @@ void Daemon::close(Terminal *terminal) {
     m_codexStarted.erase(terminal);
     m_agyStarted.erase(terminal);
     deliverMessages();
+    m_transcripts.erase(terminal);
     for (const auto &client : m_clients) {
         client->watching.erase(terminal);
+        client->transcriptWatches.erase(terminal);
         if (client->viewing == terminal)
             client->viewing = nullptr;
     }
+    pruneTranscripts();
     // It goes once the process has had a moment to hear the hang-up.
     terminal->on = {};
     m_closing.emplace_back(terminal);
@@ -2008,6 +2023,7 @@ void Daemon::findCodexConversations() {
                 continue;
             terminal->setConversation(found[i].id);
             terminal->setCommand(commandFor(terminal));
+            updateTranscriptConversation(terminal);
             m_codexStarted.erase(terminal);
             found.erase(found.begin() + long(i));
             changed = true;
@@ -2033,7 +2049,136 @@ void Daemon::recordConversation(Terminal *terminal, const std::string &conversat
         return;
     terminal->setConversation(conversation);
     terminal->setCommand(commandFor(terminal));
+    updateTranscriptConversation(terminal);
     save();
+}
+
+std::string Daemon::claudeHomeDir() const {
+    if (m_claudeHomeResolved)
+        return m_claudeHome;
+    m_claudeHomeResolved = true;
+    std::string home = env("CLAUDE_CONFIG_DIR");
+    if (home.empty() && !findExecutable("omarchy-agent-account-home").empty())
+        home = commandOutput({"omarchy-agent-account-home", "claude"});
+    if (home.empty())
+        home = homePath() + "/.claude";
+    m_claudeHome = home;
+    return m_claudeHome;
+}
+
+void Daemon::watchTranscript(Client *client, Terminal *terminal, int limit) {
+    if (!client || !terminal)
+        return;
+    client->transcriptWatches[terminal] = limit;
+    auto it = m_transcripts.find(terminal);
+    if (it == m_transcripts.end()) {
+        TranscriptStream::Config cfg;
+        cfg.agent = terminal->agent();
+        cfg.directory = terminal->directory();
+        cfg.conversation = terminal->conversation();
+        cfg.terminalId = terminal->id();
+        cfg.homeDir = homePath();
+        cfg.claudeHome = claudeHomeDir();
+        cfg.codexFolders = codexSessionFolders();
+        cfg.agyDataDir = agyDataDir();
+        cfg.maxItems = limit;
+        auto stream = std::make_unique<TranscriptStream>(std::move(cfg));
+        stream->poll();
+        it = m_transcripts.emplace(terminal, std::move(stream)).first;
+    } else {
+        it->second->setMaxItems(limit);
+        it->second->setConversation(terminal->conversation());
+        const auto pollRes = it->second->poll();
+        if (pollRes.changed) {
+            // Catch up any other clients already watching this terminal.
+            for (const auto &other : m_clients) {
+                if (other.get() == client || other->gone)
+                    continue;
+                auto w = other->transcriptWatches.find(terminal);
+                if (w == other->transcriptWatches.end())
+                    continue;
+                if (pollRes.reset) {
+                    Value snap = it->second->snapshotData(w->second);
+                    snap.insert("t", "transcript_snapshot");
+                    snap.insert("id", terminal->id());
+                    send(other.get(), snap);
+                } else if (!pollRes.added.empty()) {
+                    send(other.get(), Value::map({{"t", "transcript_append"},
+                                                  {"id", terminal->id()},
+                                                  {"items", Value(pollRes.added)}}));
+                }
+            }
+        }
+    }
+    Value snap = it->second->snapshotData(limit);
+    snap.insert("t", "transcript_snapshot");
+    snap.insert("id", terminal->id());
+    send(client, snap);
+    if (!m_transcriptPoll.active())
+        m_transcriptPoll.start();
+}
+
+void Daemon::unwatchTranscript(Client *client, Terminal *terminal) {
+    if (!client || !terminal)
+        return;
+    client->transcriptWatches.erase(terminal);
+    pruneTranscripts();
+}
+
+void Daemon::pruneTranscripts() {
+    std::set<Terminal *> active;
+    for (const auto &client : m_clients) {
+        if (client->gone)
+            continue;
+        for (const auto &entry : client->transcriptWatches)
+            active.insert(entry.first);
+    }
+    for (auto it = m_transcripts.begin(); it != m_transcripts.end();) {
+        if (!active.count(it->first))
+            it = m_transcripts.erase(it);
+        else
+            ++it;
+    }
+    if (m_transcripts.empty())
+        m_transcriptPoll.stop();
+}
+
+void Daemon::updateTranscriptConversation(Terminal *terminal) {
+    auto it = m_transcripts.find(terminal);
+    if (it == m_transcripts.end())
+        return;
+    it->second->setConversation(terminal->conversation());
+    pollTranscripts();
+}
+
+void Daemon::pollTranscripts() {
+    if (m_transcripts.empty()) {
+        m_transcriptPoll.stop();
+        return;
+    }
+    for (auto &[terminal, stream] : m_transcripts) {
+        stream->setConversation(terminal->conversation());
+        const auto res = stream->poll();
+        if (!res.changed)
+            continue;
+        for (const auto &client : m_clients) {
+            if (client->gone)
+                continue;
+            auto w = client->transcriptWatches.find(terminal);
+            if (w == client->transcriptWatches.end())
+                continue;
+            if (res.reset) {
+                Value snap = stream->snapshotData(w->second);
+                snap.insert("t", "transcript_snapshot");
+                snap.insert("id", terminal->id());
+                send(client.get(), snap);
+            } else if (!res.added.empty()) {
+                send(client.get(), Value::map({{"t", "transcript_append"},
+                                               {"id", terminal->id()},
+                                               {"items", Value(res.added)}}));
+            }
+        }
+    }
 }
 
 std::string Daemon::agyDataDir() const {
@@ -2128,6 +2273,7 @@ void Daemon::findAgyConversations() {
                 continue;
             terminal->setConversation(found[i].id);
             terminal->setCommand(commandFor(terminal));
+            updateTranscriptConversation(terminal);
             m_agyStarted.erase(terminal);
             found.erase(found.begin() + long(i));
             changed = true;

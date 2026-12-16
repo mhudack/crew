@@ -14,6 +14,18 @@ struct AgentView: View {
     @State private var renaming = false
     @State private var closing = false
     @State private var newName = ""
+    @AppStorage("sessionDisplayMode") private var displayModeRaw = SessionDisplayMode.terminal.rawValue
+
+    private var displayMode: SessionDisplayMode {
+        SessionDisplayMode(rawValue: displayModeRaw) ?? .terminal
+    }
+
+    private var displayModeBinding: Binding<SessionDisplayMode> {
+        Binding(
+            get: { displayMode },
+            set: { displayModeRaw = $0.rawValue }
+        )
+    }
 
     var body: some View {
         if let host = model.host(ref.computer) {
@@ -32,27 +44,49 @@ struct AgentView: View {
             } else if let agent, !agent.error.isEmpty {
                 Banner(text: agent.error, action: "Restart") { host.restart(agent.id) }
             }
-            TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true },
-                         typeRequest: typeRequest)
-            // Typing, the keyboard's own strip takes over.
-            if !typing {
-                Divider()
-                HStack {
-                    if let agent, host.state == .connected, agent.needsYou,
-                       let token = agent.observation["request"]["id"].string, !token.isEmpty {
-                        Button("Review") { reviewing = agent.observation["request"] }
-                            .foregroundStyle(.orange)
-                        Spacer()
+            if !(displayMode == .terminal && typing) {
+                Picker("Session view", selection: displayModeBinding) {
+                    ForEach(SessionDisplayMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
                     }
-                    Button { typeRequest += 1 } label: { Label("Type", systemImage: "keyboard") }
-                    Spacer()
-                    Button { composing = true } label: { Label("Message", systemImage: "mic") }
-                        .accessibilityLabel("Message or dictate")
                 }
-                .font(.callout.weight(.medium))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(.bar)
+                Divider()
+            }
+            if displayMode == .terminal {
+                TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true },
+                             typeRequest: typeRequest)
+                // Typing, the keyboard's own strip takes over.
+                if !typing {
+                    Divider()
+                    HStack {
+                        if let agent, host.state == .connected, agent.needsYou,
+                           let token = agent.observation["request"]["id"].string, !token.isEmpty {
+                            Button("Review") { reviewing = agent.observation["request"] }
+                                .foregroundStyle(.orange)
+                            Spacer()
+                        }
+                        Button { typeRequest += 1 } label: { Label("Type", systemImage: "keyboard") }
+                        Spacer()
+                        Button { composing = true } label: { Label("Message", systemImage: "mic") }
+                            .accessibilityLabel("Message or dictate")
+                    }
+                    .font(.callout.weight(.medium))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.bar)
+                }
+            } else {
+                SessionFeedContainer(
+                    host: host,
+                    id: ref.agent,
+                    mode: displayMode,
+                    onSwitchToTerminal: { displayModeRaw = SessionDisplayMode.terminal.rawValue }
+                )
             }
         }
         .confirmationDialog(reviewing?["question"].string ?? "Review", isPresented: Binding(
@@ -103,6 +137,9 @@ struct AgentView: View {
         }
         .onAppear { host.view(ref.agent) }
         .onDisappear { host.unview(ref.agent) }
+        .onChange(of: displayModeRaw) { _, newValue in
+            if newValue != SessionDisplayMode.terminal.rawValue { typing = false }
+        }
         .onChange(of: agent == nil) { _, gone in
             // Closed, here or elsewhere.
             if gone && host.state == .connected { dismiss() }
