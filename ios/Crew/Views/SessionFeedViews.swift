@@ -537,13 +537,13 @@ private struct SessionComposer: View {
         let connected = host.state == .connected
         let isWorking = agent?.phase == .working
 
-        HStack(alignment: .bottom, spacing: 10) {
+        HStack(alignment: .bottom, spacing: 8) {
             TextField("Message \(agent?.name ?? "agent")…", text: draft, axis: .vertical)
                 .lineLimit(1...5)
                 .textInputAutocapitalization(.sentences)
                 .focused(focused)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 6)
                 .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             if !trimmed.isEmpty {
@@ -555,7 +555,7 @@ private struct SessionComposer: View {
                     onSend()
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 30))
+                        .font(.system(size: 28))
                         .foregroundStyle(connected ? Color.crewAccent : Color.secondary)
                 }
                 .disabled(!connected)
@@ -565,7 +565,7 @@ private struct SessionComposer: View {
                     host.interrupt(id)
                 } label: {
                     Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 30))
+                        .font(.system(size: 28))
                         .foregroundStyle(.orange)
                 }
                 .disabled(!connected)
@@ -573,15 +573,15 @@ private struct SessionComposer: View {
             } else {
                 Button(action: onStartVoice) {
                     Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 30))
+                        .font(.system(size: 28))
                         .foregroundStyle(connected ? Color.crewAccent : Color(.tertiaryLabel))
                 }
                 .disabled(!connected)
                 .accessibilityLabel("Voice chat with \(agent?.name ?? "agent")")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
         .background(.bar)
     }
 }
@@ -623,9 +623,9 @@ struct AutoScrollFeed<Trigger: Equatable, Content: View>: View {
     @Binding var pinnedToBottom: Bool
     let trigger: Trigger
     let forceScrollNonce: Int
-    var spacing: CGFloat = 14
-    var horizontalPadding: CGFloat = 14
-    var verticalPadding: CGFloat = 12
+    var spacing: CGFloat = 12
+    var horizontalPadding: CGFloat = 12
+    var verticalPadding: CGFloat = 8
     @ViewBuilder let content: () -> Content
 
     @State private var userScrolling = false

@@ -23,6 +23,7 @@ struct AgentsView: View {
             }
         }
         .navigationTitle("Crew")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { showingComputers = true } label: { Image(systemName: "server.rack") }

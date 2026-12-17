@@ -11,7 +11,6 @@ struct AgentView: View {
     @State private var checkTerminal = false
     @State private var typing = false
     @State private var composing = false
-    @State private var typeRequest = 0
     @State private var renaming = false
     @State private var closing = false
     @State private var newName = ""
@@ -53,28 +52,24 @@ struct AgentView: View {
                     }
                 )
             } else if displayMode == .terminal {
-                TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true },
-                             typeRequest: typeRequest)
-                // Typing, the keyboard's own strip takes over.
-                if !typing {
-                    Divider()
-                    HStack {
-                        if let agent, host.state == .connected, agent.needsYou,
+                TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true })
+                    .overlay(alignment: .bottomLeading) {
+                        if !typing, let agent, host.state == .connected, agent.needsYou,
                            let token = agent.observation["request"]["id"].string, !token.isEmpty {
-                            Button("Review") { reviewing = agent.observation["request"] }
-                                .foregroundStyle(.orange)
-                            Spacer()
+                            Button {
+                                reviewing = agent.observation["request"]
+                            } label: {
+                                Label("Review", systemImage: "hand.raised.fill")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.orange, in: Capsule())
+                                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+                            }
+                            .padding(12)
                         }
-                        Button { typeRequest += 1 } label: { Label("Type", systemImage: "keyboard") }
-                        Spacer()
-                        Button { composing = true } label: { Label("Message", systemImage: "mic") }
-                            .accessibilityLabel("Message or dictate")
                     }
-                    .font(.callout.weight(.medium))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.bar)
-                }
             } else {
                 SessionFeedContainer(
                     host: host,
@@ -109,27 +104,32 @@ struct AgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 0) {
-                    Text(agent?.name ?? "").font(.headline).lineLimit(1)
-                    Text(subtitle(host, agent)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Button {
+                    newName = agent?.name ?? ""
+                    renaming = true
+                } label: {
+                    VStack(spacing: 0) {
+                        Text(agent?.name ?? "").font(.headline).foregroundStyle(.primary).lineLimit(1)
+                        Text(subtitle(host, agent)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Rename \(agent?.name ?? "session")")
+                .accessibilityHint("Double-tap to rename this session")
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                let showingTerminal = !voiceMode && displayMode == .terminal
+                Button {
+                    voiceMode = false
+                    displayModeRaw = (showingTerminal ? SessionDisplayMode.chat : SessionDisplayMode.terminal).rawValue
+                } label: {
+                    Image(systemName: showingTerminal ? "bubble.left.and.bubble.right" : "terminal")
+                }
+                .accessibilityLabel(showingTerminal ? "Switch to Chat" : "Switch to Terminal")
+
                 let voiceActiveHere = voice.isVoiceActive(for: .agent(ref))
                 Menu {
                     Section {
-                        Button {
-                            voiceMode = false
-                            displayModeRaw = SessionDisplayMode.chat.rawValue
-                        } label: {
-                            Label("Chat", systemImage: (!voiceMode && displayMode == .chat) ? "checkmark" : "bubble.left.and.bubble.right")
-                        }
-                        Button {
-                            voiceMode = false
-                            displayModeRaw = SessionDisplayMode.terminal.rawValue
-                        } label: {
-                            Label("Terminal", systemImage: (!voiceMode && displayMode == .terminal) ? "checkmark" : "terminal")
-                        }
                         Button {
                             typing = false
                             voiceMode.toggle()
@@ -139,9 +139,9 @@ struct AgentView: View {
                                 systemImage: (voiceMode || voiceActiveHere) ? "waveform.circle.fill" : "waveform"
                             )
                         }
+                        Button("Restart", systemImage: "arrow.clockwise") { host.restart(ref.agent) }
                     }
                     Section {
-                        Button("Restart", systemImage: "arrow.clockwise") { host.restart(ref.agent) }
                         Button("Rename", systemImage: "pencil") {
                             newName = agent?.name ?? ""
                             renaming = true

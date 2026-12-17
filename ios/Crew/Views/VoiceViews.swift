@@ -42,24 +42,19 @@ struct VoiceBar: View {
 
     var body: some View {
         if voice.voiceOn || isError {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Image(systemName: voice.state.symbol)
-                    .font(.title3)
+                    .font(.body)
                     .foregroundStyle(voice.state.color)
                     .symbolEffect(.variableColor.iterative, isActive: voice.state == .speaking || voice.state == .listening && !voice.muted)
-                    .frame(width: 28)
+                    .frame(width: 24)
                 VStack(alignment: .leading, spacing: 1) {
                     let status = voice.muted && voice.voiceOn ? "Muted" : voice.state.label
                     Text("\(voice.activeTargetName) · \(status)")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .lineLimit(1)
                     if let caption = barCaption {
-                        Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    if voice.voiceOn, !voice.diagnostics.isEmpty {
-                        // While voice is new: where the sound gets to.
-                        Text(voice.diagnostics).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                        Text(caption).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -74,16 +69,16 @@ struct VoiceBar: View {
                     }
                     .accessibilityLabel(voice.muted ? "Unmute" : "Mute")
                 } else {
-                    Button("Settings") { voice.openSettings() }.font(.callout.weight(.medium))
+                    Button("Settings") { voice.openSettings() }.font(.footnote.weight(.medium))
                 }
                 Button { voice.stop() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .accessibilityLabel(voice.voiceOn ? "Stop voice" : "Dismiss")
             }
-            .font(.title3)
+            .font(.body)
             .buttonStyle(.plain)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .padding(.horizontal, 12)
             .padding(.bottom, 4)
         }
@@ -334,13 +329,13 @@ struct SupervisorChatView: View {
                     .submitLabel(.send)
                     .onSubmit(send)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 6)
                     .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 if canSend {
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 30))
+                            .font(.system(size: 28))
                             .foregroundStyle(Color.crewAccent)
                     }
                     .accessibilityLabel("Send")
@@ -353,14 +348,14 @@ struct SupervisorChatView: View {
                         }
                     } label: {
                         Image(systemName: "waveform.circle.fill")
-                            .font(.system(size: 30))
+                            .font(.system(size: 28))
                             .foregroundStyle(Color.crewAccent)
                     }
                     .accessibilityLabel("Voice chat with Supervisor")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
         }
         .background(.bar)
     }
