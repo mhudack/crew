@@ -142,6 +142,7 @@ Rectangle {
         default property alias body: cardCol.data
         Layout.fillWidth: true
         Layout.minimumWidth: 0
+        Layout.maximumWidth: content.width
         implicitHeight: cardCol.implicitHeight
         Layout.preferredHeight: cardCol.implicitHeight
         radius: settings.cardRadius
@@ -601,7 +602,7 @@ Rectangle {
                     boundsBehavior: Flickable.StopAtBounds
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                    ColumnLayout {
+                    Column {
                         id: content
                         x: 20
                         y: 16
@@ -614,7 +615,7 @@ Rectangle {
                         ColumnLayout {
                             id: generalTab
                             objectName: "settingsPanel:general"
-                            Layout.fillWidth: true
+                            width: content.width
                             visible: settings.activeTab === "general"
                             spacing: 0
 
@@ -933,7 +934,7 @@ Rectangle {
                         ColumnLayout {
                             id: supervisorTab
                             objectName: "settingsPanel:supervisor"
-                            Layout.fillWidth: true
+                            width: content.width
                             visible: settings.activeTab === "supervisor"
                             spacing: 0
 
@@ -1157,7 +1158,7 @@ Rectangle {
                         ColumnLayout {
                             id: voiceTab
                             objectName: "settingsPanel:voice"
-                            Layout.fillWidth: true
+                            width: content.width
                             visible: settings.activeTab === "voice"
                             spacing: 0
 
@@ -1357,7 +1358,7 @@ Rectangle {
                         ColumnLayout {
                             id: agentsTab
                             objectName: "settingsPanel:agents"
-                            Layout.fillWidth: true
+                            width: content.width
                             visible: settings.activeTab === "agents"
                             spacing: 0
 
@@ -1402,7 +1403,7 @@ Rectangle {
                         ColumnLayout {
                             id: syncTab
                             objectName: "settingsPanel:sync"
-                            Layout.fillWidth: true
+                            width: content.width
                             visible: settings.activeTab === "sync"
                             spacing: 0
 

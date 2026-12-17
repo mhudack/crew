@@ -3505,20 +3505,23 @@ private slots:
         click("bargeInToggle");
         if (!voice.bargeIn()) {
             auto *tog = item(window->contentItem(), "bargeInToggle");
-            auto *flk = item(window->contentItem(), "settingsFlick");
             const QPointF sc = tog ? tog->mapToScene(QPointF(tog->width() / 2, tog->height() / 2)) : QPointF();
+            QStringList chain;
+            for (QQuickItem *p = tog; p; p = p->parentItem()) {
+                chain << QString("%1(%2)[%3,%4 %5x%6]")
+                             .arg(QString::fromLatin1(p->metaObject()->className()), p->objectName())
+                             .arg(p->x())
+                             .arg(p->y())
+                             .arg(p->width())
+                             .arg(p->height());
+            }
             QVERIFY2(voice.bargeIn(),
-                     qPrintable(QString("tog=%1x%2 scene=(%3,%4) parent=%5x%6 flick=%7x%8 cy=%9 ch=%10")
-                                    .arg(tog ? tog->width() : -1)
-                                    .arg(tog ? tog->height() : -1)
+                     qPrintable(QString("win=%1x%2 scene=(%3,%4) chain=%5")
+                                    .arg(window->width())
+                                    .arg(window->height())
                                     .arg(sc.x())
                                     .arg(sc.y())
-                                    .arg(tog && tog->parentItem() ? tog->parentItem()->width() : -1)
-                                    .arg(tog && tog->parentItem() ? tog->parentItem()->height() : -1)
-                                    .arg(flk ? flk->width() : -1)
-                                    .arg(flk ? flk->height() : -1)
-                                    .arg(flk ? flk->property("contentY").toReal() : -1)
-                                    .arg(flk ? flk->property("contentHeight").toReal() : -1)));
+                                    .arg(chain.join(" -> "))));
         }
         click("bargeInToggle");
         QVERIFY(!voice.bargeIn());
