@@ -150,11 +150,31 @@ struct SupervisorChatView: View {
     var isSheet: Bool = true
     @Environment(VoiceModel.self) private var voice
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("supervisorPreferredMode") private var preferredModeRaw = SupervisorMode.text.rawValue
     @State private var draft = ""
     @State private var confirmingClear = false
     @State private var pinnedToBottom = true
     @State private var scrollToBottomNonce = 0
     @FocusState private var inputFocused: Bool
+
+    private var mode: SupervisorMode {
+        SupervisorMode(rawValue: preferredModeRaw) ?? .text
+    }
+
+    private var modeBinding: Binding<SupervisorMode> {
+        Binding(
+            get: { SupervisorMode(rawValue: preferredModeRaw) ?? .text },
+            set: { next in
+                preferredModeRaw = next.rawValue
+                if next == .audio {
+                    inputFocused = false
+                    if !voice.voiceOn {
+                        voice.setVoiceOn(true)
+                    }
+                }
+            }
+        )
+    }
 
     /// What was said, and what agents did and asked, oldest first.
     private var rows: [StreamRow] {
@@ -171,9 +191,11 @@ struct SupervisorChatView: View {
             .map(\.element)
     }
 
-    private var waiting: Int {
-        voice.stream.entries.filter { $0["kind"] == "decision" && $0["state"] == "open" }.count
+    private var openDecisionEntries: [JSON] {
+        voice.stream.entries.filter { $0["kind"] == "decision" && $0["state"] == "open" }
     }
+
+    private var waiting: Int { openDecisionEntries.count }
 
     var body: some View {
         if isSheet {
@@ -197,59 +219,72 @@ struct SupervisorChatView: View {
             inputFocused: inputFocused
         )
 
-        return VStack(spacing: 0) {
-            AutoScrollFeed(
-                pinnedToBottom: $pinnedToBottom,
-                trigger: trigger,
-                forceScrollNonce: scrollToBottomNonce,
-                spacing: 12
-            ) {
-                if voice.stream.place != .connected {
-                    Text(voice.stream.place == .old
-                         ? "History is kept on \(voice.stream.computerName), whose crewd is too old to keep it. Update it to see the same history everywhere."
-                         : "History is kept on \(voice.stream.computerName), which isn't connected. What's new is saved here until it's back.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        return Group {
+            if mode == .audio {
+                SupervisorAudioStage(openDecisionEntries: openDecisionEntries) {
+                    preferredModeRaw = SupervisorMode.text.rawValue
                 }
-                if waiting > 0 {
-                    Label(waiting == 1 ? "1 waiting for you" : "\(waiting) waiting for you", systemImage: "exclamationmark.circle.fill")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.orange)
-                }
-                if currentRows.isEmpty {
-                    Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or tap the waveform to talk. Agents finishing, needing you or failing show up here too.")
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 8)
-                }
-                ForEach(currentRows) { row in
-                    Group {
-                        switch row {
-                        case .line(let line): TranscriptRow(line: line)
-                        case .event(let entry): EventRow(entry: entry)
-                        case .decision(let entry): DecisionRow(entry: entry)
+            } else {
+                VStack(spacing: 0) {
+                    AutoScrollFeed(
+                        pinnedToBottom: $pinnedToBottom,
+                        trigger: trigger,
+                        forceScrollNonce: scrollToBottomNonce,
+                        spacing: 12
+                    ) {
+                        if voice.stream.place != .connected {
+                            Text(voice.stream.place == .old
+                                 ? "History is kept on \(voice.stream.computerName), whose crewd is too old to keep it. Update it to see the same history everywhere."
+                                 : "History is kept on \(voice.stream.computerName), which isn't connected. What's new is saved here until it's back.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        if waiting > 0 {
+                            Label(waiting == 1 ? "1 waiting for you" : "\(waiting) waiting for you", systemImage: "exclamationmark.circle.fill")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        if currentRows.isEmpty {
+                            Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or switch to Audio to talk. Agents finishing, needing you or failing show up here too.")
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        }
+                        ForEach(currentRows) { row in
+                            Group {
+                                switch row {
+                                case .line(let line): TranscriptRow(line: line)
+                                case .event(let entry): EventRow(entry: entry)
+                                case .decision(let entry): DecisionRow(entry: entry)
+                                }
+                            }
+                            .id(row.id)
+                        }
+                        if showThinking {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(voice.state == .connecting ? "Connecting…" : "Thinking…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                            .id("supervisor-thinking")
                         }
                     }
-                    .id(row.id)
-                }
-                if showThinking {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(voice.state == .connecting ? "Connecting…" : "Thinking…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                    .id("supervisor-thinking")
+
+                    composer
                 }
             }
-
-            composer
         }
         .background(Color(.systemBackground))
-        .onAppear { voice.warmUp() }
+        .onAppear {
+            voice.warmUp()
+            if mode == .audio && !voice.voiceOn && voice.hasKey {
+                voice.setVoiceOn(true)
+            }
+        }
         .onDisappear { voice.panelClosed() }
         .navigationTitle("Supervisor")
         .navigationBarTitleDisplayMode(.inline)
@@ -259,18 +294,20 @@ struct SupervisorChatView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    voice.toggle()
-                } label: {
-                    Image(systemName: voice.voiceOn ? "waveform.circle.fill" : "waveform.circle")
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(voice.voiceOn ? Color.crewAccent : Color.primary)
+            ToolbarItem(placement: .principal) {
+                Picker("Supervisor Mode", selection: modeBinding) {
+                    ForEach(SupervisorMode.allCases) { item in
+                        Text(item.label).tag(item)
+                    }
                 }
-                .accessibilityLabel(voice.voiceOn ? "Turn voice off" : "Turn voice on")
+                .pickerStyle(.segmented)
+                .frame(width: 152)
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    if voice.voiceOn {
+                        Button("Turn voice off", systemImage: "waveform.slash") { voice.setVoiceOn(false) }
+                    }
                     if voice.isOn {
                         Button("End conversation", systemImage: "stop.circle") { voice.stop() }
                     }

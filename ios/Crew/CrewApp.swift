@@ -43,6 +43,9 @@ struct CrewApp: App {
                     VoiceBar()
                 }
             }
+            .overlay {
+                SupervisorFloatingBubble()
+            }
             .sheet(isPresented: $voice.showingTranscript) { SupervisorChatView(isSheet: true) }
             .sheet(isPresented: $voice.showingSettings) { VoiceSettingsSheet() }
             .environment(model)
