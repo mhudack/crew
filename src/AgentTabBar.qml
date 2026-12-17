@@ -206,7 +206,7 @@ Rectangle {
             readonly property real trailingWidth: trailingRow.implicitWidth + (backend.sessions.length > 0 ? 4 : 0)
             readonly property real availableForTabs: Math.max(0, width - trailingWidth - minDragGap)
             readonly property real tabWidth: backend.sessions.length > 0
-                ? Math.max(130, Math.min(220, availableForTabs / backend.sessions.length))
+                ? Math.max(155, Math.min(240, availableForTabs / backend.sessions.length))
                 : 0
 
             // Horizontal mouse-wheel scrolling over the tab bar.
@@ -293,7 +293,28 @@ Rectangle {
                     readonly property bool dragged: tabBar.dragFrom === index
                     readonly property string phase: session.phase
                     readonly property bool waiting: phase === "blocked"
+                    readonly property bool failed: phase === "failed" || (phase === "offline" && win.hostDown(session.host))
                     readonly property bool nextIsChosen: index + 1 === backend.current && !win.hostPage
+                    readonly property string subtitleText: {
+                        if (!session.reachable)
+                            return win.hostReason(session.host)
+                        if (session.error.length)
+                            return session.error
+                        if (waiting)
+                            return session.message.length ? session.message
+                                : session.kind === "permission" ? qsTr("Needs permission")
+                                : session.kind === "question" ? qsTr("Has a question")
+                                : session.kind === "auth" ? qsTr("Needs sign in")
+                                : qsTr("Needs input")
+                        const hostTag = tabBar.grouped && !!session.host && !session.host.local ? session.host.name : ""
+                        const detail = session.title.length ? session.title
+                            : !session.started ? qsTr("Not started")
+                            : !session.running ? qsTr("Stopped")
+                            : phase === "working" ? qsTr("Working…")
+                            : phase === "unread" ? qsTr("Done")
+                            : session.displayDirectory
+                        return hostTag.length ? hostTag + " · " + detail : detail
+                    }
 
                     readonly property real shift: {
                         const from = tabBar.dragFrom, to = tabBar.dragTo
@@ -334,8 +355,8 @@ Rectangle {
                         function onBlocked() { if (!tab.dragged) shake.restart() }
                     }
 
-                    // Dia-style floating rounded pill vertically centered on the
-                    // same centerline (y = 20) as the macOS window controls.
+                    // Dense 2-line floating pill vertically centered in the 40px
+                    // titlebar: name + CLI/auto on line 1, live status/place on line 2.
                     Rectangle {
                         id: tabBg
                         anchors.left: parent.left
@@ -343,13 +364,30 @@ Rectangle {
                         anchors.leftMargin: 2
                         anchors.rightMargin: 2
                         anchors.verticalCenter: parent.verticalCenter
-                        height: 28
+                        height: 32
                         radius: Math.min(7, theme.radius)
                         color: tab.chosen || tab.dragged ? win.bg
+                             : tab.waiting ? Qt.alpha(win.amber, tabHover.hovered && tabBar.dragFrom < 0 ? 0.18 : 0.11)
+                             : tab.failed ? Qt.alpha(win.danger, tabHover.hovered && tabBar.dragFrom < 0 ? 0.16 : 0.09)
                              : tabHover.hovered && tabBar.dragFrom < 0 ? win.raised
                              : "transparent"
-                        border.width: tab.chosen || tab.dragged ? 1 : 0
-                        border.color: Qt.alpha(theme.foreground, theme.light ? 0.14 : 0.18)
+                        border.width: tab.chosen || tab.dragged || tab.waiting ? 1 : 0
+                        border.color: tab.waiting ? Qt.alpha(win.amber, 0.5)
+                             : Qt.alpha(theme.foreground, theme.light ? 0.14 : 0.18)
+
+                        // Bottom accent indicator for active, waiting, unread, or failed tabs.
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: Math.max(16, parent.width - 18)
+                            height: 2
+                            radius: 1
+                            color: tab.waiting ? win.amber
+                                 : tab.failed ? win.danger
+                                 : tab.chosen ? theme.accent
+                                 : tab.phase === "unread" ? win.unread
+                                 : "transparent"
+                        }
                     }
 
                     // Crisp divider between inactive tabs, matching the 14px
@@ -429,8 +467,10 @@ Rectangle {
 
                     RowLayout {
                         anchors.fill: tabBg
-                        anchors.leftMargin: 9
-                        anchors.rightMargin: 6
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 5
+                        anchors.topMargin: 2
+                        anchors.bottomMargin: 3
                         spacing: 6
 
                         StatusDot {
@@ -438,24 +478,58 @@ Rectangle {
                             Layout.alignment: Qt.AlignVCenter
                         }
 
-                        // Remote computer tag when multiple computers exist.
-                        Text {
-                            visible: tabBar.grouped && !tab.editing && !!tab.session.host && !tab.session.host.local
-                            text: tab.session.host ? tab.session.host.name : ""
-                            color: win.faint
-                            font.pixelSize: 11
-                            Layout.maximumWidth: 64
-                            elide: Text.ElideRight
-                        }
-
-                        Text {
+                        Column {
                             Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
                             visible: !tab.editing
-                            text: tab.session.name
-                            color: tab.chosen ? win.ink : (tabHover.hovered ? win.ink : win.dim)
-                            font.pixelSize: 13
-                            font.weight: tab.chosen || tab.waiting || tab.phase === "unread" ? Font.DemiBold : Font.Normal
-                            elide: Text.ElideRight
+                            spacing: 0
+
+                            RowLayout {
+                                width: parent.width
+                                spacing: 4
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: tab.session.name
+                                    color: tab.chosen || tab.waiting ? win.ink : (tabHover.hovered ? win.ink : win.dim)
+                                    font.pixelSize: 12
+                                    font.weight: tab.chosen || tab.waiting || tab.phase === "unread" ? Font.DemiBold : Font.Medium
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    visible: tab.session.skipPermissions
+                                    text: qsTr("auto")
+                                    color: win.danger
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                }
+
+                                Text {
+                                    visible: tab.width >= 180
+                                    text: tab.session.agent
+                                    color: win.faint
+                                    opacity: 0.85
+                                    font.pixelSize: 10
+                                    font.family: theme.fixedFamily
+                                }
+                            }
+
+                            Text {
+                                width: parent.width
+                                textFormat: Text.PlainText
+                                text: tab.subtitleText
+                                color: !tab.session.reachable ? win.faint
+                                     : tab.failed ? win.danger
+                                     : tab.waiting ? win.amber
+                                     : tab.phase === "working" ? theme.colors.green
+                                     : tab.phase === "unread" ? win.unread
+                                     : win.faint
+                                font.pixelSize: 10
+                                font.weight: tab.waiting ? Font.Medium : Font.Normal
+                                elide: Text.ElideRight
+                            }
                         }
 
                         TextInput {
@@ -467,7 +541,7 @@ Rectangle {
                             color: win.ink
                             selectionColor: theme.accent
                             selectedTextColor: theme.accentForeground
-                            font.pixelSize: 13
+                            font.pixelSize: 12
                             clip: true
                             onVisibleChanged: if (visible) { text = tab.session.name; forceActiveFocus(); selectAll() }
                             onActiveFocusChanged: if (!activeFocus && tab.editing) tabBar.renaming = -1
@@ -476,25 +550,21 @@ Rectangle {
                             Keys.onEscapePressed: { tabBar.renaming = -1; tabBar.finished() }
                         }
 
-                        AutoBadge {
-                            visible: !tab.editing && tab.session.skipPermissions
-                        }
-
                         Rectangle {
                             id: closeBtn
                             objectName: "tabClose:" + tab.index
                             visible: !tab.editing && tab.session.reachable && (tab.chosen || tabHover.hovered)
-                            Layout.preferredWidth: 18
-                            Layout.preferredHeight: 18
+                            Layout.preferredWidth: 16
+                            Layout.preferredHeight: 16
                             Layout.alignment: Qt.AlignVCenter
-                            radius: 9
+                            radius: 8
                             color: closeArea.containsMouse ? Qt.alpha(win.ink, 0.12) : "transparent"
 
                             Text {
                                 anchors.centerIn: parent
                                 text: "×"
                                 color: closeArea.containsMouse ? win.ink : win.faint
-                                font.pixelSize: 13
+                                font.pixelSize: 12
                             }
                             MouseArea {
                                 id: closeArea

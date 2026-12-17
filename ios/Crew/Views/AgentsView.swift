@@ -82,6 +82,7 @@ struct AgentsView: View {
                 NavigationLink(value: AppRoute.supervisor) {
                     SupervisorHomeRow()
                 }
+                .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12))
                 .deleteDisabled(true)
                 .moveDisabled(true)
                 .contextMenu {
@@ -141,6 +142,7 @@ struct AgentsView: View {
                 }
             }
         }
+        .listSectionSpacing(.compact)
         .refreshable {
             model.connectAll()
             await sync.syncNow()
@@ -148,9 +150,17 @@ struct AgentsView: View {
     }
 
     private func row(_ entry: AppModel.Entry) -> some View {
+        let rowTint: Color = entry.agent.needsYou ? Color.orange.opacity(0.08)
+            : entry.agent.phase == .failed ? Color.red.opacity(0.07)
+            : .clear
         NavigationLink(value: AppRoute.agent(entry.id)) {
             AgentRow(entry: entry)
         }
+        .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 12))
+        .listRowBackground(
+            Color(.secondarySystemGroupedBackground)
+                .overlay(rowTint)
+        )
         .deleteDisabled(true)
         .swipeActions(edge: .trailing) {
             Button("Close", role: .destructive) { closing = entry }
@@ -175,52 +185,129 @@ struct AgentRow: View {
     var body: some View {
         let agent = entry.agent
         let voiceActive = voice.isVoiceActive(for: .agent(entry.id))
-        HStack(spacing: 12) {
-            StatusDot(status: agent.status)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(agent.name).font(.body.weight(.medium)).lineLimit(1)
-                    if voiceActive {
-                        Image(systemName: "waveform")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.crewAccent)
-                            .symbolEffect(.variableColor.iterative, isActive: !voice.muted)
-                    }
-                    if agent.skipPermissions {
-                        Image(systemName: "exclamationmark.shield")
-                            .font(.caption).foregroundStyle(.orange)
-                            .accessibilityLabel("Runs without permission prompts")
+        VStack(alignment: .leading, spacing: 3) {
+            // Tier 1: Status dot + Name + explicit status label.
+            HStack(spacing: 6) {
+                StatusDot(status: agent.status)
+                Text(agent.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if voiceActive {
+                    Image(systemName: "waveform")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.crewAccent)
+                        .symbolEffect(.variableColor.iterative, isActive: !voice.muted)
+                }
+                Spacer(minLength: 6)
+                if let badge = stateBadge {
+                    if agent.needsYou {
+                        Text(badge.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    } else {
+                        Text(badge.label)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(badge.color)
                     }
                 }
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(agent.needsYou ? .orange : .secondary)
+            }
+
+            // Tier 2: Full-width live activity — prompt question, error, or active task.
+            if let activity = activityText {
+                Text(activity)
+                    .font(.footnote.weight(agent.needsYou ? .medium : .regular))
+                    .foregroundStyle(activityColor)
                     .lineLimit(agent.needsYou ? 2 : 1)
             }
-            Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 3) {
+
+            // Tier 3: Compact metadata rail — computer · folder (middle-truncated) · CLI · auto.
+            HStack(spacing: 5) {
                 Text(entry.host.name)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color(.secondarySystemFill), in: Capsule())
-                Text(agent.agentName)
+                    .layoutPriority(1)
+                Text("·")
                     .font(.caption2)
+                    .foregroundStyle(.quaternary)
+                Text(entry.host.displayPath(agent.directory))
+                    .font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                Text(agent.agent)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                if agent.skipPermissions {
+                    Text("auto")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("Runs without permission prompts")
+                }
             }
         }
-        .padding(.vertical, 1)
+        .padding(.leading, 8)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(railColor)
+                .frame(width: 2.5)
+                .padding(.vertical, 2)
+        }
     }
 
-    private var subtitle: String {
+    private var railColor: Color {
+        switch entry.agent.phase {
+        case .blocked: return .orange
+        case .failed: return .red
+        case .working: return .green.opacity(0.75)
+        case .unread: return .crewAccent
+        case .idle, .stopped, .notStarted: return .clear
+        }
+    }
+
+    private var stateBadge: (label: String, color: Color)? {
+        let agent = entry.agent
+        if entry.host.state != .connected { return ("Offline", .secondary) }
+        switch agent.phase {
+        case .blocked: return ("Waiting", .orange)
+        case .failed: return ("Failed", .red)
+        case .working: return ("Working", .green)
+        case .unread: return ("Done", .crewAccent)
+        case .stopped: return ("Stopped", .secondary)
+        case .notStarted: return ("New", .secondary)
+        case .idle: return nil
+        }
+    }
+
+    private var activityText: String? {
         let agent = entry.agent
         if !agent.error.isEmpty { return agent.error }
-        if agent.needsYou && !agent.message.isEmpty {
-            return agent.message
+        if agent.needsYou {
+            if !agent.message.isEmpty { return agent.message }
+            switch agent.kind {
+            case "permission": return "Needs your permission"
+            case "question": return "Has a question"
+            case "auth": return "Needs you to sign in"
+            default: return "Waiting for you"
+            }
         }
-        return agent.title.isEmpty ? entry.host.displayPath(agent.directory) : agent.title
+        if !agent.title.isEmpty { return agent.title }
+        if agent.phase == .working { return "Working…" }
+        if agent.phase == .unread { return "Finished" }
+        return nil
+    }
+
+    private var activityColor: Color {
+        let agent = entry.agent
+        if !agent.error.isEmpty { return .red }
+        if agent.needsYou { return .orange }
+        if agent.phase == .working || agent.phase == .unread { return .primary.opacity(0.8) }
+        return .secondary
     }
 }
 
@@ -271,13 +358,13 @@ private struct SupervisorHomeRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             ZStack {
                 Circle()
                     .fill(Color.crewAccent.opacity(isVoiceActive || isThinking ? 0.18 : 0.11))
-                    .frame(width: 32, height: 32)
+                    .frame(width: 28, height: 28)
                 Image(systemName: isVoiceActive ? "waveform" : "sparkles")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.crewAccent)
                     .symbolEffect(.variableColor.iterative, isActive: isVoiceActive && !voice.muted)
             }
@@ -290,29 +377,26 @@ private struct SupervisorHomeRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("Supervisor")
-                        .font(.body.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     if openDecisions > 0 {
                         Text("\(openDecisions)")
                             .font(.caption2.weight(.bold).monospacedDigit())
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 5.5)
                             .padding(.vertical, 1)
                             .background(.orange, in: Capsule())
                     }
+                    Spacer(minLength: 6)
+                    Text(isVoiceActive ? "voice" : config.supervisorAgent)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(isVoiceActive ? Color.crewAccent : Color.secondary)
                 }
                 Text(subtitle)
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundStyle(openDecisions > 0 ? .orange : .secondary)
-                    .lineLimit(2)
+                    .lineLimit(openDecisions > 0 ? 2 : 1)
             }
-
-            Spacer(minLength: 0)
-
-            Text(isVoiceActive ? "voice" : config.supervisorAgent)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 2)
     }
 }

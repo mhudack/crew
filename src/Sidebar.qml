@@ -301,6 +301,34 @@ Rectangle {
 
                 readonly property string phase: session.phase
                 readonly property bool waiting: phase === "blocked"
+                readonly property bool failed: phase === "failed" || (phase === "offline" && win.hostDown(session.host))
+                readonly property string stateLabel: !session.reachable ? qsTr("Offline")
+                    : failed ? qsTr("Failed")
+                    : waiting ? qsTr("Waiting")
+                    : phase === "working" ? qsTr("Working")
+                    : phase === "unread" ? qsTr("Done")
+                    : !session.started ? qsTr("New")
+                    : !session.running ? qsTr("Stopped")
+                    : ""
+                readonly property color stateColor: !session.reachable ? win.faint
+                    : failed ? win.danger
+                    : waiting ? win.amber
+                    : phase === "working" ? theme.colors.green
+                    : phase === "unread" ? win.unread
+                    : win.faint
+                readonly property string activityText: !session.reachable ? win.hostReason(session.host)
+                    : session.error.length ? session.error
+                    : waiting ? (session.message.length ? session.message
+                                 : session.kind === "permission" ? qsTr("Needs your permission")
+                                 : session.kind === "question" ? qsTr("Has a question")
+                                 : session.kind === "auth" ? qsTr("Needs you to sign in")
+                                 : qsTr("Waiting for you"))
+                    : session.title.length ? session.title
+                    : !session.started ? qsTr("Not started")
+                    : !session.running ? qsTr("Exited")
+                    : phase === "working" ? qsTr("Working…")
+                    : phase === "unread" ? qsTr("Finished")
+                    : qsTr("Idle")
                 // A shake, once, when the agent begins to wait for you.
                 property real shakeX: 0
 
@@ -331,49 +359,67 @@ Rectangle {
                     function onBlocked() { if (!entry.dragged) shake.restart() }
                 }
 
-                onPulledChanged: if (dragged) {
-                    sidebar.dragTo = list.landing(y + pulled + height / 2, index)
-                    const top = y + pulled - list.contentY
-                    edgeScroll.step = top < 0 ? -6 : top + height > list.height ? 6 : 0
-                }
-
                 Rectangle {
+                    id: rowBg
                     anchors.fill: parent
-                    anchors.leftMargin: 8
-                    anchors.rightMargin: 8
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 6
                     anchors.topMargin: 1
                     anchors.bottomMargin: 1
                     radius: win.smallRadius
                     color: entry.dragged ? win.raised
                         : entry.chosen ? Qt.alpha(theme.accent, 0.14)
+                        : entry.waiting ? Qt.alpha(win.amber, hover.hovered && sidebar.dragFrom < 0 ? 0.14 : 0.08)
+                        : entry.failed ? Qt.alpha(win.danger, hover.hovered && sidebar.dragFrom < 0 ? 0.13 : 0.07)
                         : hover.hovered && sidebar.dragFrom < 0 ? win.raised : "transparent"
-                    border.color: entry.dragged ? win.line : "transparent"
-                }
+                    border.width: entry.dragged || entry.waiting ? 1 : 0
+                    border.color: entry.dragged ? win.line : Qt.alpha(win.amber, 0.35)
 
-                StatusDot {
-                    x: 18
-                    y: 14
-                    session: entry.session
+                    // Left status accent rail for instant visual scanning.
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 2.5
+                        height: parent.height - 12
+                        radius: 1.25
+                        color: entry.waiting ? win.amber
+                            : entry.failed ? win.danger
+                            : entry.chosen ? theme.accent
+                            : entry.phase === "unread" ? win.unread
+                            : entry.phase === "working" ? Qt.alpha(theme.colors.green, 0.7)
+                            : "transparent"
+                    }
                 }
 
                 Column {
                     anchors.verticalCenter: parent.verticalCenter
-                    x: 34
-                    width: parent.width - 50
-                    spacing: 2
+                    anchors.left: rowBg.left
+                    anchors.right: rowBg.right
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 9
+                    spacing: 1
 
+                    // Tier 1: Status dot + Name + explicit state label (when noteworthy).
                     RowLayout {
                         width: parent.width
                         spacing: 6
+
+                        StatusDot {
+                            session: entry.session
+                            Layout.alignment: Qt.AlignVCenter
+                        }
+
                         Text {
                             Layout.fillWidth: true
                             visible: !entry.editing
                             text: entry.session.name
                             color: entry.chosen ? theme.accent : win.ink
-                            font.pixelSize: 14
-                            font.weight: entry.waiting || entry.phase === "unread" ? Font.DemiBold : Font.Normal
+                            font.pixelSize: 13
+                            font.weight: entry.chosen || entry.waiting || entry.phase === "unread" ? Font.DemiBold : Font.Medium
                             elide: Text.ElideRight
                         }
+
                         TextInput {
                             id: nameField
                             Layout.fillWidth: true
@@ -382,7 +428,7 @@ Rectangle {
                             color: win.ink
                             selectionColor: theme.accent
                             selectedTextColor: theme.accentForeground
-                            font.pixelSize: 14
+                            font.pixelSize: 13
                             clip: true
                             onVisibleChanged: if (visible) { text = entry.session.name; forceActiveFocus(); selectAll() }
                             onActiveFocusChanged: if (!activeFocus && entry.editing) sidebar.renaming = -1
@@ -390,36 +436,87 @@ Rectangle {
                             Keys.onEnterPressed: sidebar.commitRename(entry.index, text)
                             Keys.onEscapePressed: { sidebar.renaming = -1; sidebar.finished() }
                         }
+
+                        Rectangle {
+                            visible: !entry.editing && entry.waiting
+                            implicitWidth: waitLabel.implicitWidth + 8
+                            implicitHeight: 15
+                            radius: 7.5
+                            color: Qt.alpha(win.amber, 0.20)
+                            Text {
+                                id: waitLabel
+                                anchors.centerIn: parent
+                                text: entry.stateLabel
+                                color: win.amber
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                            }
+                        }
+
+                        Text {
+                            visible: !entry.editing && !entry.waiting && entry.stateLabel.length > 0
+                            text: entry.stateLabel
+                            color: entry.stateColor
+                            font.pixelSize: 10
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
+                    // Tier 2: Live activity — prompt question, error, or current task title.
+                    Text {
+                        width: parent.width
+                        leftPadding: 14
+                        textFormat: Text.PlainText
+                        text: entry.activityText
+                        color: !entry.session.reachable ? win.faint
+                            : entry.session.error.length ? win.danger
+                            : entry.waiting ? win.amber
+                            : (entry.phase === "working" || entry.phase === "unread") && entry.session.title.length ? win.dim
+                            : win.faint
+                        font.pixelSize: 11
+                        font.weight: entry.waiting ? Font.Medium : Font.Normal
+                        elide: Text.ElideRight
+                    }
+
+                    // Tier 3: Consistent metadata footer — folder (middle-elided) + CLI + auto.
+                    RowLayout {
+                        width: parent.width
+                        spacing: 5
+
+                        Text {
+                            Layout.fillWidth: true
+                            leftPadding: 14
+                            textFormat: Text.PlainText
+                            text: entry.session.displayDirectory
+                            color: win.faint
+                            opacity: 0.85
+                            font.pixelSize: 10
+                            font.family: theme.fixedFamily
+                            elide: Text.ElideMiddle
+                        }
+
                         Text {
                             text: entry.session.agent
                             color: win.faint
-                            font.pixelSize: 11
+                            opacity: 0.85
+                            font.pixelSize: 10
                             font.family: theme.fixedFamily
                         }
-                        AutoBadge {
+
+                        Text {
                             visible: entry.session.skipPermissions
+                            text: qsTr("auto")
+                            color: win.danger
+                            font.pixelSize: 10
+                            font.weight: Font.DemiBold
                         }
                     }
-                    Text {
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        text: !entry.session.reachable ? win.hostReason(entry.session.host)
-                            : entry.session.error.length ? entry.session.error
-                            : !entry.session.started ? qsTr("Not started · %1").arg(entry.session.displayDirectory)
-                            : !entry.session.running ? qsTr("Exited · %1").arg(entry.session.displayDirectory)
-                            : entry.waiting ? (entry.session.message.length ? entry.session.message
-                                               : entry.session.kind === "permission" ? qsTr("Needs your permission")
-                                               : entry.session.kind === "question" ? qsTr("Has a question")
-                                               : entry.session.kind === "auth" ? qsTr("Needs you to sign in")
-                                               : qsTr("Waiting for you"))
-                            : entry.session.title.length ? entry.session.title
-                            : entry.session.displayDirectory
-                        color: !entry.session.reachable ? win.faint
-                            : entry.session.error.length ? win.danger
-                            : entry.waiting ? win.amber : win.faint
-                        font.pixelSize: 12
-                        elide: Text.ElideRight
-                    }
+                }
+
+                onPulledChanged: if (dragged) {
+                    sidebar.dragTo = list.landing(y + pulled + height / 2, index)
+                    const top = y + pulled - list.contentY
+                    edgeScroll.step = top < 0 ? -6 : top + height > list.height ? 6 : 0
                 }
 
                 HoverHandler { id: hover }
