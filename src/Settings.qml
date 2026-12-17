@@ -142,11 +142,11 @@ Rectangle {
         default property alias body: cardCol.data
         Layout.fillWidth: true
         implicitHeight: cardCol.implicitHeight
+        Layout.preferredHeight: cardCol.implicitHeight
         radius: settings.cardRadius
         color: settings.cardBg
         border.width: 1
         border.color: win.line
-        clip: true
         ColumnLayout {
             id: cardCol
             anchors.left: parent.left

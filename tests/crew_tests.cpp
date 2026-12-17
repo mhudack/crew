@@ -3503,7 +3503,23 @@ private slots:
         click("voice:Kore");
         QCOMPARE(voice.voiceName(), QString("Kore"));
         click("bargeInToggle");
-        QVERIFY(voice.bargeIn());
+        if (!voice.bargeIn()) {
+            auto *tog = item(window->contentItem(), "bargeInToggle");
+            auto *flk = item(window->contentItem(), "settingsFlick");
+            const QPointF sc = tog ? tog->mapToScene(QPointF(tog->width() / 2, tog->height() / 2)) : QPointF();
+            QVERIFY2(voice.bargeIn(),
+                     qPrintable(QString("tog=%1x%2 scene=(%3,%4) parent=%5x%6 flick=%7x%8 cy=%9 ch=%10")
+                                    .arg(tog ? tog->width() : -1)
+                                    .arg(tog ? tog->height() : -1)
+                                    .arg(sc.x())
+                                    .arg(sc.y())
+                                    .arg(tog && tog->parentItem() ? tog->parentItem()->width() : -1)
+                                    .arg(tog && tog->parentItem() ? tog->parentItem()->height() : -1)
+                                    .arg(flk ? flk->width() : -1)
+                                    .arg(flk ? flk->height() : -1)
+                                    .arg(flk ? flk->property("contentY").toReal() : -1)
+                                    .arg(flk ? flk->property("contentHeight").toReal() : -1)));
+        }
         click("bargeInToggle");
         QVERIFY(!voice.bargeIn());
         // A language from the menu, then back to the computer's.
