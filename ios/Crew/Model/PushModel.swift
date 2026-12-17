@@ -14,6 +14,8 @@ final class PushModel {
 
     private(set) var deviceTokenHex: String?
     private(set) var authorizationGranted = false
+    private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private(set) var registrationError: String?
 
     @ObservationIgnored private weak var app: AppModel?
     @ObservationIgnored private weak var sync: SyncModel?
@@ -36,12 +38,26 @@ final class PushModel {
 
     func requestPermissionAndRegister() {
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+        // Always request an APNs device token even before or regardless of alert permission.
+        UIApplication.shared.registerForRemoteNotifications()
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             Task { @MainActor [weak self] in
                 self?.authorizationGranted = granted
-                if granted {
-                    UIApplication.shared.registerForRemoteNotifications()
+                if let error {
+                    self?.registrationError = error.localizedDescription
                 }
+                self?.refreshAuthorizationStatus()
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
+    }
+
+    func refreshAuthorizationStatus() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor [weak self] in
+                self?.authorizationStatus = status
+                self?.authorizationGranted = (status == .authorized || status == .provisional || status == .ephemeral)
             }
         }
     }
@@ -50,12 +66,21 @@ final class PushModel {
         let hex = data.map { String(format: "%02x", $0) }.joined()
         guard !hex.isEmpty else { return }
         deviceTokenHex = hex
+        registrationError = nil
         syncRegistrationIfReady()
     }
 
-    func syncRegistrationIfReady() {
-        guard let token = deviceTokenHex, !token.isEmpty else { return }
-        sync?.registerPushDevice(token: token, environment: Self.apnsEnvironment)
+    func didFailToRegister(error: Error) {
+        registrationError = error.localizedDescription
+    }
+
+    func syncRegistrationIfReady(force: Bool = false) {
+        refreshAuthorizationStatus()
+        guard let token = deviceTokenHex, !token.isEmpty else {
+            UIApplication.shared.registerForRemoteNotifications()
+            return
+        }
+        sync?.registerPushDevice(token: token, environment: Self.apnsEnvironment, force: force)
     }
 
     static var apnsEnvironment: String {
@@ -164,6 +189,7 @@ final class CrewAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        application.registerForRemoteNotifications()
         return true
     }
 
@@ -174,7 +200,9 @@ final class CrewAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        // Expected on Simulator or when Push capability isn't provisioned; local notifications still work.
+        Task { @MainActor in
+            PushModel.shared.didFailToRegister(error: error)
+        }
     }
 
     nonisolated func userNotificationCenter(

@@ -1,6 +1,7 @@
 import CrewKit
 import CrewSSH
 import SwiftUI
+import UserNotifications
 
 /// The computers, and this phone's key.
 struct ComputersView: View {
@@ -47,6 +48,28 @@ struct SyncSection: View {
     @Environment(SyncModel.self) private var sync
     @State private var showingToken = false
     @State private var token = ""
+    @State private var sendingTestPush = false
+    @State private var testPushStatus: String?
+
+    private var pushStatusLabel: String {
+        let push = PushModel.shared
+        if push.authorizationStatus == .denied {
+            return "Denied in Settings"
+        }
+        if push.registrationError != nil {
+            return "APNs error"
+        }
+        if sync.pushRegistrationError != nil {
+            return "Upload failed"
+        }
+        if let token = push.deviceTokenHex, !token.isEmpty {
+            if sync.pushRegisteredAt != nil {
+                return "Registered (\(token.prefix(6))…)"
+            }
+            return "Token ready, uploading…"
+        }
+        return "Waiting for APNs"
+    }
 
     var body: some View {
         @Bindable var sync = sync
@@ -63,6 +86,7 @@ struct SyncSection: View {
                 } else if let syncedAt = sync.lastSyncedAt {
                     LabeledContent("Last synced", value: syncedAt.formatted(date: .omitted, time: .shortened))
                 }
+                LabeledContent("Push", value: pushStatusLabel)
                 if sync.canUploadExisting {
                     Button("Upload existing computers", systemImage: "icloud.and.arrow.up") {
                         sync.uploadExistingComputers()
@@ -70,9 +94,30 @@ struct SyncSection: View {
                     .disabled(sync.isSyncing)
                 }
                 Button("Sync now", systemImage: "arrow.triangle.2.circlepath") {
-                    Task { await sync.syncNow() }
+                    Task {
+                        PushModel.shared.syncRegistrationIfReady(force: true)
+                        await sync.syncNow()
+                    }
                 }
                 .disabled(sync.isSyncing)
+                Button {
+                    guard !sendingTestPush else { return }
+                    sendingTestPush = true
+                    testPushStatus = nil
+                    Task {
+                        testPushStatus = await sync.sendTestPush()
+                        sendingTestPush = false
+                    }
+                } label: {
+                    HStack {
+                        Label("Send test push", systemImage: "bell.badge")
+                        if sendingTestPush {
+                            Spacer()
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(sendingTestPush)
                 Button("Sign out", role: .destructive) {
                     sync.signOut()
                 }
@@ -119,6 +164,15 @@ struct SyncSection: View {
             VStack(alignment: .leading, spacing: 6) {
                 if let error = sync.lastError {
                     Text(error).foregroundStyle(.orange)
+                }
+                if let apnsError = PushModel.shared.registrationError {
+                    Text("APNs: \(apnsError)").foregroundStyle(.orange)
+                }
+                if let pushUploadError = sync.pushRegistrationError {
+                    Text("Push upload: \(pushUploadError)").foregroundStyle(.orange)
+                }
+                if let testPushStatus {
+                    Text(testPushStatus).foregroundStyle(.secondary)
                 }
                 if sync.canUploadExisting {
                     Text("The hub directory is empty. Upload this phone's computers to share them with your other devices.")

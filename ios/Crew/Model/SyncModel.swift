@@ -20,6 +20,8 @@ final class SyncModel {
     private(set) var isAuthenticating = false
     private(set) var lastSyncedAt: Date?
     private(set) var lastError: String?
+    private(set) var pushRegisteredAt: Date?
+    private(set) var pushRegistrationError: String?
     private(set) var remoteDirectory: Directory?
     private(set) var remoteConfig: SyncedConfig?
 
@@ -35,6 +37,7 @@ final class SyncModel {
     @ObservationIgnored private var authContext: WebAuthPresentationContext?
     @ObservationIgnored private var pendingPushToken: (token: String, environment: String)?
     @ObservationIgnored private var registeredPushToken: String?
+    @ObservationIgnored private var registeredPushHubURL: String?
 
     init(app: AppModel) {
         self.app = app
@@ -205,6 +208,9 @@ final class SyncModel {
         let existingClient = client
         let tokenToUnregister = registeredPushToken ?? pendingPushToken?.token
         registeredPushToken = nil
+        registeredPushHubURL = nil
+        pushRegisteredAt = nil
+        pushRegistrationError = nil
         SyncStore.deleteToken()
         SyncStore.email = ""
         SyncStore.saveDirectory(nil)
@@ -258,6 +264,8 @@ final class SyncModel {
         lastPollAttempt = Date()
         isSyncing = true
         defer { isSyncing = false }
+
+        await flushPushDeviceRegistrationAsync(force: false)
 
         do {
             let directory = try await client.fetchDirectory()
@@ -339,26 +347,70 @@ final class SyncModel {
 
     // MARK: Push Notifications
 
-    func registerPushDevice(token: String, environment: String) {
+    func registerPushDevice(token: String, environment: String, force: Bool = false) {
         pendingPushToken = (token, environment)
-        flushPushDeviceRegistration()
+        flushPushDeviceRegistration(force: force)
     }
 
-    private func flushPushDeviceRegistration() {
-        guard isSignedIn, let client, let pending = pendingPushToken else { return }
-        if registeredPushToken == pending.token { return }
-        let label = UIDevice.current.name
+    func flushPushDeviceRegistration(force: Bool = false) {
         Task { [weak self] in
-            do {
-                try await client.registerPushDevice(
-                    deviceToken: pending.token,
-                    environment: pending.environment,
-                    label: label
-                )
-                self?.registeredPushToken = pending.token
-            } catch {
-                // Retry on next activation.
+            await self?.flushPushDeviceRegistrationAsync(force: force)
+        }
+    }
+
+    @discardableResult
+    func flushPushDeviceRegistrationAsync(force: Bool = false) async -> Bool {
+        guard isSignedIn, let client, let pending = pendingPushToken else { return false }
+        if !force && registeredPushToken == pending.token && registeredPushHubURL == SyncStore.hubURL {
+            return true
+        }
+        let label = UIDevice.current.name
+        do {
+            try await client.registerPushDevice(
+                deviceToken: pending.token,
+                environment: pending.environment,
+                label: label
+            )
+            registeredPushToken = pending.token
+            registeredPushHubURL = SyncStore.hubURL
+            pushRegisteredAt = Date()
+            pushRegistrationError = nil
+            return true
+        } catch {
+            pushRegistrationError = error.localizedDescription
+            return false
+        }
+    }
+
+    func sendTestPush() async -> String {
+        guard isSignedIn, let client else {
+            return "Sign in to Sync first."
+        }
+        PushModel.shared.syncRegistrationIfReady(force: true)
+        if pendingPushToken != nil {
+            _ = await flushPushDeviceRegistrationAsync(force: true)
+        }
+        do {
+            let result = try await client.sendNotification(
+                title: "Crew Test Push",
+                body: "Push notifications from \(parsedHubURL?.host ?? "hub") are working.",
+                target: "phone"
+            )
+            if result.apnsConfigured == false {
+                return "Hub APNs secrets are not configured."
             }
+            if result.sentCount > 0 {
+                return "Sent to \(result.sentCount) device\(result.sentCount == 1 ? "" : "s")."
+            }
+            if let failed = result.failed, failed > 0 {
+                return "APNs rejected delivery (\(failed) failed)."
+            }
+            if result.devices == 0 {
+                return "No iOS devices registered on hub yet."
+            }
+            return "Hub accepted notification (0 sent)."
+        } catch {
+            return "Test push failed: \(error.localizedDescription)"
         }
     }
 

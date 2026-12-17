@@ -95,24 +95,33 @@ public struct PushNotifyResult: Codable, Equatable, Sendable {
     public var ok: Bool
     public var id: String?
     public var deduplicated: Bool?
+    public var sent: Int?
     public var delivered: Int?
     public var failed: Int?
+    public var pruned: Int?
+    public var devices: Int?
     public var apnsConfigured: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, id, deduplicated, delivered, failed
+        case ok, id, deduplicated, sent, delivered, failed, pruned, devices
         case apnsConfigured = "apns_configured"
     }
 
     public init(ok: Bool, id: String? = nil, deduplicated: Bool? = nil,
-                delivered: Int? = nil, failed: Int? = nil, apnsConfigured: Bool? = nil) {
+                sent: Int? = nil, delivered: Int? = nil, failed: Int? = nil,
+                pruned: Int? = nil, devices: Int? = nil, apnsConfigured: Bool? = nil) {
         self.ok = ok
         self.id = id
         self.deduplicated = deduplicated
+        self.sent = sent
         self.delivered = delivered
         self.failed = failed
+        self.pruned = pruned
+        self.devices = devices
         self.apnsConfigured = apnsConfigured
     }
+
+    public var sentCount: Int { sent ?? delivered ?? 0 }
 }
 
 public enum SyncError: Error, Equatable, Sendable, LocalizedError {
