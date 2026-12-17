@@ -2,9 +2,16 @@ import CrewKit
 import Foundation
 import Observation
 
-/// The voice supervisor, for SwiftUI: one spoken conversation about every
-/// agent on every computer (share/voice/SPEC.md). It joins CrewKit's
-/// VoiceSession to the phone's audio and to the app's computers.
+/// Where live voice chat is routed: either the global Supervisor or a specific
+/// agent session.
+enum VoiceTarget: Equatable {
+    case supervisor
+    case agent(AgentRef)
+}
+
+/// The voice engine for SwiftUI: supports live voice chat with either the
+/// Supervisor (share/voice/SPEC.md) or directly with any individual agent
+/// session via Gemini Live STT + stateless Gemini TTS.
 @MainActor
 @Observable
 final class VoiceModel {
@@ -13,10 +20,12 @@ final class VoiceModel {
     private(set) var voiceOn = false
     private(set) var muted = false
     private(set) var hasKey = GeminiKey.load() != nil
+    private(set) var voiceTarget: VoiceTarget = .supervisor
+    private(set) var lastAgentHeard = ""
+    private(set) var lastAgentReply = ""
     /// One line about the plumbing: what the microphone gives, how loud,
     /// what went to Gemini and what came back. Shown small under the bar.
     private(set) var diagnostics = ""
-    var showingTranscript = false
     var showingSettings = false
     /// The Supervisor's stream, kept on the primary computer.
     let stream: StreamModel
@@ -28,6 +37,8 @@ final class VoiceModel {
     @ObservationIgnored private let audio = VoiceAudio()
     @ObservationIgnored private var ticker: Timer?
     @ObservationIgnored private var starting = false
+    @ObservationIgnored private var agentReplyTask: Task<Void, Never>?
+    @ObservationIgnored private var agentReplyFinish: (() -> Void)?
 
     init(app: AppModel, config: ConfigModel) {
         self.app = app
@@ -49,21 +60,37 @@ final class VoiceModel {
                 self.transcript = self.session.transcript
             }
         }
-        // The conversation is the stream's: said here, it goes there; said
-        // on any device, it comes back.
+        // Only Supervisor turns go into the shared Supervisor stream; direct
+        // session voice chats live in that session's own transcript.
         session.onLine = { [weak self] line in
-            MainActor.assumeIsolated { self?.stream.post(line) }
+            MainActor.assumeIsolated {
+                guard let self, self.voiceTarget == .supervisor else { return }
+                self.stream.post(line)
+            }
         }
         session.useSupervisorBridge = { [weak self] in
-            MainActor.assumeIsolated { self?.stream.primarySupportsSupervisor ?? false }
+            MainActor.assumeIsolated {
+                guard let self else { return false }
+                switch self.voiceTarget {
+                case .supervisor:
+                    return self.stream.primarySupportsSupervisor
+                case .agent:
+                    return true
+                }
+            }
         }
         session.onAskSupervisorStreaming = { [weak self] message, update in
             MainActor.assumeIsolated {
-                guard let self else { update("Supervisor isn't available.", true); return }
-                self.stream.askSupervisor(
-                    message,
-                    progress: { update($0, false) },
-                    reply: { update($0, true) })
+                guard let self else { update("Voice isn't available.", true); return }
+                switch self.voiceTarget {
+                case .supervisor:
+                    self.stream.askSupervisor(
+                        message,
+                        progress: { update($0, false) },
+                        reply: { update($0, true) })
+                case .agent(let ref):
+                    self.askAgent(ref: ref, message: message, update: update)
+                }
             }
         }
         stream.onChange = { [weak self] in
@@ -109,6 +136,69 @@ final class VoiceModel {
     }
 
     var isOn: Bool { session.isOn }
+
+    func isVoiceActive(for target: VoiceTarget) -> Bool {
+        voiceOn && voiceTarget == target
+    }
+
+    var activeTargetName: String {
+        switch voiceTarget {
+        case .supervisor:
+            return "Supervisor"
+        case .agent(let ref):
+            return app.host(ref.computer)?.agent(ref.agent)?.name ?? "Session"
+        }
+    }
+
+    func startVoice(for target: VoiceTarget) {
+        let targetChanged = voiceTarget != target
+        if targetChanged {
+            cancelAgentReply()
+            let wasBridged = (voiceTarget == .supervisor) ? stream.primarySupportsSupervisor : true
+            let willBeBridged = (target == .supervisor) ? stream.primarySupportsSupervisor : true
+            voiceTarget = target
+            if case .agent = target {
+                lastAgentHeard = ""
+                lastAgentReply = ""
+            }
+            if voiceOn && wasBridged != willBeBridged {
+                setVoiceOn(false)
+            }
+        }
+        if case .agent(let ref) = target {
+            app.host(ref.computer)?.watchTranscript(ref.agent)
+        }
+        if !voiceOn {
+            setVoiceOn(true)
+        }
+    }
+
+    func stopVoice(for target: VoiceTarget) {
+        guard voiceTarget == target else { return }
+        cancelAgentReply()
+        setVoiceOn(false)
+    }
+
+    func toggleVoice(for target: VoiceTarget) {
+        if isVoiceActive(for: target) {
+            stopVoice(for: target)
+        } else {
+            startVoice(for: target)
+        }
+    }
+
+    func navigateToActiveVoiceTarget() {
+        switch voiceTarget {
+        case .supervisor:
+            if !app.isViewingSupervisor {
+                app.path = [.supervisor]
+            }
+        case .agent(let ref):
+            if app.focusedAgent != ref {
+                app.path = [.agent(ref)]
+            }
+        }
+    }
 
     /// Keeps computer connections ready and activates typed-mode announcements
     /// while the Supervisor sheet is open.
@@ -196,6 +286,7 @@ final class VoiceModel {
                 }
             }
         } else {
+            cancelAgentReply()
             audio.stop()
             voiceOn = false
             muted = false
@@ -231,6 +322,7 @@ final class VoiceModel {
     }
 
     func stop() {
+        cancelAgentReply()
         ticker?.invalidate()
         ticker = nil
         session.stop()
@@ -274,18 +366,207 @@ final class VoiceModel {
         session.clearTranscript()
     }
 
-    /// Opens Voice settings, closing the transcript first if it's open
-    /// (one sheet at a time).
+    /// Opens Voice settings.
     func openSettings() {
-        guard showingTranscript else {
-            showingSettings = true
+        showingSettings = true
+    }
+
+    // MARK: Direct Agent Session Voice Bridge
+
+    private func cancelAgentReply() {
+        agentReplyTask?.cancel()
+        agentReplyTask = nil
+        let finish = agentReplyFinish
+        agentReplyFinish = nil
+        finish?()
+    }
+
+    private func askAgent(ref: AgentRef, message: String, update: @escaping (String, Bool) -> Void) {
+        cancelAgentReply()
+        guard let host = app.host(ref.computer), host.state == .connected else {
+            update("That computer isn't connected right now.", true)
             return
         }
-        showingTranscript = false
-        Task {
-            try? await Task.sleep(for: .milliseconds(600))
-            showingSettings = true
+        guard host.agent(ref.agent) != nil else {
+            update("That session is no longer open.", true)
+            return
         }
+
+        lastAgentHeard = message
+        lastAgentReply = ""
+
+        host.watchTranscript(ref.agent)
+        let baselineItems = host.transcript(ref.agent).items
+        let baselineLastID = baselineItems.last?.id
+        let baselineCount = baselineItems.count
+
+        host.startIfNeeded(ref.agent)
+        host.say(ref.agent, message)
+
+        var completed = false
+        let emitFinal: (String) -> Void = { [weak self] text in
+            guard !completed else { return }
+            completed = true
+            self?.agentReplyFinish = nil
+            self?.agentReplyTask = nil
+            update(text, true)
+        }
+        agentReplyFinish = {
+            guard !completed else { return }
+            completed = true
+            update("", true)
+        }
+
+        agentReplyTask = Task { [weak self] in
+            let deadline = Date().addingTimeInterval(180)
+            var sawWorking = false
+            var lastRawAssistant = ""
+            var lastSpokenStreamed = ""
+            var quietSince: Date?
+
+            while !Task.isCancelled && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self else { return }
+                guard let currentHost = self.app.host(ref.computer), currentHost.state == .connected else {
+                    emitFinal("Lost the connection to that computer.")
+                    return
+                }
+                guard let currentAgent = currentHost.agent(ref.agent) else {
+                    emitFinal("That session was closed.")
+                    return
+                }
+
+                let phase = currentAgent.phase
+                if phase == .working {
+                    sawWorking = true
+                    quietSince = nil
+                }
+
+                // Surface blocking prompts/approvals immediately by voice.
+                if currentAgent.needsYou {
+                    let reqQuestion = currentAgent.observation["request"]["question"].string ?? ""
+                    let prompt = !reqQuestion.isEmpty ? reqQuestion
+                        : (!currentAgent.message.isEmpty ? currentAgent.message : "\(currentAgent.name) needs your approval.")
+                    self.lastAgentReply = prompt
+                    emitFinal(Self.spokenText(from: prompt))
+                    return
+                }
+
+                if phase == .failed {
+                    let err = currentAgent.error.isEmpty ? "The session stopped with an error." : currentAgent.error
+                    self.lastAgentReply = err
+                    emitFinal(Self.spokenText(from: err))
+                    return
+                }
+
+                // Read structured transcript delta when supported.
+                if currentHost.supportsTranscript {
+                    let items = currentHost.transcript(ref.agent).items
+                    let newItems: ArraySlice<TranscriptItem>
+                    if let baselineLastID, let idx = items.lastIndex(where: { $0.id == baselineLastID }) {
+                        newItems = items[(idx + 1)...]
+                    } else if items.count > baselineCount {
+                        newItems = items[baselineCount...]
+                    } else {
+                        newItems = []
+                    }
+
+                    // Prefer assistant text after the newly echoed user message, or any new assistant item.
+                    let searchSlice: ArraySlice<TranscriptItem>
+                    if let userIdx = newItems.lastIndex(where: { $0.kind == .user }) {
+                        searchSlice = newItems[(userIdx + 1)...]
+                    } else {
+                        searchSlice = newItems
+                    }
+
+                    let assistantParts = searchSlice
+                        .filter { $0.kind == .assistant && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        .map(\.text)
+
+                    if !assistantParts.isEmpty {
+                        sawWorking = true
+                        let combined = assistantParts.joined(separator: "\n\n")
+                        if combined != lastRawAssistant {
+                            lastRawAssistant = combined
+                            self.lastAgentReply = combined
+                            quietSince = Date()
+                            let spoken = Self.spokenText(from: combined)
+                            if phase == .working && !spoken.isEmpty && spoken != lastSpokenStreamed {
+                                lastSpokenStreamed = spoken
+                                update(spoken, false)
+                            }
+                        }
+                    }
+
+                    if sawWorking && phase != .working {
+                        if !lastRawAssistant.isEmpty {
+                            // Brief settle so crewd's 400ms transcript poll flushes the final line.
+                            if let q = quietSince, Date().timeIntervalSince(q) >= 0.55 {
+                                let finalSpoken = Self.spokenText(from: lastRawAssistant)
+                                emitFinal(finalSpoken.isEmpty ? "Done." : finalSpoken)
+                                return
+                            }
+                            if quietSince == nil { quietSince = Date() }
+                        } else {
+                            if quietSince == nil { quietSince = Date() }
+                            if let q = quietSince, Date().timeIntervalSince(q) >= 1.2 {
+                                emitFinal("\(currentAgent.name) finished.")
+                                return
+                            }
+                        }
+                    }
+                } else if sawWorking && phase != .working {
+                    if let screenLines = await currentHost.readScreen(ref.agent) {
+                        let tail = screenLines
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .suffix(4)
+                            .joined(separator: " ")
+                        self.lastAgentReply = tail
+                        emitFinal(tail.isEmpty ? "\(currentAgent.name) finished." : Self.spokenText(from: tail))
+                        return
+                    }
+                    emitFinal("\(currentAgent.name) finished.")
+                    return
+                }
+            }
+
+            if !Task.isCancelled {
+                emitFinal("")
+            }
+        }
+    }
+
+    /// Strips fenced code blocks and heavy markdown syntax so TTS reads agent
+    /// replies naturally while the full markdown stays visible in Chat.
+    static func spokenText(from raw: String) -> String {
+        var text = raw
+        // Replace fenced code blocks with a brief cue.
+        if let fenceRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```", options: []) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = fenceRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " (code block in chat) ")
+        }
+        // Replace Markdown links [label](url) with label.
+        if let linkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)", options: []) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = linkRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "$1")
+        }
+        // Remove inline formatting symbols and heading hashes.
+        let cleanedLines = text.components(separatedBy: .newlines).map { line -> String in
+            var l = line.trimmingCharacters(in: .whitespaces)
+            while l.hasPrefix("#") { l.removeFirst() }
+            if l.hasPrefix("- ") || l.hasPrefix("* ") { l = String(l.dropFirst(2)) }
+            l = l.replacingOccurrences(of: "**", with: "")
+                 .replacingOccurrences(of: "__", with: "")
+                 .replacingOccurrences(of: "`", with: "")
+            return l.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+
+        let joined = cleanedLines.joined(separator: "\n")
+        if joined.count > 1600 {
+            return String(joined.prefix(1600)) + "…"
+        }
+        return joined
     }
 
     // MARK: The key

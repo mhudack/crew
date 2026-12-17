@@ -2,38 +2,35 @@ import CrewKit
 import SwiftUI
 import UIKit
 
-/// How an agent session is rendered on iOS. Remembered locally on the phone.
+/// How an agent session is rendered on iOS. Defaults to Chat; remembered locally.
 enum SessionDisplayMode: String, CaseIterable, Identifiable {
-    case terminal
     case chat
-    case turns
+    case terminal
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .terminal: return "Terminal"
         case .chat: return "Chat"
-        case .turns: return "Turns"
+        case .terminal: return "Terminal"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .terminal: return "terminal"
         case .chat: return "bubble.left.and.bubble.right"
-        case .turns: return "list.bullet.rectangle"
+        case .terminal: return "terminal"
         }
     }
 }
 
-/// Shared non-terminal session shell for both Claude-style Chat and Codex-style
-/// Turns views, backed by `crewd`'s normalized transcript stream.
+/// Non-terminal Chat view for an agent session, backed by `crewd`'s normalized
+/// transcript stream.
 struct SessionFeedContainer: View {
     let host: HostModel
     let id: String
-    let mode: SessionDisplayMode
     let onSwitchToTerminal: () -> Void
+    let onStartVoice: () -> Void
 
     @State private var pinnedToBottom = true
     @State private var scrollToBottomNonce = 0
@@ -67,10 +64,14 @@ struct SessionFeedContainer: View {
                 onSend: {
                     pinnedToBottom = true
                     scrollToBottomNonce &+= 1
+                },
+                onStartVoice: {
+                    composerFocused = false
+                    onStartVoice()
                 }
             )
         }
-        .background(mode == .turns ? Color(.systemGroupedBackground) : Color(.systemBackground))
+        .background(Color(.systemBackground))
         .onAppear {
             host.watchTranscript(id)
         }
@@ -131,7 +132,7 @@ struct SessionFeedContainer: View {
                 message: transcript.available
                     ? "Send a message below to get started."
                     : "If \(agent?.name ?? "the agent") is showing a login or startup screen, open Terminal to interact directly.",
-                systemImage: mode.systemImage
+                systemImage: "bubble.left.and.bubble.right"
             )
         } else {
             let lastItem = transcript.items.last
@@ -145,29 +146,20 @@ struct SessionFeedContainer: View {
                 lastReplyLength: lastTurn?.finalResponse?.count ?? 0,
                 isWorking: agent?.phase == .working,
                 needsYou: agent?.needsYou ?? false,
-                mode: mode,
                 composerFocused: composerFocused
             )
             AutoScrollFeed(
                 pinnedToBottom: $pinnedToBottom,
                 trigger: scrollTrigger,
                 forceScrollNonce: scrollToBottomNonce,
-                spacing: mode == .turns ? 14 : 16
+                spacing: 16
             ) {
                 ForEach(turns) { turn in
-                    if mode == .chat {
-                        ChatTurnView(turn: turn)
-                    } else {
-                        CodexTurnCard(turn: turn, agentPhase: agent?.phase ?? .idle)
-                    }
+                    ChatTurnView(turn: turn)
                 }
                 if let agent, agent.phase == .working, turns.last?.isActive != true {
                     WorkingPulseRow(label: "Working…")
                 }
-            }
-            .onChange(of: mode) { _, _ in
-                pinnedToBottom = true
-                scrollToBottomNonce &+= 1
             }
         }
     }
@@ -280,193 +272,6 @@ private struct ChatTurnView: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Style 2: Codex Turns View
-
-private struct CodexTurnCard: View {
-    let turn: TranscriptTurn
-    let agentPhase: Agent.Phase
-    @State private var userExpandedOverride: Bool?
-
-    private var stepsExpanded: Bool {
-        userExpandedOverride ?? turn.isActive
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Turn header: task prompt + status badge
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(turn.userPrompt ?? "Session")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let duration = turn.durationLabel {
-                        Text(duration)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 8)
-                TurnStatusBadge(turn: turn, agentPhase: agentPhase)
-            }
-
-            // Touched files chips (edited first, then inspected)
-            if !turn.editedFiles.isEmpty || !turn.allFiles.isEmpty {
-                FileChipsStrip(edited: turn.editedFiles, all: turn.allFiles)
-            }
-
-            // Collapsible steps log (expanded while active, auto-collapsed when done)
-            if !turn.steps.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            userExpandedOverride = !stepsExpanded
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: stepsExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 12)
-                            if turn.isActive {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text(turn.liveActivityLabel)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                            } else {
-                                Text(turn.collapsedSummary)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    if stepsExpanded {
-                        StepsTimelineView(steps: turn.steps, compact: true)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 2)
-                    }
-                }
-            } else if turn.isActive {
-                WorkingPulseRow(label: "Thinking…")
-            }
-
-            if let reply = turn.finalResponse, !reply.isEmpty {
-                Divider()
-                MarkdownView(text: reply)
-            }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    turn.isActive ? Color.crewAccent.opacity(0.35) : Color(.separator).opacity(0.25),
-                    lineWidth: turn.isActive ? 1 : 0.5
-                )
-        )
-        .onChange(of: turn.isActive) { wasActive, nowActive in
-            if wasActive && !nowActive {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    userExpandedOverride = nil
-                }
-            }
-        }
-    }
-}
-
-private struct TurnStatusBadge: View {
-    let turn: TranscriptTurn
-    let agentPhase: Agent.Phase
-
-    var body: some View {
-        Group {
-            if turn.isActive {
-                HStack(spacing: 4) {
-                    ProgressView().controlSize(.mini)
-                    Text("Working")
-                }
-                .foregroundStyle(Color.crewAccent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.crewAccent.opacity(0.12), in: Capsule())
-            } else if turn.hasErrors {
-                Label("Errors", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
-            } else if turn.finalResponse != nil {
-                Label("Done", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.green.opacity(0.12), in: Capsule())
-            } else if agentPhase == .blocked {
-                Label("Needs you", systemImage: "hand.raised.fill")
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
-            }
-        }
-        .font(.caption2.weight(.semibold))
-    }
-}
-
-private struct FileChipsStrip: View {
-    let edited: [String]
-    let all: [String]
-
-    var body: some View {
-        let editedSet = Set(edited)
-        let extras = all.filter { !editedSet.contains($0) }
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(edited, id: \.self) { file in
-                    fileChip(name: file, isEdit: true)
-                }
-                ForEach(extras.prefix(6), id: \.self) { file in
-                    fileChip(name: file, isEdit: false)
-                }
-                if extras.count > 6 {
-                    Text("+\(extras.count - 6) more")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                }
-            }
-        }
-    }
-
-    private func fileChip(name: String, isEdit: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: isEdit ? "pencil" : "doc.text")
-                .font(.caption2)
-                .foregroundStyle(isEdit ? Color.crewAccent : .secondary)
-            Text(name)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            isEdit ? Color.crewAccent.opacity(0.1) : Color(.tertiarySystemFill),
-            in: Capsule()
-        )
     }
 }
 
@@ -659,7 +464,7 @@ private struct WorkingPulseRow: View {
 
 // MARK: - Inline Approval Card & Sticky Composer
 
-private struct InlineApprovalCard: View {
+struct InlineApprovalCard: View {
     let host: HostModel
     let agent: Agent
     let onSwitchToTerminal: () -> Void
@@ -721,6 +526,7 @@ private struct SessionComposer: View {
     let agent: Agent?
     var focused: FocusState<Bool>.Binding
     let onSend: () -> Void
+    let onStartVoice: () -> Void
 
     var body: some View {
         let draft = Binding(
@@ -765,9 +571,13 @@ private struct SessionComposer: View {
                 .disabled(!connected)
                 .accessibilityLabel("Stop agent")
             } else {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(Color(.tertiaryLabel))
+                Button(action: onStartVoice) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(connected ? Color.crewAccent : Color(.tertiaryLabel))
+                }
+                .disabled(!connected)
+                .accessibilityLabel("Voice chat with \(agent?.name ?? "agent")")
             }
         }
         .padding(.horizontal, 12)
@@ -776,7 +586,7 @@ private struct SessionComposer: View {
     }
 }
 
-// MARK: - Auto-Following Bottom Scroll Container (shared by Chat, Turns, and Supervisor)
+// MARK: - Auto-Following Bottom Scroll Container (shared by Chat and Supervisor)
 
 private struct SessionScrollTrigger: Equatable {
     let itemCount: Int
@@ -787,7 +597,6 @@ private struct SessionScrollTrigger: Equatable {
     let lastReplyLength: Int
     let isWorking: Bool
     let needsYou: Bool
-    let mode: SessionDisplayMode
     let composerFocused: Bool
 }
 

@@ -28,9 +28,6 @@ struct AgentsView: View {
                     .accessibilityLabel("Computers")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                VoiceButton()
-            }
-            ToolbarItem(placement: .topBarTrailing) {
                 Button { showingNewAgent = true } label: { Image(systemName: "plus") }
                     .disabled(model.connectedHosts.isEmpty)
                     .accessibilityLabel("New agent")
@@ -76,9 +73,10 @@ struct AgentsView: View {
                     SupervisorHomeRow()
                 }
                 .contextMenu {
-                    Button(voice.voiceOn ? "Turn voice off" : "Turn voice on",
-                           systemImage: voice.voiceOn ? "waveform.slash" : "waveform") {
-                        voice.toggle()
+                    let supervisorVoiceOn = voice.isVoiceActive(for: .supervisor)
+                    Button(supervisorVoiceOn ? "Turn voice off" : "Turn voice on",
+                           systemImage: supervisorVoiceOn ? "waveform.slash" : "waveform") {
+                        voice.toggleVoice(for: .supervisor)
                     }
                     Button("Supervisor settings", systemImage: "gearshape") {
                         voice.openSettings()
@@ -144,16 +142,24 @@ struct AgentsView: View {
 }
 
 struct AgentRow: View {
+    @Environment(VoiceModel.self) private var voice
     var entry: AppModel.Entry
     var showComputer: Bool
 
     var body: some View {
         let agent = entry.agent
+        let voiceActive = voice.isVoiceActive(for: .agent(entry.id))
         HStack(spacing: 12) {
             StatusDot(status: agent.status)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(agent.name).font(.body.weight(.medium)).lineLimit(1)
+                    if voiceActive {
+                        Image(systemName: "waveform")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.crewAccent)
+                            .symbolEffect(.variableColor.iterative, isActive: !voice.muted)
+                    }
                     if agent.skipPermissions {
                         Image(systemName: "exclamationmark.shield")
                             .font(.caption).foregroundStyle(.orange)
@@ -187,23 +193,28 @@ private struct SupervisorHomeRow: View {
         voice.stream.entries.filter { $0["kind"] == "decision" && $0["state"] == "open" }.count
     }
 
+    private var isVoiceActive: Bool {
+        voice.isVoiceActive(for: .supervisor)
+    }
+
     private var isThinking: Bool {
-        voice.stream.supervisorState == "thinking" || voice.state == .thinking || voice.state == .connecting
+        voice.stream.supervisorState == "thinking"
+            || (isVoiceActive && (voice.state == .thinking || voice.state == .connecting))
     }
 
     private var dotStatus: Agent.Status {
-        if case .error = voice.state { return .failed }
+        if isVoiceActive, case .error = voice.state { return .failed }
         if !voice.stream.supervisorError.isEmpty { return .failed }
-        if isThinking || voice.voiceOn { return .busy }
+        if isThinking || isVoiceActive { return .busy }
         if openDecisions > 0 { return .attention }
         return voice.stream.place == .connected ? .running : .notStarted
     }
 
     private var subtitle: String {
-        if case .error(let reason) = voice.state, !reason.isEmpty { return reason }
+        if isVoiceActive, case .error(let reason) = voice.state, !reason.isEmpty { return reason }
         if !voice.stream.supervisorError.isEmpty { return voice.stream.supervisorError }
         if isThinking { return "Thinking…" }
-        if voice.voiceOn {
+        if isVoiceActive {
             return voice.muted ? "Voice muted" : voice.state.label
         }
         if openDecisions > 0 {
@@ -224,12 +235,12 @@ private struct SupervisorHomeRow: View {
         HStack(spacing: 12) {
             ZStack {
                 Circle()
-                    .fill(Color.crewAccent.opacity(voice.voiceOn || isThinking ? 0.18 : 0.11))
+                    .fill(Color.crewAccent.opacity(isVoiceActive || isThinking ? 0.18 : 0.11))
                     .frame(width: 32, height: 32)
-                Image(systemName: voice.voiceOn ? "waveform" : "sparkles")
+                Image(systemName: isVoiceActive ? "waveform" : "sparkles")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.crewAccent)
-                    .symbolEffect(.variableColor.iterative, isActive: voice.voiceOn && !voice.muted)
+                    .symbolEffect(.variableColor.iterative, isActive: isVoiceActive && !voice.muted)
             }
             .overlay(alignment: .bottomTrailing) {
                 StatusDot(status: dotStatus)
@@ -259,7 +270,7 @@ private struct SupervisorHomeRow: View {
 
             Spacer(minLength: 0)
 
-            Text(voice.voiceOn ? "voice" : config.supervisorAgent)
+            Text(isVoiceActive ? "voice" : config.supervisorAgent)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }

@@ -25,6 +25,15 @@ struct CrewApp: App {
         _sync = State(initialValue: sync)
     }
 
+    private var isViewingActiveVoiceTarget: Bool {
+        switch voice.voiceTarget {
+        case .supervisor:
+            return model.isViewingSupervisor
+        case .agent(let ref):
+            return model.focusedAgent == ref
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             NavigationStack(path: $model.path) {
@@ -32,21 +41,17 @@ struct CrewApp: App {
                     .navigationDestination(for: AppRoute.self) { route in
                         switch route {
                         case .supervisor:
-                            SupervisorChatView(isSheet: false)
+                            SupervisorChatView()
                         case .agent(let ref):
                             AgentView(ref: ref)
                         }
                     }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !model.isViewingSupervisor {
+                if !isViewingActiveVoiceTarget {
                     VoiceBar()
                 }
             }
-            .overlay {
-                SupervisorFloatingBubble()
-            }
-            .sheet(isPresented: $voice.showingTranscript) { SupervisorChatView(isSheet: true) }
             .sheet(isPresented: $voice.showingSettings) { VoiceSettingsSheet() }
             .environment(model)
             .environment(config)

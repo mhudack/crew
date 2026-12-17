@@ -34,50 +34,11 @@ extension VoiceState {
     }
 }
 
-/// The toolbar's Supervisor button: opens the Supervisor chat (typed or voice).
-/// Long-press to jump straight into voice or settings.
-struct VoiceButton: View {
-    @Environment(AppModel.self) private var model
-    @Environment(VoiceModel.self) private var voice
-
-    var body: some View {
-        Button {
-            if model.path.isEmpty {
-                model.path.append(.supervisor)
-            } else if !model.isViewingSupervisor {
-                voice.showingTranscript = true
-            }
-        } label: {
-            Image(systemName: voice.voiceOn ? "waveform.circle.fill" : "bubble.left.and.text.bubble.right")
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(voice.voiceOn ? Color.crewAccent : Color.primary)
-        }
-        .accessibilityLabel("Supervisor")
-        .contextMenu {
-            Button(voice.voiceOn ? "Turn voice off" : "Turn voice on",
-                   systemImage: voice.voiceOn ? "waveform.slash" : "waveform") {
-                voice.toggle()
-            }
-            Button("Supervisor settings", systemImage: "gearshape") { voice.openSettings() }
-        }
-    }
-}
-
-/// While voice is on (or there's a Supervisor error): what it's doing, the last
-/// thing said, and mute, open Supervisor, and stop.
+/// While live voice is active (or there's a voice error) on another screen:
+/// shows who you're talking to, mute, jump back, and stop.
 struct VoiceBar: View {
     var allowOpen: Bool = true
-    @Environment(AppModel.self) private var model
     @Environment(VoiceModel.self) private var voice
-
-    private func openSupervisor() {
-        guard allowOpen else { return }
-        if model.path.isEmpty {
-            model.path.append(.supervisor)
-        } else if !model.isViewingSupervisor {
-            voice.showingTranscript = true
-        }
-    }
 
     var body: some View {
         if voice.voiceOn || isError {
@@ -88,11 +49,12 @@ struct VoiceBar: View {
                     .symbolEffect(.variableColor.iterative, isActive: voice.state == .speaking || voice.state == .listening && !voice.muted)
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(voice.muted && voice.voiceOn ? "Muted" : voice.state.label)
+                    let status = voice.muted && voice.voiceOn ? "Muted" : voice.state.label
+                    Text("\(voice.activeTargetName) · \(status)")
                         .font(.subheadline.weight(.semibold))
-                        .lineLimit(2)
-                    if let last = voice.transcript.last(where: { $0.role != .action }) {
-                        Text(last.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .lineLimit(1)
+                    if let caption = barCaption {
+                        Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if voice.voiceOn, !voice.diagnostics.isEmpty {
                         // While voice is new: where the sound gets to.
@@ -102,7 +64,9 @@ struct VoiceBar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture { openSupervisor() }
+                .onTapGesture {
+                    if allowOpen { voice.navigateToActiveVoiceTarget() }
+                }
                 if voice.voiceOn {
                     Button { voice.toggleMute() } label: {
                         Image(systemName: voice.muted ? "mic.slash.fill" : "mic.fill")
@@ -111,10 +75,6 @@ struct VoiceBar: View {
                     .accessibilityLabel(voice.muted ? "Unmute" : "Mute")
                 } else {
                     Button("Settings") { voice.openSettings() }.font(.callout.weight(.medium))
-                }
-                if allowOpen {
-                    Button { openSupervisor() } label: { Image(systemName: "text.bubble") }
-                        .accessibilityLabel("Supervisor")
                 }
                 Button { voice.stop() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .accessibilityLabel(voice.voiceOn ? "Stop voice" : "Dismiss")
@@ -126,6 +86,17 @@ struct VoiceBar: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .padding(.horizontal, 12)
             .padding(.bottom, 4)
+        }
+    }
+
+    private var barCaption: String? {
+        switch voice.voiceTarget {
+        case .supervisor:
+            return voice.transcript.last(where: { $0.role != .action })?.text
+        case .agent:
+            if !voice.lastAgentReply.isEmpty { return voice.lastAgentReply }
+            if !voice.lastAgentHeard.isEmpty { return voice.lastAgentHeard }
+            return nil
         }
     }
 
@@ -144,12 +115,10 @@ private struct SupervisorScrollTrigger: Equatable {
     let inputFocused: Bool
 }
 
-/// Dedicated Supervisor chat: full-screen when pushed from the Home screen,
-/// or presented as a sheet when opened from inside another session.
+/// Dedicated Supervisor screen pushed from the top of the Home screen,
+/// supporting both Chat and live Voice modes.
 struct SupervisorChatView: View {
-    var isSheet: Bool = true
     @Environment(VoiceModel.self) private var voice
-    @Environment(\.dismiss) private var dismiss
     @AppStorage("supervisorPreferredMode") private var preferredModeRaw = SupervisorMode.text.rawValue
     @State private var draft = ""
     @State private var confirmingClear = false
@@ -168,8 +137,8 @@ struct SupervisorChatView: View {
                 preferredModeRaw = next.rawValue
                 if next == .audio {
                     inputFocused = false
-                    if !voice.voiceOn {
-                        voice.setVoiceOn(true)
+                    if !voice.isVoiceActive(for: .supervisor) {
+                        voice.startVoice(for: .supervisor)
                     }
                 }
             }
@@ -198,17 +167,6 @@ struct SupervisorChatView: View {
     private var waiting: Int { openDecisionEntries.count }
 
     var body: some View {
-        if isSheet {
-            NavigationStack {
-                chatBody
-            }
-            .presentationDetents([.large, .medium])
-        } else {
-            chatBody
-        }
-    }
-
-    private var chatBody: some View {
         let currentRows = rows
         let trigger = SupervisorScrollTrigger(
             rowCount: currentRows.count,
@@ -219,7 +177,7 @@ struct SupervisorChatView: View {
             inputFocused: inputFocused
         )
 
-        return Group {
+        Group {
             if mode == .audio {
                 SupervisorAudioStage(openDecisionEntries: openDecisionEntries) {
                     preferredModeRaw = SupervisorMode.text.rawValue
@@ -248,7 +206,7 @@ struct SupervisorChatView: View {
                                 .foregroundStyle(.orange)
                         }
                         if currentRows.isEmpty {
-                            Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or switch to Audio to talk. Agents finishing, needing you or failing show up here too.")
+                            Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or switch to Voice to talk. Agents finishing, needing you or failing show up here too.")
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)
                         }
@@ -281,19 +239,14 @@ struct SupervisorChatView: View {
         .background(Color(.systemBackground))
         .onAppear {
             voice.warmUp()
-            if mode == .audio && !voice.voiceOn && voice.hasKey {
-                voice.setVoiceOn(true)
+            if mode == .audio && !voice.isVoiceActive(for: .supervisor) && voice.hasKey {
+                voice.startVoice(for: .supervisor)
             }
         }
         .onDisappear { voice.panelClosed() }
         .navigationTitle("Supervisor")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if isSheet {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
             ToolbarItem(placement: .principal) {
                 Picker("Supervisor Mode", selection: modeBinding) {
                     ForEach(SupervisorMode.allCases) { item in
@@ -305,8 +258,8 @@ struct SupervisorChatView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    if voice.voiceOn {
-                        Button("Turn voice off", systemImage: "waveform.slash") { voice.setVoiceOn(false) }
+                    if voice.isVoiceActive(for: .supervisor) {
+                        Button("Turn voice off", systemImage: "waveform.slash") { voice.stopVoice(for: .supervisor) }
                     }
                     if voice.isOn {
                         Button("End conversation", systemImage: "stop.circle") { voice.stop() }
@@ -384,13 +337,27 @@ struct SupervisorChatView: View {
                     .padding(.vertical, 8)
                     .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(canSend ? Color.crewAccent : Color.secondary.opacity(0.4))
+                if canSend {
+                    Button(action: send) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Color.crewAccent)
+                    }
+                    .accessibilityLabel("Send")
+                } else {
+                    Button {
+                        inputFocused = false
+                        preferredModeRaw = SupervisorMode.audio.rawValue
+                        if !voice.isVoiceActive(for: .supervisor) {
+                            voice.startVoice(for: .supervisor)
+                        }
+                    } label: {
+                        Image(systemName: "waveform.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Color.crewAccent)
+                    }
+                    .accessibilityLabel("Voice chat with Supervisor")
                 }
-                .disabled(!canSend)
-                .accessibilityLabel("Send")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -593,7 +560,7 @@ private struct EventRow: View {
                     TagBadge(label: badge, color: tone)
                     Text(clock(entry["at"].number)).font(.caption2).foregroundStyle(.secondary)
                     if event != "finished", voice.stream.canAnswer(entry) {
-                        Button("Show") { voice.stream.show(entry); voice.showingTranscript = false }
+                        Button("Show") { voice.stream.show(entry) }
                             .font(.caption.weight(.medium))
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -648,7 +615,7 @@ private struct DecisionRow: View {
                         Spacer(minLength: 4)
                         Text(clock(entry["at"].number)).font(.caption2).foregroundStyle(.secondary)
                         if question, voice.stream.canAnswer(item) {
-                            Button("Show") { voice.stream.show(item); voice.showingTranscript = false }
+                            Button("Show") { voice.stream.show(item) }
                                 .font(.caption.weight(.medium))
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)

@@ -5,6 +5,7 @@ import SwiftUI
 struct AgentView: View {
     let ref: AgentRef
     @Environment(AppModel.self) private var model
+    @Environment(VoiceModel.self) private var voice
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing: JSON?
     @State private var checkTerminal = false
@@ -14,16 +15,20 @@ struct AgentView: View {
     @State private var renaming = false
     @State private var closing = false
     @State private var newName = ""
-    @AppStorage("sessionDisplayMode") private var displayModeRaw = SessionDisplayMode.terminal.rawValue
+    @State private var voiceMode = false
+    @AppStorage("sessionDisplayModeV2") private var displayModeRaw = SessionDisplayMode.chat.rawValue
 
     private var displayMode: SessionDisplayMode {
-        SessionDisplayMode(rawValue: displayModeRaw) ?? .terminal
+        SessionDisplayMode(rawValue: displayModeRaw) ?? .chat
     }
 
     private var displayModeBinding: Binding<SessionDisplayMode> {
         Binding(
             get: { displayMode },
-            set: { displayModeRaw = $0.rawValue }
+            set: { next in
+                voiceMode = false
+                displayModeRaw = next.rawValue
+            }
         )
     }
 
@@ -44,20 +49,57 @@ struct AgentView: View {
             } else if let agent, !agent.error.isEmpty {
                 Banner(text: agent.error, action: "Restart") { host.restart(agent.id) }
             }
-            if !(displayMode == .terminal && typing) {
-                Picker("Session view", selection: displayModeBinding) {
-                    ForEach(SessionDisplayMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
+            if !(displayMode == .terminal && typing && !voiceMode) {
+                HStack(spacing: 10) {
+                    Picker("Session view", selection: displayModeBinding) {
+                        ForEach(SessionDisplayMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+
+                    let voiceActiveHere = voice.isVoiceActive(for: .agent(ref))
+                    Button {
+                        typing = false
+                        voiceMode.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "waveform")
+                                .symbolEffect(.variableColor.iterative, isActive: voiceActiveHere && !voice.muted)
+                            Text("Voice")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle((voiceMode || voiceActiveHere) ? Color.white : Color.crewAccent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            (voiceMode || voiceActiveHere) ? Color.crewAccent : Color.crewAccent.opacity(0.12),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(voiceMode ? "Exit voice chat" : "Voice chat with \(agent?.name ?? "agent")")
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(.bar)
                 Divider()
             }
-            if displayMode == .terminal {
+            if voiceMode {
+                SessionVoiceStage(
+                    host: host,
+                    ref: ref,
+                    onSwitchToChat: {
+                        voiceMode = false
+                        displayModeRaw = SessionDisplayMode.chat.rawValue
+                    },
+                    onSwitchToTerminal: {
+                        voiceMode = false
+                        displayModeRaw = SessionDisplayMode.terminal.rawValue
+                    }
+                )
+            } else if displayMode == .terminal {
                 TerminalView(host: host, id: ref.agent, onTyping: { typing = $0 }, onMessage: { composing = true },
                              typeRequest: typeRequest)
                 // Typing, the keyboard's own strip takes over.
@@ -84,8 +126,8 @@ struct AgentView: View {
                 SessionFeedContainer(
                     host: host,
                     id: ref.agent,
-                    mode: displayMode,
-                    onSwitchToTerminal: { displayModeRaw = SessionDisplayMode.terminal.rawValue }
+                    onSwitchToTerminal: { displayModeRaw = SessionDisplayMode.terminal.rawValue },
+                    onStartVoice: { voiceMode = true }
                 )
             }
         }
@@ -120,9 +162,6 @@ struct AgentView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                VoiceButton()
-            }
-            ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("Rename", systemImage: "pencil") {
                         newName = agent?.name ?? ""
@@ -135,7 +174,12 @@ struct AgentView: View {
                 }
             }
         }
-        .onAppear { host.view(ref.agent) }
+        .onAppear {
+            host.view(ref.agent)
+            if voice.isVoiceActive(for: .agent(ref)) {
+                voiceMode = true
+            }
+        }
         .onDisappear { host.unview(ref.agent) }
         .onChange(of: displayModeRaw) { _, newValue in
             if newValue != SessionDisplayMode.terminal.rawValue { typing = false }
