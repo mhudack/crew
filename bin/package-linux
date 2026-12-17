@@ -103,14 +103,26 @@ ln -sf "$(basename "$linuxdeploy_qt")" "$tools_dir/linuxdeploy-plugin-qt"
     --icon-file "$appdir/usr/share/icons/hicolor/scalable/apps/crew.svg" \
     --plugin qt
 
-# Write a clean AppRun that keeps bundled crewd first on PATH and Qt paths self-contained.
+# Write a clean AppRun that syncs crewd into ~/.local/bin (so background
+# daemons and agent hooks never point into an ephemeral FUSE mount) and keeps
+# Qt paths self-contained.
 # Remove the symlink linuxdeploy creates first so we don't overwrite usr/bin/crew!
 rm -f "$appdir/AppRun"
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
-export PATH="$HERE/usr/bin:$PATH"
+LOCAL_BIN="${HOME:-}/.local/bin"
+if [ -n "${HOME:-}" ] && [ -x "$HERE/usr/bin/crewd" ]; then
+    if [ ! -x "$LOCAL_BIN/crewd" ] || ! cmp -s "$HERE/usr/bin/crewd" "$LOCAL_BIN/crewd" 2>/dev/null; then
+        mkdir -p "$LOCAL_BIN" 2>/dev/null || true
+        if cp "$HERE/usr/bin/crewd" "$LOCAL_BIN/crewd.new.$$" 2>/dev/null \
+           && chmod 755 "$LOCAL_BIN/crewd.new.$$" 2>/dev/null; then
+            mv -f "$LOCAL_BIN/crewd.new.$$" "$LOCAL_BIN/crewd" 2>/dev/null || rm -f "$LOCAL_BIN/crewd.new.$$"
+        fi
+    fi
+fi
+export PATH="$LOCAL_BIN:$HERE/usr/bin:$PATH"
 export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"
 export QT_PLUGIN_PATH="$HERE/usr/plugins"
 export QML2_IMPORT_PATH="$HERE/usr/qml"

@@ -646,7 +646,7 @@ Rectangle {
 
         FlatButton {
             objectName: "tabBarUpdatePill"
-            visible: updater.updateAvailable
+            visible: updater.updateAvailable && updater.canAutoInstall
             Layout.alignment: Qt.AlignVCenter
             implicitHeight: 28
             primary: true

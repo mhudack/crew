@@ -124,7 +124,7 @@ Rectangle {
         }
         FlatButton {
             objectName: "topBarUpdatePill"
-            visible: !win.horizontalTabs && updater.updateAvailable
+            visible: !win.horizontalTabs && updater.updateAvailable && updater.canAutoInstall
             primary: true
             label: qsTr("Update")
             onClicked: win.openSettingsTab("updates")

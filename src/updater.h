@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QObject>
 #include <QPointer>
+#include <QProcessEnvironment>
 #include <QSaveFile>
 #include <QString>
 #include <QTimer>
@@ -67,6 +68,7 @@ public:
     static QString detectPlatformKey();
     static QString describePlatform(const QString &key);
     static int compareSemver(const QString &a, const QString &b);
+    static QProcessEnvironment cleanedRelaunchEnvironment(const QProcessEnvironment &env);
 
     explicit Updater(const Options &options, QObject *parent = nullptr);
     ~Updater() override;

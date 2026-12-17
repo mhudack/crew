@@ -5668,6 +5668,60 @@ JSON
         Updater updater(opts);
         QVERIFY(updater.canAutoInstall());
 
+        // Cleaned relaunch env strips stale AppImage mount paths while preserving normal entries.
+        {
+            QProcessEnvironment dirty;
+            dirty.insert("APPIMAGE", "/home/user/.local/bin/crew");
+            dirty.insert("APPDIR", "/tmp/.mount_crew123");
+            dirty.insert("ARGV0", "/home/user/.local/bin/crew");
+            dirty.insert("OWD", "/home/user");
+            dirty.insert("PATH", "/tmp/.mount_crew123/usr/bin:/usr/local/bin:/usr/bin");
+            dirty.insert("LD_LIBRARY_PATH", "/tmp/.mount_crew123/usr/lib:/opt/custom/lib");
+            dirty.insert("QT_PLUGIN_PATH", "/tmp/.mount_crew123/usr/plugins");
+            dirty.insert("QML2_IMPORT_PATH", "/tmp/.mount_crew123/usr/qml");
+            dirty.insert("QML_IMPORT_PATH", "/tmp/.mount_crew123/usr/qml");
+            const QProcessEnvironment clean = Updater::cleanedRelaunchEnvironment(dirty);
+            QVERIFY(!clean.contains("APPIMAGE"));
+            QVERIFY(!clean.contains("APPDIR"));
+            QVERIFY(!clean.contains("ARGV0"));
+            QVERIFY(!clean.contains("OWD"));
+            QCOMPARE(clean.value("PATH"), QString("/usr/local/bin:/usr/bin"));
+            QCOMPARE(clean.value("LD_LIBRARY_PATH"), QString("/opt/custom/lib"));
+            QVERIFY(!clean.contains("QT_PLUGIN_PATH"));
+            QVERIFY(!clean.contains("QML2_IMPORT_PATH"));
+            QVERIFY(!clean.contains("QML_IMPORT_PATH"));
+        }
+#ifndef Q_OS_MACOS
+        // On Linux without $APPIMAGE, local dev builds and package-manager installs
+        // opt out of in-app self-update so private builds and pacman/apt stay in control.
+        {
+            const QByteArray prevAppImage = qgetenv("APPIMAGE");
+            qunsetenv("APPIMAGE");
+            Updater::Options devOpts = opts;
+            devOpts.targetPathOverride.clear();
+            devOpts.currentBuild = 0;
+            Updater devUpdater(devOpts);
+            QVERIFY(!devUpdater.canAutoInstall());
+            QVERIFY(devUpdater.installHint().contains("Local build"));
+
+            Updater::Options pkgOpts = opts;
+            pkgOpts.targetPathOverride.clear();
+            pkgOpts.currentBuild = 42;
+            Updater pkgUpdater(pkgOpts);
+            QVERIFY(!pkgUpdater.canAutoInstall());
+            QVERIFY(pkgUpdater.installHint().contains("package manager"));
+
+            qputenv("APPIMAGE", targetAppImage.toLocal8Bit());
+            Updater appImageUpdater(pkgOpts);
+            QVERIFY(appImageUpdater.canAutoInstall());
+
+            if (!prevAppImage.isEmpty())
+                qputenv("APPIMAGE", prevAppImage);
+            else
+                qunsetenv("APPIMAGE");
+        }
+#endif
+
         // 1. Stable channel: same version -> upToDate.
         routes["/stable.json"] = makeManifest("stable", "0.4.0", "abc1234", 42, goodSha, "Same");
         updater.check(true);

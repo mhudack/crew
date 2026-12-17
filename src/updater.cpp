@@ -206,7 +206,7 @@ Updater::Updater(const Options &options, QObject *parent) : QObject(parent), m_o
             check(false);
     });
 
-    if (m_options.autoSchedule && m_autoCheck) {
+    if (m_options.autoSchedule && m_autoCheck && m_canAutoInstall && m_options.currentBuild > 0) {
         m_startupTimer.start();
         rescheduleTimer();
     }
@@ -273,7 +273,7 @@ void Updater::applyConfigFromStore() {
 }
 
 void Updater::rescheduleTimer() {
-    if (!m_options.autoSchedule || !m_autoCheck) {
+    if (!m_options.autoSchedule || !m_autoCheck || !m_canAutoInstall || m_options.currentBuild <= 0) {
         m_startupTimer.stop();
         m_pollTimer.stop();
         return;
@@ -319,7 +319,11 @@ void Updater::detectInstallTarget() {
 #else
     const QString appImage = qEnvironmentVariable("APPIMAGE").trimmed();
     if (appImage.isEmpty()) {
-        m_installHint = tr("Run the AppImage for one-click updates, or download this release.");
+        // Leave local dev builds (CREW_BUILD_NUMBER == 0) and distro/package-manager
+        // installs alone — only self-contained AppImages auto-update in place.
+        m_installHint = m_options.currentBuild == 0
+            ? tr("Local build — updates are managed manually. Use the AppImage for in-app updates.")
+            : tr("Updates are managed by your package manager. Use the AppImage for in-app updates.");
         return;
     }
     const QFileInfo info(appImage);
@@ -763,6 +767,43 @@ bool Updater::applyMacAppUpdate() {
     return true;
 }
 
+QProcessEnvironment Updater::cleanedRelaunchEnvironment(const QProcessEnvironment &source) {
+    QProcessEnvironment env = source;
+    const QString oldAppDir = env.value(QStringLiteral("APPDIR"));
+    if (!oldAppDir.isEmpty()) {
+        const auto stripPrefix = [&oldAppDir](const QString &listVal) {
+            QStringList kept;
+            for (const QString &entry : listVal.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+                if (entry == oldAppDir || entry.startsWith(oldAppDir + QLatin1Char('/')))
+                    continue;
+                kept << entry;
+            }
+            return kept.join(QLatin1Char(':'));
+        };
+        for (const char *var : {"PATH", "LD_LIBRARY_PATH"}) {
+            const QString key = QString::fromLatin1(var);
+            if (!env.contains(key))
+                continue;
+            const QString cleaned = stripPrefix(env.value(key));
+            if (cleaned.isEmpty())
+                env.remove(key);
+            else
+                env.insert(key, cleaned);
+        }
+        for (const char *var : {"QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "QML_IMPORT_PATH"}) {
+            const QString key = QString::fromLatin1(var);
+            const QString val = env.value(key);
+            if (val == oldAppDir || val.startsWith(oldAppDir + QLatin1Char('/')))
+                env.remove(key);
+        }
+    }
+    env.remove(QStringLiteral("APPIMAGE"));
+    env.remove(QStringLiteral("APPDIR"));
+    env.remove(QStringLiteral("ARGV0"));
+    env.remove(QStringLiteral("OWD"));
+    return env;
+}
+
 bool Updater::applyLinuxAppImageUpdate() {
     const QFileInfo targetInfo(m_installTarget);
     const QString siblingTmp = targetInfo.absolutePath() + QStringLiteral("/.crew-update-%1.tmp")
@@ -782,7 +823,7 @@ bool Updater::applyLinuxAppImageUpdate() {
         return false;
     }
 
-    // POSIX rename() atomically replaces the target even while the old AppImage is mapped.
+    // POSIX rename() atomically replaces the target even while the old binary/AppImage is mapped.
     if (::rename(QFile::encodeName(siblingTmp).constData(), QFile::encodeName(m_installTarget).constData()) != 0) {
         QFile::remove(siblingTmp);
         setState(QStringLiteral("error"), tr("Couldn't replace %1.").arg(m_installTarget));
@@ -794,12 +835,11 @@ bool Updater::applyLinuxAppImageUpdate() {
     if (m_options.relaunchAfterInstall) {
         QProcess proc;
         proc.setProgram(m_installTarget);
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        // Clear AppImage mount variables so the newly launched AppImage mounts itself fresh.
-        env.remove(QStringLiteral("APPIMAGE"));
-        env.remove(QStringLiteral("APPDIR"));
-        env.remove(QStringLiteral("ARGV0"));
-        env.remove(QStringLiteral("OWD"));
+        QProcessEnvironment env = cleanedRelaunchEnvironment(QProcessEnvironment::systemEnvironment());
+        // If FUSE isn't accessible in this environment, extract-and-run so the AppImage still launches.
+        const QFileInfo fuse(QStringLiteral("/dev/fuse"));
+        if (!fuse.exists() || !fuse.isReadable() || !fuse.isWritable())
+            env.insert(QStringLiteral("APPIMAGE_EXTRACT_AND_RUN"), QStringLiteral("1"));
         proc.setProcessEnvironment(env);
         if (!proc.startDetached()) {
             setState(QStringLiteral("error"), tr("Updated, but couldn't relaunch Crew automatically."));

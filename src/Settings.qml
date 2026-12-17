@@ -461,7 +461,7 @@ Rectangle {
                             id: navBtn
                             required property var modelData
                             readonly property bool selected: settings.activeTab === modelData.id
-                            readonly property bool showUpdateDot: modelData.id === "general" && updater.updateAvailable
+                            readonly property bool showUpdateDot: modelData.id === "general" && updater.updateAvailable && updater.canAutoInstall
                             readonly property bool showSupDot: modelData.id === "supervisor"
                                 && (backend.supervisorState === "error" || backend.historyState !== "connected")
                             readonly property bool showSyncDot: modelData.id === "sync" && (sync.signedIn || sync.error.length > 0)

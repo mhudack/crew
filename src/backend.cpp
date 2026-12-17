@@ -63,9 +63,18 @@ bool fleetAgentChanged(const QCborMap &prev, const QCborMap &next) {
 }
 
 // crewd beside the window when it's run from where it was built or
-// installed, else whichever is on the PATH.
+// installed, else whichever is on the PATH. Inside a Linux AppImage, prefer
+// the synced ~/.local/bin/crewd so background daemons and hooks don't pin an
+// ephemeral FUSE mount.
 QString crewdProgram() {
     const QString beside = QCoreApplication::applicationDirPath() + "/crewd";
+#ifndef Q_OS_MACOS
+    if (!qEnvironmentVariableIsEmpty("APPIMAGE") && QFileInfo(beside).isExecutable()) {
+        const QString stable = QDir::homePath() + QStringLiteral("/.local/bin/crewd");
+        if (QFileInfo(stable).isExecutable())
+            return stable;
+    }
+#endif
     return QFileInfo(beside).isExecutable() ? beside : QStringLiteral("crewd");
 }
 
