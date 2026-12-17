@@ -93,7 +93,7 @@ target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
   Qt6::WebSockets Qt6::Multimedia)
 if(APPLE)
-  target_link_libraries(crew_core PUBLIC "-framework AppKit" "-framework Foundation")
+  target_link_libraries(crew_core PUBLIC "-framework AppKit" "-framework Foundation" "-framework UserNotifications")
 endif()
 target_compile_definitions(crew_core PUBLIC
   CREW_VERSION="${CMAKE_PROJECT_VERSION}"

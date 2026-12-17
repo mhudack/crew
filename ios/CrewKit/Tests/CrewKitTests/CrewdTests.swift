@@ -478,5 +478,104 @@ final class CrewdTests: XCTestCase {
                 && lastStatus?["state"].string == "idle"
         }
     }
+
+    func testNotifyCliBroadcastRateLimitAndMcpTool() throws {
+        var received: [CrewNotification] = []
+        on {
+            connection.onNotification = { notif in received.append(notif) }
+            connection.connect()
+        }
+        wait("the welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsNotify }, true)
+
+        guard case .success(let agentId)? = create("~/project") else { return XCTFail("create failed") }
+        wait("the new agent in the list") { connection.agent(agentId) != nil }
+
+        let crewdPath = ProcessInfo.processInfo.environment["CREWD"]!
+        let runNotify: ([String], String?) -> (Int32, String, String) = { args, sessionId in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: crewdPath)
+            var env = self.environment
+            if let sessionId { env["CREW_SESSION"] = sessionId }
+            proc.environment = env
+            proc.arguments = ["--notify"] + args
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            try! proc.run()
+            proc.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (proc.terminationStatus, out, err)
+        }
+
+        // 1. Agent notification via `crewd --notify` broadcasts to connected clients.
+        let (code1, out1, err1) = runNotify(["--target", "phone", "--title", "Build Done", "All tests passed."], agentId)
+        XCTAssertEqual(code1, 0, "stderr: \(err1)")
+        XCTAssertTrue(out1.contains("target: phone"))
+        wait("first notification") { received.count == 1 }
+        let first = on { received[0] }
+        XCTAssertEqual(first.title, "Build Done")
+        XCTAssertEqual(first.body, "All tests passed.")
+        XCTAssertEqual(first.target, "phone")
+        XCTAssertEqual(first.fromId, agentId)
+        XCTAssertEqual(first.from, "project")
+        XCTAssertFalse(first.id.isEmpty)
+
+        // 2. Per-sender rate limit blocks the 5th notification within 5 minutes.
+        for i in 2...4 {
+            let (code, _, err) = runNotify(["Alert #\(i)"], agentId)
+            XCTAssertEqual(code, 0, "attempt \(i) stderr: \(err)")
+        }
+        wait("four notifications") { received.count == 4 }
+        let (code5, _, err5) = runNotify(["Alert #5"], agentId)
+        XCTAssertNotEqual(code5, 0)
+        XCTAssertTrue(err5.lowercased().contains("rate limit"))
+
+        // 3. Supervisor MCP `notify_user` tool lists and sends a notification.
+        let mcp = Process()
+        mcp.executableURL = URL(fileURLWithPath: crewdPath)
+        mcp.environment = environment
+        mcp.arguments = ["--mcp", "--socket", environment["CREW_SOCKET"]!]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        mcp.standardInput = inPipe
+        mcp.standardOutput = outPipe
+        try mcp.run()
+
+        let listReq: JSON = ["jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [:]]
+        let callReq: JSON = [
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": ["name": "notify_user", "arguments": ["message": "Deploy completed.", "target": "desktop"]],
+        ]
+        inPipe.fileHandleForWriting.write(try JSONEncoder().encode(listReq) + Data("\n".utf8))
+        inPipe.fileHandleForWriting.write(try JSONEncoder().encode(callReq) + Data("\n".utf8))
+        inPipe.fileHandleForWriting.closeFile()
+        mcp.waitUntilExit()
+        XCTAssertEqual(mcp.terminationStatus, 0)
+
+        let lines = (String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+            .split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.count, 2)
+        let listResp = try JSON.parse(Data(lines[0].utf8))
+        let toolNames = listResp["result"]["tools"].array.compactMap { $0["name"].string }
+        XCTAssertTrue(toolNames.contains("notify_user"))
+
+        let callResp = try JSON.parse(Data(lines[1].utf8))
+        let payload = try JSON.parse(Data((callResp["result"]["content"][0]["text"].string ?? "").utf8))
+        XCTAssertEqual(payload["ok"].bool, true)
+        XCTAssertEqual(payload["target"].string, "desktop")
+
+        wait("supervisor notification") { received.count == 5 }
+        let supNotif = on { received[4] }
+        XCTAssertEqual(supNotif.title, "Crew Supervisor")
+        XCTAssertEqual(supNotif.body, "Deploy completed.")
+        XCTAssertEqual(supNotif.target, "desktop")
+        XCTAssertEqual(supNotif.from, "Supervisor")
+        XCTAssertEqual(supNotif.fromId, "supervisor")
+    }
 }
 #endif

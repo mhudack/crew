@@ -28,6 +28,9 @@
     // Cloudflare Access team domain, e.g. "yourteam.cloudflareaccess.com"
     "CF_ACCESS_TEAM_DOMAIN": "",
     // Cloudflare Access Application Audience (AUD) tag for /auth/login
-    "CF_ACCESS_AUD": ""
+    "CF_ACCESS_AUD": "",
+    // iOS bundle ID for APNs push notifications (set APNS_KEY_P8, APNS_KEY_ID,
+    // and APNS_TEAM_ID via `wrangler secret put`).
+    "APNS_BUNDLE_ID": "com.hudack.crew"
   }
 }

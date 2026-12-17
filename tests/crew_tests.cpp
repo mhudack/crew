@@ -2146,7 +2146,7 @@ private slots:
             names << value.toObject().value("name").toString();
             QCOMPARE(value.toObject().value("behavior").toString(), QString("NON_BLOCKING"));
         }
-        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close", "create", "config"}));
+        QCOMPARE(names, QStringList({"list_agents", "read", "say", "answer", "focus", "close", "create", "config", "notify_user"}));
 
         voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true};
         voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "needs you", "Allow Bash(rm -rf build)?", false};
@@ -2379,7 +2379,7 @@ private slots:
         QVERIFY(!gemini.path.contains("test-key"));
         const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
         QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
-        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 8);
+        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 9);
         QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
                     .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
         QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
@@ -7094,6 +7094,66 @@ JSON
         QCOMPARE(aItems[2]["category"].toString(), std::string("read"));
         QCOMPARE(aItems[3]["call_id"].toString(), aItems[2]["call_id"].toString());
         QCOMPARE(aItems[3]["text"].toString(), std::string("file contents"));
+    }
+
+    void pushNotificationsAndVoiceTool() {
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+
+        struct Delivered {
+            QString id, title, body, target, agent, computer;
+        };
+        QList<Delivered> desktopDelivered;
+        backend.setNotificationHandler([&](const QString &id, const QString &title, const QString &body,
+                                           const QString &target, const QString &agent, const QString &,
+                                           const QString &computer) {
+            desktopDelivered.append(Delivered{id, title, body, target, agent, computer});
+        });
+
+        // 1. Direct desktop notification, deduplicated by id.
+        const QJsonObject first = backend.notifyUser("Build", "All tests passed.", "desktop", "Crew", "a1", "omarchy", "dup-1");
+        QVERIFY(first.value("ok").toBool());
+        QVERIFY(first.value("desktop").toBool());
+        QCOMPARE(desktopDelivered.size(), 1);
+        QCOMPARE(desktopDelivered.first().title, QString("Build"));
+
+        const QJsonObject dup = backend.notifyUser("Build", "All tests passed.", "desktop", "Crew", "a1", "omarchy", "dup-1");
+        QVERIFY(dup.value("ok").toBool());
+        QVERIFY(dup.value("deduplicated").toBool());
+        QCOMPARE(desktopDelivered.size(), 1);
+
+        // 2. Phone-only target does not fire a desktop banner.
+        const QJsonObject phoneOnly = backend.notifyUser("Ping", "Phone alert.", "phone", "Supervisor", "supervisor");
+        QVERIFY(phoneOnly.value("ok").toBool());
+        QVERIFY(!phoneOnly.value("desktop").toBool());
+        QCOMPARE(desktopDelivered.size(), 1);
+
+        // 3. VoiceTools `notify_user` routes through BackendAgents -> Backend::notifyUser.
+        BackendAgents voiceAgents(&backend);
+        VoiceTools tools(&voiceAgents);
+        QJsonObject toolResp;
+        QString toolAction;
+        tools.call("notify_user", QJsonObject{{"message", "Tests are green."}, {"title", "CI"}, {"target", "desktop"}},
+                   [&](const QJsonObject &resp, const QString &action) {
+                       toolResp = resp;
+                       toolAction = action;
+                   });
+        QVERIFY(toolResp.value("ok").toBool());
+        QCOMPARE(toolAction, QString("sent desktop notification"));
+        QCOMPARE(desktopDelivered.size(), 2);
+        QCOMPARE(desktopDelivered.last().body, QString("Tests are green."));
+
+        // 4. Live `crewd --notify` CLI broadcasts to the connected Host -> Backend handler.
+        QProcess notifyCli;
+        notifyCli.start(QStringLiteral(CREWD_PROGRAM),
+                        {QStringLiteral("--notify"), QStringLiteral("--socket"), rig.socket(),
+                         QStringLiteral("--title"), QStringLiteral("From CLI"), QStringLiteral("Task complete.")});
+        QVERIFY(notifyCli.waitForFinished(5000));
+        QCOMPARE(notifyCli.exitCode(), 0);
+        QTRY_COMPARE(desktopDelivered.size(), 3);
+        QCOMPARE(desktopDelivered.last().title, QString("From CLI"));
+        QCOMPARE(desktopDelivered.last().body, QString("Task complete."));
     }
 };
 

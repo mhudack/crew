@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto.js";
+import { resetApnsJwtCache } from "../src/apns.js";
 import { handleRequest, type HandlerOptions } from "../src/index.js";
 import {
   generateTestRsaKeyPair,
@@ -1041,6 +1042,249 @@ describe("Crew Sync Hub", () => {
 
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ version: 0, computers: [] });
+    });
+  });
+
+  describe("Push notifications (/v1/push/devices and /v1/notify)", () => {
+    async function generateApnsTestKeyPem(): Promise<{
+      pem: string;
+      publicKey: CryptoKey;
+    }> {
+      const pair = await crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"],
+      );
+      const pkcs8 = new Uint8Array(
+        await crypto.subtle.exportKey("pkcs8", pair.privateKey),
+      );
+      const b64 = Buffer.from(pkcs8).toString("base64");
+      const lines = b64.match(/.{1,64}/g)?.join("\n") ?? b64;
+      const pem = `-----BEGIN PRIVATE KEY-----\n${lines}\n-----END PRIVATE KEY-----`;
+      return { pem, publicKey: pair.publicKey };
+    }
+
+    it("registers, deduplicates, delivers via APNs ES256, and prunes stale 410 tokens", async () => {
+      resetApnsJwtCache();
+      await seedAccountAndToken("mike@example.com", "push-token-1");
+      const { pem, publicKey } = await generateApnsTestKeyPem();
+      env.APNS_KEY_P8 = pem;
+      env.APNS_KEY_ID = "KEY1234567";
+      env.APNS_TEAM_ID = "TEAM123456";
+      env.APNS_BUNDLE_ID = "com.hudack.crew";
+
+      const goodToken = "a".repeat(64);
+      const staleToken = "b".repeat(64);
+
+      // Register two devices (production + sandbox)
+      for (const [token, environment, label] of [
+        [goodToken, "production", "iPhone"],
+        [staleToken, "sandbox", "Old iPhone"],
+      ] as const) {
+        const { response, flush } = await call(
+          new Request("https://hub.example/v1/push/devices", {
+            method: "PUT",
+            headers: {
+              Authorization: "Bearer push-token-1",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              device_token: token,
+              platform: "ios",
+              environment,
+              label,
+            }),
+          }),
+        );
+        await flush();
+        expect(response.status).toBe(200);
+      }
+
+      const apnsCalls: Array<{
+        url: string;
+        headers: Headers;
+        body: Record<string, unknown>;
+      }> = [];
+      const mockApnsFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        apnsCalls.push({ url, headers, body });
+        if (url.includes(staleToken)) {
+          return new Response(JSON.stringify({ reason: "Unregistered" }), {
+            status: 410,
+          });
+        }
+        return new Response(null, { status: 200 });
+      };
+
+      const { response: notifyRes, flush: notifyFlush } = await call(
+        new Request("https://hub.example/v1/notify", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer push-token-1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: "notif-abc-1234",
+            title: "Build finished",
+            body: "All 479 tests passed.",
+            target: "all",
+            agent: "FullDNA",
+            computer: "hetzner",
+          }),
+        }),
+        { fetchFn: mockApnsFetch },
+      );
+      await notifyFlush();
+
+      expect(notifyRes.status).toBe(200);
+      expect(await notifyRes.json()).toEqual({
+        ok: true,
+        id: "notif-abc-1234",
+        sent: 1,
+        failed: 1,
+        pruned: 1,
+      });
+      expect(apnsCalls).toHaveLength(2);
+      expect(
+        apnsCalls.some(
+          (c) => c.url === `https://api.push.apple.com/3/device/${goodToken}`,
+        ),
+      ).toBe(true);
+      expect(
+        apnsCalls.some(
+          (c) =>
+            c.url ===
+            `https://api.sandbox.push.apple.com/3/device/${staleToken}`,
+        ),
+      ).toBe(true);
+
+      // Verify the ES256 JWT signature on the APNs request
+      const authHeader = apnsCalls[0]!.headers.get("authorization") ?? "";
+      expect(authHeader.startsWith("bearer ")).toBe(true);
+      const jwtParts = authHeader.slice("bearer ".length).split(".");
+      expect(jwtParts).toHaveLength(3);
+      const sigBytes = Buffer.from(jwtParts[2]!, "base64url");
+      const validSig = await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        publicKey,
+        sigBytes,
+        new TextEncoder().encode(`${jwtParts[0]}.${jwtParts[1]}`),
+      );
+      expect(validSig).toBe(true);
+
+      // Stale token was pruned from D1; good token stays
+      const remaining = sqlite.rawDb
+        .prepare("SELECT device_token FROM push_devices WHERE email = ?")
+        .all("mike@example.com") as Array<{ device_token: string }>;
+      expect(remaining.map((r) => r.device_token)).toEqual([goodToken]);
+
+      // Repeating the same notification id deduplicates without hitting APNs again
+      const { response: dupRes, flush: dupFlush } = await call(
+        new Request("https://hub.example/v1/notify", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer push-token-1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: "notif-abc-1234",
+            title: "Build finished",
+            body: "All 479 tests passed.",
+            target: "phone",
+          }),
+        }),
+        { fetchFn: mockApnsFetch },
+      );
+      await dupFlush();
+      expect(dupRes.status).toBe(200);
+      expect(await dupRes.json()).toEqual({
+        ok: true,
+        id: "notif-abc-1234",
+        deduplicated: true,
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+      });
+      expect(apnsCalls).toHaveLength(2);
+
+      // Desktop-only notification skips APNs
+      const { response: deskRes, flush: deskFlush } = await call(
+        new Request("https://hub.example/v1/notify", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer push-token-1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: "notif-desktop-only",
+            body: "Desktop ping",
+            target: "desktop",
+          }),
+        }),
+        { fetchFn: mockApnsFetch },
+      );
+      await deskFlush();
+      expect(deskRes.status).toBe(200);
+      expect(await deskRes.json()).toEqual({
+        ok: true,
+        id: "notif-desktop-only",
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        skipped: "desktop_only",
+      });
+      expect(apnsCalls).toHaveLength(2);
+
+      // DELETE unregisters the remaining device
+      const { response: delRes, flush: delFlush } = await call(
+        new Request("https://hub.example/v1/push/devices", {
+          method: "DELETE",
+          headers: {
+            Authorization: "Bearer push-token-1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ device_token: goodToken }),
+        }),
+      );
+      await delFlush();
+      expect(delRes.status).toBe(204);
+      const afterDel = sqlite.rawDb
+        .prepare("SELECT device_token FROM push_devices WHERE email = ?")
+        .all("mike@example.com");
+      expect(afterDel).toEqual([]);
+    });
+
+    it("handles missing APNs secrets gracefully without failing", async () => {
+      await seedAccountAndToken("mike@example.com", "push-token-2");
+      const { response, flush } = await call(
+        new Request("https://hub.example/v1/notify", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer push-token-2",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: "notif-no-apns",
+            body: "Tests finished",
+            target: "phone",
+          }),
+        }),
+      );
+      await flush();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        ok: true,
+        id: "notif-no-apns",
+        sent: 0,
+        failed: 0,
+        pruned: 0,
+        apns_configured: false,
+      });
     });
   });
 });

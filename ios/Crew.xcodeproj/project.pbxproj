@@ -28,6 +28,7 @@
 		8C8782ED580186D488385CFA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CA6952994F45C917B3F85E2D /* Assets.xcassets */; };
 		A075BD3F04C992E70DAD9BBF /* CrewKit in Frameworks */ = {isa = PBXBuildFile; productRef = 41F8C2614BE486F3E8B7B199 /* CrewKit */; };
 		A0C7C68553D89C3BF06E87B2 /* SyncModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB46B0473810B29EF5BEA148 /* SyncModel.swift */; };
+		B1C2D3E4F5061728394A5B6C /* PushModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5061728394A5B6D /* PushModel.swift */; };
 		A4C9EE3A19D500FC7C1DCF29 /* CrewSSH in Frameworks */ = {isa = PBXBuildFile; productRef = 29C7A853B0406433BCC8A657 /* CrewSSH */; };
 		B4DABDA33542937FDFEC4CAD /* CrewApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */; };
 		CE5563242F8C8596CC58C9CF /* AgentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F16ECB79FDC06025EBE92B /* AgentView.swift */; };
@@ -48,6 +49,7 @@
 		57D3FDC7E9F5D64623BBAD97 /* InputBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputBar.swift; sourceTree = "<group>"; };
 		66FDD8B9E04BD57A732B368C /* ComputersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputersView.swift; sourceTree = "<group>"; };
 		6B3F63EC49F4E6641CA19B5C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		7A8B9C0D1E2F3A4B5C6D7E8F /* Crew.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Crew.entitlements; sourceTree = "<group>"; };
 		827ED833F616C1E55BA8A150 /* Crew.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Crew.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		86419730D8D3753276A0A482 /* SPEC.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = SPEC.md; sourceTree = "<group>"; };
 		8A7AD8CBD83C2F86C152CEBA /* VoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudio.swift; sourceTree = "<group>"; };
@@ -59,6 +61,7 @@
 		A5808A2D09D68E7889F432D7 /* SyncStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStore.swift; sourceTree = "<group>"; };
 		ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrewApp.swift; sourceTree = "<group>"; };
 		B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostModel.swift; sourceTree = "<group>"; };
+		B1C2D3E4F5061728394A5B6D /* PushModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushModel.swift; sourceTree = "<group>"; };
 		B95B3BFA68F1FBCEFBE23D2E /* prompt.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = prompt.md; sourceTree = "<group>"; };
 		C5DE1633B689E581F24DAA00 /* NewAgentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewAgentView.swift; sourceTree = "<group>"; };
 		CA6952994F45C917B3F85E2D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -103,6 +106,7 @@
 			children = (
 				CA6952994F45C917B3F85E2D /* Assets.xcassets */,
 				ACD6EE2BFD3A2C9A1680A909 /* CrewApp.swift */,
+				7A8B9C0D1E2F3A4B5C6D7E8F /* Crew.entitlements */,
 				6B3F63EC49F4E6641CA19B5C /* Info.plist */,
 				FEDDBF6383C681C9BF65947D /* Theme.swift */,
 				FFA3031EF792C1724D6FC7C5 /* Model */,
@@ -180,6 +184,7 @@
 				39ECDF33C9589286970287EF /* Computers.swift */,
 				9FD96CC483C9F65F91B0E86A /* ConfigModel.swift */,
 				B4DED7F75CCCF0E2F328FDB4 /* HostModel.swift */,
+				B1C2D3E4F5061728394A5B6D /* PushModel.swift */,
 				951525EC0BF59B10D58947DE /* StreamModel.swift */,
 				CB46B0473810B29EF5BEA148 /* SyncModel.swift */,
 				A5808A2D09D68E7889F432D7 /* SyncStore.swift */,
@@ -280,6 +285,7 @@
 				4979BA57F57DD7C6B08CE714 /* KeyCapture.swift in Sources */,
 				9A1B2C3D4E5F60718293A4B5 /* MarkdownView.swift in Sources */,
 				29A4FB2940A30FE69CE1E01B /* NewAgentView.swift in Sources */,
+				B1C2D3E4F5061728394A5B6C /* PushModel.swift in Sources */,
 				3FD892F9B3D5C1DA2BACD5F2 /* StreamModel.swift in Sources */,
 				A0C7C68553D89C3BF06E87B2 /* SyncModel.swift in Sources */,
 				3FED71DE08D50E477926AE64 /* SyncStore.swift in Sources */,
@@ -420,6 +426,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Crew/Crew.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -450,6 +457,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Crew/Crew.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;

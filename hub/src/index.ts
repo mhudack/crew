@@ -1,4 +1,5 @@
 import { validateRedirectUri, verifyAccessJwt } from "./access.js";
+import { readApnsConfig, sendApnsNotification } from "./apns.js";
 import { parseStoredConfig, validateConfigPayload } from "./config.js";
 import { randomToken, sha256Hex } from "./crypto.js";
 import {
@@ -11,8 +12,15 @@ import {
   MAX_AUTH_BODY_BYTES,
   MAX_CONFIG_BODY_BYTES,
   MAX_DIRECTORY_BODY_BYTES,
+  MAX_NOTIFY_BODY_BYTES,
   readBoundedText,
 } from "./http.js";
+import {
+  type ApnsEnvironment,
+  validateNotifyPayload,
+  validatePushDevicePayload,
+  validateUnregisterDevicePayload,
+} from "./push.js";
 
 const AUTH_CODE_TTL_SECONDS = 5 * 60;
 const MAX_STATE_LENGTH = 512;
@@ -419,6 +427,259 @@ async function handleAuthExchange(
   });
 }
 
+interface PushDeviceRow {
+  device_token: string;
+  environment: string;
+}
+
+const PUSH_DEDUPE_TTL_SECONDS = 24 * 60 * 60;
+
+async function handlePutPushDevice(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number,
+): Promise<Response> {
+  const auth = await authenticateBearer(request, env);
+  if (!auth) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  scheduleTouchToken(env, ctx, auth.tokenHash, now);
+
+  const bodyResult = await readBoundedText(request, MAX_NOTIFY_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse({ error: "payload_too_large" }, 413);
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyResult.text);
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
+  const validation = validatePushDevicePayload(parsedBody);
+  if (!validation.ok) {
+    return jsonResponse(
+      { error: "invalid_device", message: validation.message },
+      400,
+    );
+  }
+
+  const { device_token, platform, environment, label } = validation.data;
+  await env.DB.prepare(
+    `INSERT INTO push_devices (email, device_token, platform, environment, label, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(email, device_token) DO UPDATE SET
+       platform = excluded.platform,
+       environment = excluded.environment,
+       label = excluded.label,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(auth.email, device_token, platform, environment, label, now)
+    .run();
+
+  return jsonResponse({ ok: true, registered: true });
+}
+
+async function handleDeletePushDevice(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number,
+): Promise<Response> {
+  const auth = await authenticateBearer(request, env);
+  if (!auth) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  scheduleTouchToken(env, ctx, auth.tokenHash, now);
+
+  const bodyResult = await readBoundedText(request, MAX_NOTIFY_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse({ error: "payload_too_large" }, 413);
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyResult.text);
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
+  const validation = validateUnregisterDevicePayload(parsedBody);
+  if (!validation.ok) {
+    return jsonResponse(
+      { error: "invalid_device", message: validation.message },
+      400,
+    );
+  }
+
+  await env.DB.prepare(
+    "DELETE FROM push_devices WHERE email = ? AND device_token = ?",
+  )
+    .bind(auth.email, validation.data.device_token)
+    .run();
+
+  return new Response(null, {
+    status: 204,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+
+async function handlePostNotify(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number,
+  options?: HandlerOptions,
+): Promise<Response> {
+  const auth = await authenticateBearer(request, env);
+  if (!auth) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  scheduleTouchToken(env, ctx, auth.tokenHash, now);
+
+  const bodyResult = await readBoundedText(request, MAX_NOTIFY_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse({ error: "payload_too_large" }, 413);
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyResult.text);
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
+  const validation = validateNotifyPayload(parsedBody, randomToken(16));
+  if (!validation.ok) {
+    return jsonResponse(
+      { error: "invalid_notification", message: validation.message },
+      400,
+    );
+  }
+
+  const notification = validation.data;
+
+  // Deduplicate by notification id so desktop + crewd never double-push the phone.
+  const insertResult = await env.DB.prepare(
+    "INSERT OR IGNORE INTO push_notifications (id, email, created_at) VALUES (?, ?, ?)",
+  )
+    .bind(notification.id, auth.email, now)
+    .run();
+
+  ctx.waitUntil(
+    env.DB.prepare("DELETE FROM push_notifications WHERE created_at < ?")
+      .bind(now - PUSH_DEDUPE_TTL_SECONDS)
+      .run()
+      .catch(() => {}),
+  );
+
+  if (insertResult.meta.changes === 0) {
+    return jsonResponse({
+      ok: true,
+      id: notification.id,
+      deduplicated: true,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+    });
+  }
+
+  if (notification.target === "desktop") {
+    return jsonResponse({
+      ok: true,
+      id: notification.id,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+      skipped: "desktop_only",
+    });
+  }
+
+  const apnsConfig = readApnsConfig(env);
+  if (!apnsConfig) {
+    return jsonResponse({
+      ok: true,
+      id: notification.id,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+      apns_configured: false,
+    });
+  }
+
+  const devicesResult = await env.DB.prepare(
+    "SELECT device_token, environment FROM push_devices WHERE email = ? AND platform = 'ios'",
+  )
+    .bind(auth.email)
+    .all<PushDeviceRow>();
+
+  const devices = devicesResult.results ?? [];
+  if (devices.length === 0) {
+    return jsonResponse({
+      ok: true,
+      id: notification.id,
+      sent: 0,
+      failed: 0,
+      pruned: 0,
+      devices: 0,
+    });
+  }
+
+  const fetchFn = options?.fetchFn ?? fetch;
+  let sent = 0;
+  let failed = 0;
+  const toPrune: string[] = [];
+
+  await Promise.all(
+    devices.map(async (device) => {
+      const environment: ApnsEnvironment =
+        device.environment === "sandbox" ? "sandbox" : "production";
+      try {
+        const result = await sendApnsNotification(
+          apnsConfig,
+          device.device_token,
+          environment,
+          notification,
+          now,
+          fetchFn,
+        );
+        if (result.ok) {
+          sent++;
+        } else {
+          failed++;
+          if (result.prune) {
+            toPrune.push(device.device_token);
+          }
+        }
+      } catch {
+        failed++;
+      }
+    }),
+  );
+
+  if (toPrune.length > 0) {
+    await Promise.all(
+      toPrune.map((token) =>
+        env.DB.prepare(
+          "DELETE FROM push_devices WHERE email = ? AND device_token = ?",
+        )
+          .bind(auth.email, token)
+          .run(),
+      ),
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    id: notification.id,
+    sent,
+    failed,
+    pruned: toPrune.length,
+  });
+}
+
 async function handleAuthLogout(request: Request, env: Env): Promise<Response> {
   const auth = await authenticateBearer(request, env);
   if (!auth) {
@@ -487,6 +748,19 @@ export async function handleRequest(
       case "/v1/auth/logout":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleAuthLogout(request, env);
+
+      case "/v1/push/devices":
+        if (request.method === "PUT") {
+          return await handlePutPushDevice(request, env, ctx, now);
+        }
+        if (request.method === "DELETE") {
+          return await handleDeletePushDevice(request, env, ctx, now);
+        }
+        return methodNotAllowed("PUT, DELETE");
+
+      case "/v1/notify":
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        return await handlePostNotify(request, env, ctx, now, options);
 
       default:
         return jsonResponse({ error: "not_found" }, 404);

@@ -339,6 +339,41 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(mock.requests.count, 3)
         XCTAssertEqual(mock.requests[0].url?.path, "/v1/config")
     }
+
+    func testPushDeviceRegistrationAndNotify() async throws {
+        let mock = MockHTTP([
+            .json(200, #"{"ok":true}"#),
+            .json(200, #"{"ok":true,"id":"n-1","delivered":1,"failed":0,"apns_configured":true}"#),
+            .json(204, ""),
+        ])
+        let client = SyncClient(hubURL: URL(string: "https://hub.example.com")!, token: "tok", transport: mock.transport)
+        let hexToken = String(repeating: "a", count: 64)
+
+        try await client.registerPushDevice(deviceToken: hexToken, environment: "production", label: "Mike's iPhone")
+        let res = try await client.sendNotification(
+            id: "n-1",
+            title: "Build Done",
+            body: "All tests passed.",
+            target: "phone",
+            computer: "hetzner",
+            agent: "Crew"
+        )
+        await client.unregisterPushDevice(deviceToken: hexToken)
+
+        XCTAssertTrue(res.ok)
+        XCTAssertEqual(res.id, "n-1")
+        XCTAssertEqual(res.delivered, 1)
+        XCTAssertEqual(res.apnsConfigured, true)
+
+        XCTAssertEqual(mock.requests.count, 3)
+        XCTAssertEqual(mock.requests[0].httpMethod, "PUT")
+        XCTAssertEqual(mock.requests[0].url?.path, "/v1/push/devices")
+        XCTAssertEqual(mock.requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        XCTAssertEqual(mock.requests[1].httpMethod, "POST")
+        XCTAssertEqual(mock.requests[1].url?.path, "/v1/notify")
+        XCTAssertEqual(mock.requests[2].httpMethod, "DELETE")
+        XCTAssertEqual(mock.requests[2].url?.path, "/v1/push/devices")
+    }
 }
 
 private final class MockHTTP: @unchecked Sendable {

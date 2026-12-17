@@ -5,6 +5,10 @@ interface __BaseEnv_Env {
 	DB: D1Database;
 	CF_ACCESS_TEAM_DOMAIN: string;
 	CF_ACCESS_AUD: string;
+	APNS_KEY_P8?: string;
+	APNS_KEY_ID?: string;
+	APNS_TEAM_ID?: string;
+	APNS_BUNDLE_ID?: string;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

@@ -391,6 +391,13 @@ QJsonObject BackendAgents::config(const QString &action, const QString &target, 
     return m_backend->config()->handleRequest(action, target, key, value);
 }
 
+QJsonObject BackendAgents::notifyUser(const QString &title, const QString &message, const QString &target) {
+    if (!m_backend)
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), QStringLiteral("notifications aren't available")}};
+    return m_backend->notifyUser(title, message, target, QStringLiteral("Supervisor"), QStringLiteral("supervisor"));
+}
+
 QString BackendAgents::lastAsked() const {
     QString best;
     qint64 latest = -1;
@@ -471,6 +478,8 @@ void VoiceTools::call(const QString &name, const QJsonObject &args, const Done &
         create(args, done);
     } else if (name == "config") {
         config(args, done);
+    } else if (name == "notify_user") {
+        notifyUser(args, done);
     } else {
         done({{"error", QStringLiteral("no tool called %1").arg(name)}}, {});
     }
@@ -515,6 +524,27 @@ void VoiceTools::config(const QJsonObject &args, const Done &done) {
         done(res, tr("updated %1 %2").arg(target, key));
     else
         done(res, tr("checked settings"));
+}
+
+void VoiceTools::notifyUser(const QJsonObject &args, const Done &done) {
+    const QString message = args.value("message").toString().trimmed();
+    if (message.isEmpty()) {
+        done(QJsonObject{{QStringLiteral("error"), QStringLiteral("message is required")}}, {});
+        return;
+    }
+    const QString title = args.value("title").toString().trimmed();
+    const QString target = args.value("target").toString().trimmed().toLower();
+    const QJsonObject res = m_agents->notifyUser(title, message, target.isEmpty() ? QStringLiteral("all") : target);
+    if (!res.value("ok").toBool()) {
+        done(QJsonObject{{QStringLiteral("error"), res.value("error").toString(QStringLiteral("notification failed"))}},
+             {});
+        return;
+    }
+    const QString resolvedTarget = res.value("target").toString(QStringLiteral("all"));
+    const QString action = resolvedTarget == QLatin1String("phone")   ? tr("sent phone notification")
+                         : resolvedTarget == QLatin1String("desktop") ? tr("sent desktop notification")
+                                                                      : tr("sent notification");
+    done(res, action);
 }
 
 void VoiceTools::create(const QJsonObject &args, const Done &done) {

@@ -82,6 +82,14 @@ std::string summarizeToolUseWithResolver(const std::string &rawName, const Value
         return "Checked Crew settings";
     if (name == "set_config")
         return "Updated setting " + trimmed(input["key"].toString());
+    if (name == "notify_user") {
+        const std::string target = trimmed(input["target"].toString());
+        if (target == "phone")
+            return "Sent phone notification";
+        if (target == "desktop")
+            return "Sent desktop notification";
+        return "Sent push notification";
+    }
     return "Used " + name;
 }
 
@@ -425,6 +433,7 @@ std::string SupervisorAgent::systemPrompt() const {
         "- \"Go to X\" / \"Switch to X\" / \"Open X\" -> call `focus_agent(agent)`.\n"
         "- \"Approve\" / \"Yes\" / \"Pick 2\" -> check `observation.request` via `list_agents` or `read_screen` and call `answer_question` with the exact `request_id` and offered `choice`. Never guess a choice key or use `send_message` to answer a prompt. If a Crew decision card is waiting in the stream, remind the user to click Approve/Decline on the card (you cannot approve cards yourself).\n"
         "- Use `get_config` / `set_config` for Crew preferences (`display.tabs`, `display.fontSize`, `display.scrollSpeed`, `updates.channel`, `updates.autoCheck`, `supervisor.primary`, `supervisor.agent`, `supervisor.model`, `voice.voice`, `voice.language`, `voice.bargeIn`, `agents.askBeforeMessages`).\n"
+        "- Use `notify_user(message, title?, target?)` to push an alert to desktop, phone, or both — SPARINGLY, ONLY when the user explicitly asked to be notified (e.g. \"notify me when it finishes\" or \"ping my phone\"). Never send unsolicited push notifications.\n"
         "- Confirm simple actions in a few words (\"Done.\", \"Switched to Crew Too.\", \"Sent to Mac!.\").\n\n"
         "Accuracy & safety:\n"
         "- Read terminal output bottom-up. Separate the latest task from older scrollback above it; do not attribute an old build or deployment to the current task.\n"

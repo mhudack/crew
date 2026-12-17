@@ -137,6 +137,15 @@ Value allTools() {
                    {"value", prop("string", "New value (numbers and booleans are parsed automatically).")},
                }),
                {"target", "key", "value"})));
+    list.append(toolSpec(
+        "notify_user",
+        "Send a push notification to the user's desktop and/or phone. Use SPARINGLY — ONLY when the user explicitly asked to be notified (for example, 'ping me when this finishes' or 'notify my phone when the build is done'). Never send unsolicited notifications.",
+        schema(Value::map({
+                   {"message", prop("string", "Short, self-contained notification body (1-2 sentences, max 500 chars).")},
+                   {"title", prop("string", "Optional concise title (defaults to 'Crew Supervisor').")},
+                   {"target", prop("string", "Where to deliver: 'all' (default), 'desktop', or 'phone'.")},
+               }),
+               {"message"})));
     return list;
 }
 
@@ -332,6 +341,32 @@ Value callTool(const std::string &name, const Value &args, const DaemonRequestFn
                                 {"target", target},
                                 {"key", key},
                                 {"value", val}});
+        Value reply;
+        if (!sendReq(req, &reply))
+            return toolError("Couldn't reach crewd.");
+        const bool ok = reply["ok"].toBool();
+        Value out = Value::map();
+        for (const auto &[k, v] : reply.entries()) {
+            if (k != "t" && k != "r")
+                out.insert(k, v);
+        }
+        return toolOutput(out, !ok);
+    }
+
+    if (name == "notify_user") {
+        const std::string body = trimmed(args["message"].toString().empty()
+                                             ? args["body"].toString()
+                                             : args["message"].toString());
+        if (body.empty())
+            return toolError("message is required.");
+        Value req = Value::map({{"t", "notify"},
+                                {"r", 1},
+                                {"supervisor", true},
+                                {"body", body}});
+        if (args.contains("title") && !trimmed(args["title"].toString()).empty())
+            req.insert("title", trimmed(args["title"].toString()));
+        if (args.contains("target") && !trimmed(args["target"].toString()).empty())
+            req.insert("target", trimmed(args["target"].toString()));
         Value reply;
         if (!sendReq(req, &reply))
             return toolError("Couldn't reach crewd.");

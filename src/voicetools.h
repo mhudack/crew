@@ -101,6 +101,14 @@ public:
         Q_UNUSED(value)
         return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("config isn't available")}};
     }
+    // Sends a push notification to desktop and/or phone.
+    virtual QJsonObject notifyUser(const QString &title, const QString &message, const QString &target) {
+        Q_UNUSED(title)
+        Q_UNUSED(message)
+        Q_UNUSED(target)
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), QStringLiteral("notifications aren't available")}};
+    }
     // The agent that most recently began to need the person, if any still does.
     virtual QString lastAsked() const = 0;
 
@@ -129,6 +137,7 @@ public:
                 bool skipPermissions,
                 std::function<void(const QString &error, const QString &createdName)> done) override;
     QJsonObject config(const QString &action, const QString &target, const QString &key, const QJsonValue &value) override;
+    QJsonObject notifyUser(const QString &title, const QString &message, const QString &target) override;
     QString lastAsked() const override;
 
 private:
@@ -167,6 +176,7 @@ private:
     void close(const QJsonObject &args, const Done &done);
     void create(const QJsonObject &args, const Done &done);
     void config(const QJsonObject &args, const Done &done);
+    void notifyUser(const QJsonObject &args, const Done &done);
 
     VoiceAgents *m_agents;
     QString m_actedOn;

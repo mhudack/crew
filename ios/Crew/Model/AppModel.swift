@@ -33,6 +33,8 @@ final class AppModel {
     @ObservationIgnored var onConfigRequest: ((JSON) -> JSON)?
     /// The Supervisor's stream, from a computer's crewd, by computer id.
     @ObservationIgnored var onStream: ((String, [JSON], Bool, [String]) -> Void)?
+    /// A push notification broadcast by a computer's crewd, by computer id.
+    @ObservationIgnored var onNotification: ((String, CrewNotification) -> Void)?
     /// Any computer's agents, connection state, or pending messages changed (for StreamModel).
     @ObservationIgnored var onFleetChanged: (() -> Void)?
     /// Computers currently subscribing to fleet-wide agent events (`crewd --events`).
@@ -81,6 +83,9 @@ final class AppModel {
         }
         host.onStream = { [weak self] entries, reset, seen in
             self?.onStream?(computer.id, entries, reset, seen)
+        }
+        host.onNotification = { [weak self] notification in
+            self?.onNotification?(computer.id, notification)
         }
         hosts[computer.id] = host
     }
@@ -242,6 +247,26 @@ final class AppModel {
 
     func disconnectAll() {
         for host in hosts.values { host.disconnect() }
+    }
+
+    func focusFromNotification(agentId: String, computer: String) {
+        if agentId == "supervisor" {
+            path = [.supervisor]
+            return
+        }
+        if !agentId.isEmpty {
+            for host in orderedHosts where host.agent(agentId) != nil {
+                path = [.agent(AgentRef(computer: host.computer.id, agent: agentId))]
+                return
+            }
+        }
+        if !computer.isEmpty {
+            let low = computer.lowercased()
+            if let host = orderedHosts.first(where: { $0.name.lowercased() == low || $0.computer.id == computer }),
+               let first = host.agents.first {
+                path = [.agent(AgentRef(computer: host.computer.id, agent: first.id))]
+            }
+        }
     }
 
     // MARK: Agents

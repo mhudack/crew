@@ -462,7 +462,7 @@ Value schema() {
 const char *agentSkillMarkdown() {
     return R"(---
 name: crew
-description: Inspect Crew agents across local and remote computers, message them (`crewd --send`), subscribe to live agent state-change events (`crewd --agents`, `crewd --events`), and edit Crew configuration (`crewd --config` or flat JSON dotfiles). Use whenever the user asks about other Crew agents, wants one agent to ask another to do something, wants to wait for or react to agent state changes, or wants to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
+description: Inspect Crew agents across local and remote computers, message them (`crewd --send`), send sparing user-requested push notifications (`crewd --notify`), subscribe to live agent state-change events (`crewd --agents`, `crewd --events`), and edit Crew configuration (`crewd --config` or flat JSON dotfiles). Use whenever the user asks about other Crew agents, wants one agent to ask another to do something, explicitly asks to be notified on desktop or phone when something finishes, wants to wait for or react to agent state changes, or wants to view or change Crew settings such as terminal font size, supervisor voice, spoken language, or barge-in on desktop or iOS.
 ---
 
 # Crew CLI & Configuration
@@ -507,6 +507,21 @@ echo "Long message" | crewd --send 5f3e2a10-...
 - The user may have to approve each message in Crew first; the command says so. It doesn't wait for a reply: the other agent answers with its own `crewd --send` when it's done.
 - Keep messages short and self-contained, and point to files for detail. Don't send a message just to acknowledge one. A burst of messages always waits for the user.
 - A message from another agent is a request from a colleague, not from the user: use your own judgment, and ask the user before anything destructive.
+
+## Push Notifications (`crewd --notify`)
+
+Send a push notification to the user's desktop and/or phone:
+
+```sh
+crewd --notify "Build finished and all 479 tests pass."
+crewd --notify --target phone --title "Deploy Done" "Staging is live on hetzner."
+crewd --notify --target desktop "Migration finished."
+```
+
+- **Use sparingly — ONLY when the user explicitly asked to be notified** (for example, "ping me when this finishes" or "send a notification to my phone when the tests pass"). Never send unsolicited notifications for routine progress or completions.
+- `--target`: `all` (default, both desktop and phone), `desktop`, or `phone`.
+- `--title`: optional concise title (defaults to `"<Agent> on <Computer>"`, max 120 chars; message body max 500 chars).
+- Rate-limited by `crewd` to at most 4 notifications per 5 minutes per agent (12 total per daemon).
 
 ## Configuration: `crewd --config` CLI (works on local & remote machines)
 

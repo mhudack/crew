@@ -1,10 +1,18 @@
 #include "macbridge.h"
 
 #import <AppKit/AppKit.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 
 #include <QGuiApplication>
+#include <QHash>
+#include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPointer>
+#include <QProcess>
+#include <QStringList>
+#include <QUuid>
 
 namespace {
 
@@ -305,5 +313,127 @@ void MacBridge::hideApp() {
     @autoreleasepool {
         if (NSApp)
             [NSApp hide:nil];
+    }
+}
+
+namespace {
+
+struct NotificationCallbacks {
+    QMutex mutex;
+    QHash<QString, std::function<void()>> map;
+    QStringList order;
+
+    void insert(const QString &id, std::function<void()> cb) {
+        if (!cb || id.isEmpty())
+            return;
+        QMutexLocker lock(&mutex);
+        map.insert(id, std::move(cb));
+        order.removeAll(id);
+        order.append(id);
+        while (order.size() > 32)
+            map.remove(order.takeFirst());
+    }
+
+    std::function<void()> take(const QString &id) {
+        QMutexLocker lock(&mutex);
+        order.removeAll(id);
+        return map.take(id);
+    }
+};
+
+NotificationCallbacks &notificationCallbacks() {
+    static NotificationCallbacks callbacks;
+    return callbacks;
+}
+
+bool isAppBundle() {
+    NSBundle *bundle = [NSBundle mainBundle];
+    return bundle && bundle.bundleIdentifier.length > 0 && [bundle.bundlePath hasSuffix:@".app"];
+}
+
+} // namespace
+
+@interface CrewNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation CrewNotificationDelegate
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
+    (void)center;
+    (void)notification;
+    if (@available(macOS 11.0, *)) {
+        completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
+    } else {
+        completionHandler(UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound);
+    }
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+didReceiveNotificationResponse:(UNNotificationResponse *)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    (void)center;
+    NSString *nsId = response.notification.request.identifier;
+    const QString qid = nsId ? QString::fromNSString(nsId) : QString();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (NSApp)
+            [NSApp activateIgnoringOtherApps:YES];
+    });
+    if (auto cb = notificationCallbacks().take(qid)) {
+        if (QCoreApplication *app = QCoreApplication::instance())
+            QMetaObject::invokeMethod(app, [cb = std::move(cb)]() { cb(); }, Qt::QueuedConnection);
+    }
+    completionHandler();
+}
+
+@end
+
+bool MacBridge::showNotification(const QString &id, const QString &title, const QString &body,
+                                 std::function<void()> onActivate) {
+    if (!isCocoaPlatform())
+        return false;
+    @autoreleasepool {
+        const QString resolvedId = id.trimmed().isEmpty()
+            ? QUuid::createUuid().toString(QUuid::WithoutBraces)
+            : id.trimmed();
+        if (isAppBundle()) {
+            static CrewNotificationDelegate *delegate = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                delegate = [[CrewNotificationDelegate alloc] init];
+                [UNUserNotificationCenter currentNotificationCenter].delegate = delegate;
+            });
+            if (onActivate)
+                notificationCallbacks().insert(resolvedId, std::move(onActivate));
+
+            NSString *nsId = resolvedId.toNSString();
+            NSString *nsTitle = title.toNSString();
+            NSString *nsBody = body.toNSString();
+            UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                                                     | UNAuthorizationOptionBadge)
+                                  completionHandler:^(BOOL granted, NSError *error) {
+                                      (void)error;
+                                      if (!granted)
+                                          return;
+                                      UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+                                      content.title = nsTitle;
+                                      content.body = nsBody;
+                                      content.sound = [UNNotificationSound defaultSound];
+                                      UNNotificationRequest *req =
+                                          [UNNotificationRequest requestWithIdentifier:nsId
+                                                                               content:content
+                                                                               trigger:nil];
+                                      [center addNotificationRequest:req withCompletionHandler:nil];
+                                  }];
+            return true;
+        }
+        const QString script = QStringLiteral(
+            "on run argv\n"
+            "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+            "end run");
+        return QProcess::startDetached(QStringLiteral("osascript"),
+                                       {QStringLiteral("-e"), script, QStringLiteral("--"), title, body});
     }
 }

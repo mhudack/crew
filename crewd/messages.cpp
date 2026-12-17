@@ -9,6 +9,10 @@
 #include "system.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace crewd {
 namespace {
@@ -18,6 +22,32 @@ constexpr size_t messageLimit = 4000;
 constexpr size_t loopLimit = 8;
 constexpr int64_t loopWindowMs = 5 * 60 * 1000;
 constexpr int relayMs = 10000;
+// Push notification limits: sparing, explicit-request alerts only.
+constexpr size_t notifyTitleLimit = 120;
+constexpr size_t notifyBodyLimit = 500;
+constexpr size_t notifyPerSenderLimit = 4;
+constexpr size_t notifyTotalLimit = 12;
+constexpr int64_t notifyWindowMs = 5 * 60 * 1000;
+
+std::string curlQuote(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size() + 8);
+    for (unsigned char c : raw) {
+        if (c == '\\')
+            out += "\\\\";
+        else if (c == '"')
+            out += "\\\"";
+        else if (c == '\n')
+            out += "\\n";
+        else if (c == '\r')
+            out += "\\r";
+        else if (c == '\t')
+            out += "\\t";
+        else if (c >= 32 && c != 127)
+            out += char(c);
+    }
+    return out;
+}
 
 // One line: line breaks and tabs become spaces, other control characters go.
 std::string oneLine(const std::string &text) {
@@ -355,5 +385,193 @@ Value Daemon::messageList() const {
 
 void Daemon::broadcastMessages() {
     broadcast(Value::map({{"t", "messages"}, {"list", messageList()}, {"ask", m_askBeforeMessages}}));
+}
+
+bool Daemon::postNotifyToHub(const Value &notification) {
+    std::string raw;
+    if (!readFile(m_stateDirectory + "/sync.json", &raw))
+        return false;
+    bool ok = false;
+    const Value syncDoc = Value::fromJson(raw, &ok);
+    if (!ok || !syncDoc.isMap())
+        return false;
+    std::string hubUrl = trimmed(syncDoc["hubUrl"].toString());
+    const std::string token = trimmed(syncDoc["token"].toString());
+    while (!hubUrl.empty() && hubUrl.back() == '/')
+        hubUrl.pop_back();
+    if (hubUrl.empty() || token.empty())
+        return false;
+    if (!startsWith(hubUrl, "https://") && !startsWith(hubUrl, "http://"))
+        return false;
+    if (hubUrl.find('\n') != std::string::npos || hubUrl.find('\r') != std::string::npos
+        || token.find('\n') != std::string::npos || token.find('\r') != std::string::npos)
+        return false;
+    const std::string curlPath = findExecutable("curl");
+    if (curlPath.empty())
+        return false;
+
+    Value payload = Value::map({
+        {"id", notification["id"]},
+        {"title", notification["title"]},
+        {"body", notification["body"]},
+        {"target", notification["target"]},
+        {"computer", notification["computer"]},
+    });
+    if (!notification["from"].toString().empty())
+        payload.insert("agent", notification["from"]);
+    if (!notification["from_id"].toString().empty())
+        payload.insert("agent_id", notification["from_id"]);
+
+    const std::string config =
+        "url = \"" + curlQuote(hubUrl + "/v1/notify") + "\"\n"
+        "request = \"POST\"\n"
+        "header = \"Authorization: Bearer " + curlQuote(token) + "\"\n"
+        "header = \"Content-Type: application/json\"\n"
+        "data-raw = \"" + curlQuote(payload.toCompactJson()) + "\"\n";
+
+    int pfd[2] = {-1, -1};
+    if (::pipe(pfd) != 0)
+        return false;
+    const pid_t mid = ::fork();
+    if (mid < 0) {
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        return false;
+    }
+    if (mid == 0) {
+        ::setsid();
+        const pid_t grand = ::fork();
+        if (grand == 0) {
+            ::close(pfd[1]);
+            ::dup2(pfd[0], STDIN_FILENO);
+            ::close(pfd[0]);
+            const int nullFd = ::open("/dev/null", O_WRONLY);
+            if (nullFd >= 0) {
+                ::dup2(nullFd, STDOUT_FILENO);
+                ::dup2(nullFd, STDERR_FILENO);
+                ::close(nullFd);
+            }
+            ::execl(curlPath.c_str(), "curl", "-sS", "--max-time", "10", "--config", "-",
+                    static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        ::close(pfd[0]);
+        const char *p = config.data();
+        size_t rem = config.size();
+        while (rem > 0) {
+            const ssize_t n = ::write(pfd[1], p, rem);
+            if (n > 0) {
+                p += n;
+                rem -= size_t(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        ::close(pfd[1]);
+        _exit(0);
+    }
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    while (::waitpid(mid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    return true;
+}
+
+void Daemon::handleNotify(Client *client, const Value &message) {
+    const Value request = message["r"];
+    auto reply = [&](Value result) {
+        result.insert("t", "notify_res");
+        result.insert("r", request);
+        send(client, result);
+    };
+
+    const bool fromSupervisor = message["supervisor"].toBool();
+    const std::string fromRaw = trimmed(message["from"].toString());
+    Terminal *sender = (!fromSupervisor && !fromRaw.empty()) ? byId(fromRaw) : nullptr;
+    const std::string fromId = fromSupervisor ? "supervisor" : (sender ? sender->id() : "cli");
+    const std::string fromName = fromSupervisor ? "Supervisor" : (sender ? sender->name() : std::string());
+
+    const std::string rawBody = message.contains("body") ? message["body"].toString() : message["message"].toString();
+    const std::string body = oneLine(rawBody);
+    if (body.empty()) {
+        reply(failure("Notification message is empty."));
+        return;
+    }
+    if (body.size() > notifyBodyLimit) {
+        reply(failure("Notification message is too long (max 500 characters)."));
+        return;
+    }
+
+    std::string target = lowercase(trimmed(message["target"].toString()));
+    if (target.empty())
+        target = "all";
+    if (target != "all" && target != "desktop" && target != "phone") {
+        reply(failure("Target must be 'all', 'desktop', or 'phone'."));
+        return;
+    }
+
+    std::string title = oneLine(message["title"].toString());
+    if (title.empty()) {
+        if (fromSupervisor)
+            title = "Crew Supervisor";
+        else if (!fromName.empty())
+            title = fromName + " on " + hostName();
+        else
+            title = "Crew (" + hostName() + ")";
+    }
+    if (title.size() > notifyTitleLimit)
+        title = title.substr(0, notifyTitleLimit - 3) + "...";
+
+    const int64_t now = nowMs();
+    while (!m_recentNotifiesAll.empty() && m_recentNotifiesAll.front() < now - notifyWindowMs)
+        m_recentNotifiesAll.pop_front();
+    auto &senderRecent = m_recentNotifies[fromId];
+    while (!senderRecent.empty() && senderRecent.front() < now - notifyWindowMs)
+        senderRecent.pop_front();
+
+    if (senderRecent.size() >= notifyPerSenderLimit) {
+        reply(failure("Notification rate limit reached (max 4 per 5 minutes per sender). Only notify when explicitly asked."));
+        return;
+    }
+    if (m_recentNotifiesAll.size() >= notifyTotalLimit) {
+        reply(failure("Notification rate limit reached (max 12 per 5 minutes)."));
+        return;
+    }
+    senderRecent.push_back(now);
+    m_recentNotifiesAll.push_back(now);
+
+    const std::string id = newUuid();
+    Value frame = Value::map({
+        {"t", "notify"},
+        {"id", id},
+        {"title", title},
+        {"body", body},
+        {"target", target},
+        {"from", fromName},
+        {"from_id", fromId},
+        {"computer", hostName()},
+        {"at", now},
+    });
+
+    int clientCount = 0;
+    for (const auto &c : m_clients) {
+        if (!c->gone && c->greeted) {
+            send(c.get(), frame);
+            ++clientCount;
+        }
+    }
+
+    const bool hubQueued = (target != "desktop") && postNotifyToHub(frame);
+
+    reply(Value::map({
+        {"ok", true},
+        {"id", id},
+        {"title", title},
+        {"target", target},
+        {"clients", clientCount},
+        {"hub", hubQueued},
+    }));
 }
 } // namespace crewd

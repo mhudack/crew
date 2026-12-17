@@ -63,7 +63,7 @@ final class VoiceCasesTests: XCTestCase {
         XCTAssertEqual(GeminiLive.toolDeclarations, block)
         XCTAssertEqual(GeminiLive.declarations(fromSpec: spec), block)
         XCTAssertNil(GeminiLive.declarations(fromSpec: "no block"))
-        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close", "create", "config"])
+        XCTAssertEqual(block.array.map { $0["name"].string! }, ["list_agents", "read", "say", "answer", "focus", "close", "create", "config", "notify_user"])
         for tool in block.array { XCTAssertEqual(tool["behavior"], "NON_BLOCKING") }
     }
 
@@ -95,7 +95,7 @@ final class GeminiLiveTests: XCTestCase {
         XCTAssertEqual(setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 350)
         XCTAssertEqual(setup["realtimeInputConfig"]["automaticActivityDetection"]["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH")
         XCTAssertEqual(setup["systemInstruction"]["parts"][0]["text"], "prompt\n\nAgents right now: none.")
-        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 8)
+        XCTAssertEqual(setup["tools"][0]["functionDeclarations"].array.count, 9)
         for decl in GeminiLive.textDeclarations().array {
             XCTAssertTrue(decl["behavior"].isNull)
         }
@@ -189,6 +189,7 @@ class FakeAgents: VoiceAgentSource {
     var createError: String?
     var desktopConfig: JSON = CrewConfig.defaults(for: "desktop")
     var iosConfig: JSON = CrewConfig.defaults(for: "ios")
+    var notifications: [(title: String, message: String, target: String)] = []
 
     func readScreen(_ id: String, completion: @escaping ([String]?) -> Void) { completion(screens[id]) }
     func type(_ id: String, _ text: String) { typed.append((id, text)) }
@@ -219,6 +220,11 @@ class FakeAgents: VoiceAgentSource {
         if let d = outcome.updatedDesktop { desktopConfig = d }
         if let i = outcome.updatedIos { iosConfig = i }
         return outcome.response
+    }
+
+    func notifyUser(title: String, message: String, target: String) -> JSON {
+        notifications.append((title, message, target))
+        return ["ok": true, "id": "notif-1", "target": .string(target)]
     }
 
     func set(_ id: String, _ state: VoiceAgent.State, question: String = "") {
@@ -1355,5 +1361,25 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertEqual(tts.cancelled, 1)
         aborted("First sentence finished. More text that must not speak.", true)
         XCTAssertEqual(tts.bodies.count, 3)
+    }
+
+    func testNotifyUserTool() {
+        let agents = FakeAgents.standard()
+        let tools = VoiceTools(source: agents)
+        var actions: [String] = []
+        tools.onAction = { actions.append($0) }
+
+        var result: JSON = .null
+        tools.run("notify_user", ["message": "Deploy is done.", "title": "Release", "target": "phone"]) { result = $0 }
+        XCTAssertEqual(result["ok"], true)
+        XCTAssertEqual(agents.notifications.count, 1)
+        XCTAssertEqual(agents.notifications[0].title, "Release")
+        XCTAssertEqual(agents.notifications[0].message, "Deploy is done.")
+        XCTAssertEqual(agents.notifications[0].target, "phone")
+        XCTAssertEqual(actions, ["Sent phone notification"])
+
+        tools.run("notify_user", ["message": "   "]) { result = $0 }
+        XCTAssertFalse(result["error"].string?.isEmpty ?? true)
+        XCTAssertEqual(agents.notifications.count, 1)
     }
 }

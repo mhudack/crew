@@ -1,6 +1,7 @@
 export const MAX_DIRECTORY_BODY_BYTES = 64 * 1024;
 export const MAX_CONFIG_BODY_BYTES = 64 * 1024;
 export const MAX_AUTH_BODY_BYTES = 8 * 1024;
+export const MAX_NOTIFY_BODY_BYTES = 16 * 1024;
 
 export function jsonResponse(
   body: unknown,

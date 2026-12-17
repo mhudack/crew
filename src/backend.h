@@ -184,6 +184,16 @@ public:
     Q_INVOKABLE void copyToClipboard(const QString &text) const;
     Q_INVOKABLE bool openLink(const QString &url) const;
 
+    // Delivers a push notification to desktop (native macOS / Linux notify-send)
+    // and/or phone (via Sync Hub APNs), deduplicated by `id`.
+    QJsonObject notifyUser(const QString &title, const QString &body, const QString &target = QStringLiteral("all"),
+                           const QString &agentName = {}, const QString &agentId = {},
+                           const QString &computer = {}, const QString &id = {});
+    using NotificationHandler = std::function<void(const QString &id, const QString &title, const QString &body,
+                                                   const QString &target, const QString &agentName,
+                                                   const QString &agentId, const QString &computer)>;
+    void setNotificationHandler(NotificationHandler handler) { m_notificationHandler = std::move(handler); }
+
 signals:
     void sessionsChanged();
     void currentChanged();
@@ -207,11 +217,14 @@ signals:
     void created(const QString &error);
     // An agent has just begun to wait for the user.
     void blocked(QObject *session);
+    void notificationDispatched(const QString &id, const QString &title, const QString &body,
+                                const QString &target, const QString &agentName, const QString &computer);
     void completed(const QString &host, const QString &partial, const QStringList &folders);
 
 private:
     void handleAgentSend(Host *source, const QCborMap &message);
     void handleFleetAction(Host *source, const QCborMap &message);
+    void handleNotification(Host *source, const QCborMap &message);
     QList<Session *> matchSessions(const QString &spec, const QString &computer = {},
                                    const Host *excludeHost = nullptr, const QString &excludeId = {}) const;
     QCborArray fleetComputersCbor() const;
@@ -310,4 +323,6 @@ private:
     QVariantList m_tailscaleHosts;
     QProcess *m_tailscaleProcess = nullptr;
     QTimer m_tailscaleTimeout;
+    QStringList m_seenNotificationIds;
+    NotificationHandler m_notificationHandler;
 };

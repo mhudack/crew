@@ -73,7 +73,7 @@ and confirmed-answer flow below were checked against the live model
     "silenceDurationMs": 350
   }},
   "systemInstruction": {"parts": [{"text": "<prompt.md>\n\n<agent roster, see below>"}]},
-  "tools": [{"functionDeclarations": [ …the eight tools below, each with "behavior": "NON_BLOCKING"… ]}],
+  "tools": [{"functionDeclarations": [ …the nine tools below, each with "behavior": "NON_BLOCKING"… ]}],
   "inputAudioTranscription": {"customVocabulary": ["crew", "auneme", …]},
   "outputAudioTranscription": {},
   "sessionResumption": {},
@@ -173,6 +173,10 @@ on ambiguity `{"error": "which one?", "candidates": ["monorepo on omarchy", "mon
    (get only). Keys are dotted paths like `display.fontSize`, `voice.voice`,
    `voice.language`, or `voice.bargeIn`. Changes apply live and sync through
    the Hub. Returns `{"ok": true, "config" | "value": ...}` or `{"error": "..."}`.
+9. `notify_user(message, title?, target?)` → sends a push notification to the
+   user's desktop and/or phone (`target`: `all` default, `desktop`, or `phone`).
+   Use sparingly — ONLY when the user explicitly asked to be notified.
+   Returns `{"ok": true, "id", "target", ...}` or `{"error": "..."}`.
 
 Declarations, given to the model verbatim (both apps):
 
@@ -185,7 +189,8 @@ Declarations, given to the model verbatim (both apps):
  {"name": "focus", "behavior": "NON_BLOCKING", "description": "Show an agent on screen; it becomes the one 'it' refers to.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}}, "required": ["agent"]}},
  {"name": "close", "behavior": "NON_BLOCKING", "description": "Close an agent: stop it and take it off the list. Always read it back and wait for a yes first.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING"}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back."}}, "required": ["agent"]}},
  {"name": "create", "behavior": "NON_BLOCKING", "description": "Start a new agent (claude, codex, or agy) in a folder on a computer.", "parameters": {"type": "OBJECT", "properties": {"agent": {"type": "STRING", "description": "claude (Claude Code), codex (Codex), or agy (Antigravity)."}, "folder": {"type": "STRING", "description": "Folder path on that computer (e.g. ~/Work/crew), or a project name from its recent folders; empty for home."}, "computer": {"type": "STRING", "description": "Computer name; omit to use the focused or only connected computer."}, "name": {"type": "STRING", "description": "Optional display name for the agent; defaults to the folder's name."}, "skip_permissions": {"type": "BOOLEAN", "description": "Run without permission prompts. Only set true after the person confirms your read-back."}, "confirmed": {"type": "BOOLEAN", "description": "True only after the person said yes to your read-back of starting with skip_permissions."}}, "required": ["agent"]}},
- {"name": "config", "behavior": "NON_BLOCKING", "description": "Read or update Crew configuration for desktop or ios (e.g. display.fontSize, voice.voice, voice.language, voice.bargeIn). Changes apply live and sync across devices.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING", "description": "get or set."}, "target": {"type": "STRING", "description": "desktop, ios, or all (for get)."}, "key": {"type": "STRING", "description": "Dotted setting key such as display.fontSize, voice.voice, voice.language, or voice.bargeIn."}, "value": {"type": "STRING", "description": "New value when action is set (e.g. 16, Kore, da-DK, true)."}}, "required": ["action"]}}
+ {"name": "config", "behavior": "NON_BLOCKING", "description": "Read or update Crew configuration for desktop or ios (e.g. display.fontSize, voice.voice, voice.language, voice.bargeIn). Changes apply live and sync across devices.", "parameters": {"type": "OBJECT", "properties": {"action": {"type": "STRING", "description": "get or set."}, "target": {"type": "STRING", "description": "desktop, ios, or all (for get)."}, "key": {"type": "STRING", "description": "Dotted setting key such as display.fontSize, voice.voice, voice.language, or voice.bargeIn."}, "value": {"type": "STRING", "description": "New value when action is set (e.g. 16, Kore, da-DK, true)."}}, "required": ["action"]}},
+ {"name": "notify_user", "behavior": "NON_BLOCKING", "description": "Send a push notification to the user's desktop and/or phone. Use SPARINGLY — ONLY when the user explicitly asked to be notified (for example, 'ping me when this finishes'). Never send unsolicited notifications.", "parameters": {"type": "OBJECT", "properties": {"message": {"type": "STRING", "description": "Short, self-contained notification body (1-2 sentences)."}, "title": {"type": "STRING", "description": "Optional concise title; defaults to 'Crew Supervisor'."}, "target": {"type": "STRING", "description": "Where to deliver: all (default), desktop, or phone."}}, "required": ["message"]}}
 ]
 ```
 
@@ -218,7 +223,7 @@ voice is a mode of it, not the whole of it.
 
 - **When voice is off:** typed turns stream over HTTPS SSE against a fast text
   model (`models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse`,
-  `thinkingConfig.thinkingLevel: "MINIMAL"`, same eight tool declarations
+  `thinkingConfig.thinkingLevel: "MINIMAL"`, same nine tool declarations
   without Live-only `"behavior": "NON_BLOCKING"`), refreshing the agent roster
   in `systemInstruction` on every turn so replies complete in ~1 s instead of
   being paced at 1× spoken audio speed. Recent transcript turns carry over

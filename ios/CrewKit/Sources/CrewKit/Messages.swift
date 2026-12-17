@@ -13,6 +13,8 @@ public struct Welcome: Equatable, Sendable {
     public var supportsEvents: Bool
     /// True when crewd keeps agent-to-agent messages (`crewd --send`).
     public var supportsMessages: Bool
+    /// True when crewd supports push notifications (`crewd --notify`).
+    public var supportsNotify: Bool
     /// True when crewd supports fleet-wide Supervisor actions (`fleet_action`).
     public var supportsActions: Bool
     /// True when crewd can keep the Supervisor's stream, as the primary computer.
@@ -31,6 +33,7 @@ public struct Welcome: Equatable, Sendable {
         supportsPeek = message["peek"].bool
         supportsEvents = message["events"].bool
         supportsMessages = message["messages"].bool
+        supportsNotify = message["notify"].bool
         supportsActions = message["actions"].bool
         supportsStream = message["stream"].bool
         supportsSupervisor = message["supervisor"].bool
@@ -206,4 +209,41 @@ public struct Modifiers: OptionSet, Sendable {
     public static let shift = Modifiers(rawValue: 1)
     public static let alt = Modifiers(rawValue: 2)
     public static let control = Modifiers(rawValue: 4)
+}
+
+/// A push notification broadcast by crewd (`t == "notify"`).
+public struct CrewNotification: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var body: String
+    /// "all", "desktop", or "phone".
+    public var target: String
+    public var from: String
+    public var fromId: String
+    public var computer: String
+    public var at: Int64
+
+    public init(id: String, title: String, body: String, target: String = "all",
+                from: String = "", fromId: String = "", computer: String = "", at: Int64 = 0) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.target = target
+        self.from = from
+        self.fromId = fromId
+        self.computer = computer
+        self.at = at
+    }
+
+    init(_ message: CBOR) {
+        id = message["id"].string
+        title = message["title"].string
+        body = message["body"].string
+        let rawTarget = message["target"].string
+        target = rawTarget.isEmpty ? "all" : rawTarget
+        from = message["from"].string
+        fromId = message["from_id"].string
+        computer = message["computer"].string
+        at = message["at"].int ?? 0
+    }
 }

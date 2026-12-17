@@ -1017,3 +1017,30 @@ QString SyncClient::derivedComputerName(const QString &address) {
         host = host.left(dot);
     return host.isEmpty() ? address.trimmed() : host;
 }
+
+void SyncClient::sendPushNotification(const QJsonObject &payload, Callback done) {
+    if (!isSignedIn()) {
+        if (done)
+            done(false, tr("Not signed in."));
+        return;
+    }
+    QNetworkRequest request(QUrl(m_hubUrl + QStringLiteral("/v1/notify")));
+    request.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [reply, done = std::move(done)] {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
+            QString err = QJsonDocument::fromJson(body).object().value(QStringLiteral("error")).toString();
+            if (err.isEmpty())
+                err = status > 0 ? tr("Push notification failed (HTTP %1).").arg(status) : reply->errorString();
+            if (done)
+                done(false, err);
+            return;
+        }
+        if (done)
+            done(true, {});
+    });
+}

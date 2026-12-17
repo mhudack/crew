@@ -73,6 +73,9 @@ public:
     void renameComputer(const QString &id, const QString &name, Callback done = {});
     void moveComputer(const QString &id, int toIndex, Callback done = {});
     void replaceComputers(const QJsonArray &computers, Callback done = {});
+    // Relays a push notification through the Sync Hub (`POST /v1/notify`) to
+    // registered mobile devices. Deduplicated server-side by `id`.
+    void sendPushNotification(const QJsonObject &payload, Callback done = {});
 
     // Test hooks.
     void setUrlOpener(std::function<bool(const QUrl &)> opener) { m_urlOpener = std::move(opener); }

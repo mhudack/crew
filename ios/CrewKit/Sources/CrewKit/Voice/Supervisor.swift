@@ -134,6 +134,8 @@ public protocol VoiceAgentSource: AnyObject {
                      completion: @escaping (VoiceCreateResult) -> Void)
     /// Reads or updates Crew configuration (desktop or ios).
     func config(action: String, target: String, key: String, value: JSON) -> JSON
+    /// Sends a push notification to desktop and/or phone.
+    func notifyUser(title: String, message: String, target: String) -> JSON
 }
 
 public extension VoiceAgentSource {
@@ -144,6 +146,9 @@ public extension VoiceAgentSource {
     }
     func config(action: String, target: String, key: String, value: JSON) -> JSON {
         ["ok": false, "error": "config isn't available"]
+    }
+    func notifyUser(title: String, message: String, target: String) -> JSON {
+        ["ok": false, "error": "notifications aren't available"]
     }
 }
 
@@ -283,6 +288,7 @@ public final class VoiceTools {
         case "close": completion(close(args))
         case "create": create(args, completion: completion)
         case "config": completion(configTool(args))
+        case "notify_user": completion(notifyUserTool(args))
         default: completion(["error": .string("there's no tool called \(name)")])
         }
     }
@@ -644,6 +650,28 @@ public final class VoiceTools {
                 ])
             }
         }
+    }
+
+    private func notifyUserTool(_ args: JSON) -> JSON {
+        guard let source else { return ["error": "notifications aren't available"] }
+        let message = (args["message"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return ["error": "message is required"] }
+        let title = (args["title"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTarget = (args["target"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let target = rawTarget.isEmpty ? "all" : rawTarget
+        let res = source.notifyUser(title: title, message: message, target: target)
+        guard res["ok"].bool == true else {
+            return ["error": .string(res["error"].string ?? "notification failed")]
+        }
+        let resolvedTarget = res["target"].string ?? target
+        let action: String
+        switch resolvedTarget {
+        case "phone": action = "Sent phone notification"
+        case "desktop": action = "Sent desktop notification"
+        default: action = "Sent notification"
+        }
+        onAction?(action)
+        return res
     }
 }
 

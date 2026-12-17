@@ -569,6 +569,8 @@ void Host::received(const QCborMap &message) {
         emit agentSendRequest(message);
     } else if (type == "fleet_action_req") {
         emit fleetActionRequest(message);
+    } else if (type == "notify") {
+        emit notificationReceived(message);
     } else if (type == "stream") {
         QStringList seen;
         for (const QCborValue &key : message.value("seen").toArray())

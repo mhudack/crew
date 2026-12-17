@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct CrewApp: App {
+    @UIApplicationDelegateAdaptor(CrewAppDelegate.self) private var appDelegate
     @State private var model: AppModel
     @State private var config: ConfigModel
     @State private var voice: VoiceModel
@@ -49,7 +50,11 @@ struct CrewApp: App {
             .environment(voice)
             .environment(sync)
             .tint(.crewAccent)
-            .task { sync.becameActive() }
+            .task {
+                PushModel.shared.configure(app: model, sync: sync)
+                PushModel.shared.requestPermissionAndRegister()
+                sync.becameActive()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             // iOS closes the connections soon after the app leaves the
@@ -61,6 +66,7 @@ struct CrewApp: App {
             case .active:
                 model.connectAll()
                 sync.becameActive()
+                PushModel.shared.syncRegistrationIfReady()
             case .background:
                 sync.wentToBackground()
                 if !voice.voiceOn { model.disconnectAll() }

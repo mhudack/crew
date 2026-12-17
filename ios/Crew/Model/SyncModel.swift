@@ -33,6 +33,8 @@ final class SyncModel {
     @ObservationIgnored private var lastPollAttempt: Date?
     @ObservationIgnored private var authSession: ASWebAuthenticationSession?
     @ObservationIgnored private var authContext: WebAuthPresentationContext?
+    @ObservationIgnored private var pendingPushToken: (token: String, environment: String)?
+    @ObservationIgnored private var registeredPushToken: String?
 
     init(app: AppModel) {
         self.app = app
@@ -201,6 +203,8 @@ final class SyncModel {
         pendingConfigMutations.removeAll()
 
         let existingClient = client
+        let tokenToUnregister = registeredPushToken ?? pendingPushToken?.token
+        registeredPushToken = nil
         SyncStore.deleteToken()
         SyncStore.email = ""
         SyncStore.saveDirectory(nil)
@@ -214,7 +218,12 @@ final class SyncModel {
         lastError = nil
 
         if let existingClient {
-            Task { await existingClient.logout() }
+            Task {
+                if let tokenToUnregister {
+                    await existingClient.unregisterPushDevice(deviceToken: tokenToUnregister)
+                }
+                await existingClient.logout()
+            }
         }
     }
 
@@ -222,6 +231,7 @@ final class SyncModel {
 
     func becameActive(force: Bool = false) {
         guard isSignedIn else { return }
+        flushPushDeviceRegistration()
         if !force, pollTask != nil, let last = lastPollAttempt, Date().timeIntervalSince(last) < 2 {
             return
         }
@@ -324,6 +334,54 @@ final class SyncModel {
             } catch {
                 // Keep local flat file intact; next sync will reconcile.
             }
+        }
+    }
+
+    // MARK: Push Notifications
+
+    func registerPushDevice(token: String, environment: String) {
+        pendingPushToken = (token, environment)
+        flushPushDeviceRegistration()
+    }
+
+    private func flushPushDeviceRegistration() {
+        guard isSignedIn, let client, let pending = pendingPushToken else { return }
+        if registeredPushToken == pending.token { return }
+        let label = UIDevice.current.name
+        Task { [weak self] in
+            do {
+                try await client.registerPushDevice(
+                    deviceToken: pending.token,
+                    environment: pending.environment,
+                    label: label
+                )
+                self?.registeredPushToken = pending.token
+            } catch {
+                // Retry on next activation.
+            }
+        }
+    }
+
+    func sendPushNotification(
+        id: String,
+        title: String,
+        body: String,
+        target: String,
+        computer: String?,
+        agent: String?,
+        agentId: String?
+    ) {
+        guard isSignedIn, let client else { return }
+        Task {
+            _ = try? await client.sendNotification(
+                id: id,
+                title: title,
+                body: body,
+                target: target,
+                computer: computer,
+                agent: agent,
+                agentId: agentId
+            )
         }
     }
 

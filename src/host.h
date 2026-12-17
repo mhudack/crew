@@ -140,6 +140,7 @@ public:
 signals:
     void agentSendRequest(const QCborMap &message);
     void fleetActionRequest(const QCborMap &message);
+    void notificationReceived(const QCborMap &notification);
     void messagesChanged();
     // Entries of the Supervisor's stream; `reset` when they're all of it.
     // `seen`: keys of posts it already had.

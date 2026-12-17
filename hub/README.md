@@ -16,6 +16,9 @@ Minimal Cloudflare Worker + D1 backend that syncs your versioned list of Crew co
 | `GET /auth/login?redirect_uri=...&state=...` | Cloudflare Access | Verifies `Cf-Access-Jwt-Assertion` (RS256), mints a 5-minute one-time code, and redirects `302` to `crew://auth` or `http://127.0.0.1:<1024..65535>/callback`. |
 | `POST /v1/auth/exchange` | One-time code | Consumes `{ "code", "label"? }` once and returns `200 { "token", "email" }`. |
 | `POST /v1/auth/logout` | Bearer token | Revokes the current bearer token (`204`). |
+| `PUT /v1/push/devices` | Bearer token | Registers or refreshes an iOS APNs device token (`{ platform: "ios", device_token, environment, label? }`). |
+| `DELETE /v1/push/devices` | Bearer token | Unregisters an APNs device token (`{ device_token }`, `204`). |
+| `POST /v1/notify` | Bearer token | Dispatches an APNs push notification (`{ id?, title, body, target?, computer?, agent?, agent_id? }`) to the account's registered phones, deduplicated for 24h by `id`. |
 
 ## Local Development
 
@@ -73,7 +76,19 @@ Re-run `npm run types` (`wrangler types --strict-vars=false`) whenever you chang
 
    Set `CF_ACCESS_TEAM_DOMAIN` (e.g. `yourteam.cloudflareaccess.com`) and `CF_ACCESS_AUD` (your Access application's Audience tag) in `wrangler.jsonc` under `vars` (or via `npx wrangler secret put CF_ACCESS_AUD` if you prefer not to check it into git).
 
-4. **Deploy the Worker:**
+4. **Configure APNs push secrets (optional, for background iPhone push notifications):**
+
+   Create an Apple Push Notifications service (APNs) `.p8` key in the Apple Developer portal, then set the Worker secrets:
+
+   ```sh
+   npx wrangler secret put APNS_KEY_ID    # 10-character key ID
+   npx wrangler secret put APNS_TEAM_ID   # 10-character Apple Team ID (e.g. WH58B733LW)
+   npx wrangler secret put APNS_KEY_P8    # Paste the full PEM contents of AuthKey_<KEY_ID>.p8
+   ```
+
+   `APNS_BUNDLE_ID` defaults to `com.hudack.crew` in `wrangler.jsonc`. If APNs secrets are omitted, `POST /v1/notify` returns `{ "ok": true, "apns_configured": false, "delivered": 0 }`.
+
+5. **Deploy the Worker:**
 
    ```sh
    npm run deploy

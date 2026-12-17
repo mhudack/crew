@@ -51,6 +51,8 @@ final class HostModel {
     @ObservationIgnored var onFleetActionRequest: ((JSON, @escaping (JSON) -> Void) -> Void)?
     /// The Supervisor's stream, from this computer's crewd.
     @ObservationIgnored var onStream: (([JSON], Bool, [String]) -> Void)?
+    /// A push notification broadcast by this computer's crewd.
+    @ObservationIgnored var onNotification: ((CrewNotification) -> Void)?
     /// Terminals a view has attached, and ones the voice supervisor is
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
@@ -143,6 +145,11 @@ final class HostModel {
         connection.onStream = { [weak self] entries, reset, seen in
             MainActor.assumeIsolated {
                 self?.onStream?(entries, reset, seen)
+            }
+        }
+        connection.onNotification = { [weak self] notification in
+            MainActor.assumeIsolated {
+                self?.onNotification?(notification)
             }
         }
     }

@@ -15,3 +15,6 @@ void MacBridge::requestAttention() {}
 void MacBridge::zoomWindow(QWindow *) {}
 void MacBridge::minimizeWindow(QWindow *) {}
 void MacBridge::hideApp() {}
+bool MacBridge::showNotification(const QString &, const QString &, const QString &, std::function<void()>) {
+    return false;
+}

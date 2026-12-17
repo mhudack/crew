@@ -173,6 +173,8 @@ private:
     Terminal *byId(const std::string &id) const;
     void handle(Client *client, const Value &message);
     void agentSend(Client *client, const Value &message);
+    void handleNotify(Client *client, const Value &message);
+    bool postNotifyToHub(const Value &notification);
     void finishSend(int64_t id, const Value &result);
     Terminal *findAgent(const std::string &spec, const Terminal *except, std::string *problem) const;
     // Queues a message for `target`; returns {ok, id, status, to}.
@@ -260,6 +262,9 @@ private:
     std::map<int64_t, PendingActionRelay> m_pendingActionRelays;
     // When each sender's recent messages were sent, for the loop guard.
     std::map<std::string, std::deque<int64_t>> m_recentSends;
+    // Recent push notifications per sender and overall, for spam protection.
+    std::map<std::string, std::deque<int64_t>> m_recentNotifies;
+    std::deque<int64_t> m_recentNotifiesAll;
     bool m_askBeforeMessages = true;
     Timer m_deliver;
     std::map<std::string, Strings> m_programs;

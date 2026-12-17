@@ -915,6 +915,90 @@ int runSendCli(const std::string &socketPath, const std::vector<std::string> &ar
     return 0;
 }
 
+int runNotifyCli(const std::string &socketPath, const std::vector<std::string> &args) {
+    const auto printUsage = [](FILE *out) {
+        std::fprintf(out,
+                     "Usage: crewd --notify [--target all|desktop|phone] [--title TITLE] [MESSAGE...]\n"
+                     "Send a push notification to the user's desktop and/or phone. Without MESSAGE,\n"
+                     "the message is read from stdin. Use sparingly — only when the user explicitly\n"
+                     "asked to be notified.\n\n"
+                     "  --target TARGET    Where to deliver: all (default), desktop, or phone.\n"
+                     "  --title TITLE      Optional notification title.\n"
+                     "  --socket PATH      Override crewd socket path.\n");
+    };
+    std::string target = "all", title, body;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        if (a == "--help" || a == "-h") {
+            printUsage(stdout);
+            return 0;
+        } else if (a == "--target") {
+            if (i + 1 >= args.size()) {
+                printUsage(stderr);
+                return 2;
+            }
+            target = args[++i];
+        } else if (startsWith(a, "--target=")) {
+            target = a.substr(9);
+        } else if (a == "--title") {
+            if (i + 1 >= args.size()) {
+                printUsage(stderr);
+                return 2;
+            }
+            title = args[++i];
+        } else if (startsWith(a, "--title=")) {
+            title = a.substr(8);
+        } else if (a == "--") {
+            for (size_t j = i + 1; j < args.size(); ++j)
+                body += (body.empty() ? "" : " ") + args[j];
+            break;
+        } else if (startsWith(a, "-") && body.empty()) {
+            std::fprintf(stderr, "crewd --notify: unknown option %s\n", a.c_str());
+            printUsage(stderr);
+            return 2;
+        } else {
+            body += (body.empty() ? "" : " ") + a;
+        }
+    }
+    if (body.empty()) {
+        if (::isatty(STDIN_FILENO)) {
+            printUsage(stderr);
+            return 2;
+        }
+        char chunk[4096];
+        size_t n;
+        while ((n = std::fread(chunk, 1, sizeof chunk, stdin)) > 0 && body.size() < 4096)
+            body.append(chunk, n);
+    }
+    if (trimmed(body).empty()) {
+        std::fprintf(stderr, "crewd --notify: message is empty\n");
+        return 2;
+    }
+
+    Value req = Value::map({{"t", "notify"}, {"r", int64_t(1)}, {"body", body}, {"target", target}});
+    if (!title.empty())
+        req.insert("title", title);
+    if (const std::string from = env("CREW_SESSION"); !from.empty())
+        req.insert("from", from);
+
+    Value reply;
+    if (!oneShotRequest(socketPath, req, &reply, 10000) || reply["t"].toString() != "notify_res") {
+        std::fprintf(stderr, "crewd --notify: couldn't reach crewd at %s\n", socketPath.c_str());
+        return 1;
+    }
+    if (!reply["ok"].toBool()) {
+        std::fprintf(stderr, "crewd --notify: %s\n", reply["error"].toString().c_str());
+        return 1;
+    }
+    const int clients = int(reply["clients"].toInt());
+    const bool hub = reply["hub"].toBool();
+    const std::string &resolvedTarget = reply["target"].toString();
+    std::printf("Notification sent (target: %s, %d connected client%s%s).\n",
+                resolvedTarget.c_str(), clients, clients == 1 ? "" : "s",
+                hub ? ", hub push queued" : "");
+    return 0;
+}
+
 int runEventsCli(const std::string &socketPath, const std::vector<std::string> &args) {
     const auto printUsage = [](FILE *out) {
         std::fprintf(out,
@@ -1108,6 +1192,7 @@ void usage(FILE *out) {
                  "       crewd --agents [OPTIONS]    Print JSON snapshot of all agents (local & remote).\n"
                  "       crewd --events [OPTIONS]    Stream live NDJSON agent state-change events.\n"
                  "       crewd --send AGENT MESSAGE  Ask another agent to do something.\n"
+                 "       crewd --notify [OPTS] MSG   Send a push notification to desktop/phone.\n"
                  "       crewd --mcp                 Run the stdio MCP tool server for the Supervisor.\n"
                  "       crewd --observe             Print recent activity without terminal content.\n"
                  "       crewd --capture-prompt ID   Print a redacted prompt layout for tests.\n"
@@ -1139,7 +1224,7 @@ int main(int argc, char *argv[]) {
 
     std::string socket = defaultSocketPath(), state = defaultStateDirectory();
     bool stdio = false, stopping = false, configMode = false, agentsMode = false, eventsMode = false, observe = false,
-         sendMode = false, mcpMode = false;
+         sendMode = false, notifyMode = false, mcpMode = false;
     std::string capture;
     std::vector<std::string> subArgs;
     for (int i = 1; i < argc; ++i) {
@@ -1151,11 +1236,12 @@ int main(int argc, char *argv[]) {
             }
             *into = argv[++i];
         };
-        if (arg == "--config" || arg == "--agents" || arg == "--events" || arg == "--send") {
+        if (arg == "--config" || arg == "--agents" || arg == "--events" || arg == "--send" || arg == "--notify") {
             configMode = arg == "--config";
             agentsMode = arg == "--agents";
             eventsMode = arg == "--events";
             sendMode = arg == "--send";
+            notifyMode = arg == "--notify";
             for (int j = i + 1; j < argc; ++j) {
                 const std::string sub = argv[j];
                 if (sub == "--socket" && j + 1 < argc) {
@@ -1231,6 +1317,8 @@ int main(int argc, char *argv[]) {
         return runEventsCli(socket, subArgs);
     if (sendMode)
         return runSendCli(socket, subArgs);
+    if (notifyMode)
+        return runNotifyCli(socket, subArgs);
     if (mcpMode)
         return runMcpServer(socket);
     if (stdio)

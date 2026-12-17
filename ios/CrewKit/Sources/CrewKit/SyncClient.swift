@@ -90,6 +90,31 @@ public struct AuthExchangeResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Result returned by `POST /v1/notify` on the Crew Sync Hub.
+public struct PushNotifyResult: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var id: String?
+    public var deduplicated: Bool?
+    public var delivered: Int?
+    public var failed: Int?
+    public var apnsConfigured: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, id, deduplicated, delivered, failed
+        case apnsConfigured = "apns_configured"
+    }
+
+    public init(ok: Bool, id: String? = nil, deduplicated: Bool? = nil,
+                delivered: Int? = nil, failed: Int? = nil, apnsConfigured: Bool? = nil) {
+        self.ok = ok
+        self.id = id
+        self.deduplicated = deduplicated
+        self.delivered = delivered
+        self.failed = failed
+        self.apnsConfigured = apnsConfigured
+    }
+}
+
 public enum SyncError: Error, Equatable, Sendable, LocalizedError {
     case missingToken
     case unauthorized
@@ -340,6 +365,76 @@ public struct SyncClient: Sendable {
             }
         }
         throw SyncError.configConflict(current)
+    }
+
+    // MARK: Push Notifications
+
+    /// Registers an APNs device token for this account (`PUT /v1/push/devices`).
+    public func registerPushDevice(deviceToken: String, environment: String = "production", label: String = "") async throws {
+        guard token != nil else { throw SyncError.missingToken }
+        var request = makeRequest(path: "/v1/push/devices", method: "PUT", authenticated: true)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: String] = [
+            "platform": "ios",
+            "device_token": deviceToken,
+            "environment": environment,
+            "label": label,
+        ]
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await transport(request)
+        switch response.statusCode {
+        case 200:
+            return
+        case 401:
+            throw SyncError.unauthorized
+        default:
+            throw SyncError.httpError(status: response.statusCode, message: Self.errorMessage(from: data))
+        }
+    }
+
+    /// Best-effort unregistration of an APNs device token (`DELETE /v1/push/devices`).
+    public func unregisterPushDevice(deviceToken: String) async {
+        guard token != nil, !deviceToken.isEmpty else { return }
+        var request = makeRequest(path: "/v1/push/devices", method: "DELETE", authenticated: true)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["device_token": deviceToken])
+        _ = try? await transport(request)
+    }
+
+    /// Sends a push notification to registered mobile devices (`POST /v1/notify`).
+    public func sendNotification(
+        id: String? = nil,
+        title: String,
+        body: String,
+        target: String = "all",
+        computer: String? = nil,
+        agent: String? = nil,
+        agentId: String? = nil
+    ) async throws -> PushNotifyResult {
+        guard token != nil else { throw SyncError.missingToken }
+        var request = makeRequest(path: "/v1/notify", method: "POST", authenticated: true)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: String] = [
+            "title": title,
+            "body": body,
+            "target": target,
+        ]
+        if let id, !id.isEmpty { payload["id"] = id }
+        if let computer, !computer.isEmpty { payload["computer"] = computer }
+        if let agent, !agent.isEmpty { payload["agent"] = agent }
+        if let agentId, !agentId.isEmpty { payload["agent_id"] = agentId }
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let (data, response) = try await transport(request)
+        switch response.statusCode {
+        case 200:
+            return try decode(PushNotifyResult.self, from: data)
+        case 401:
+            throw SyncError.unauthorized
+        default:
+            throw SyncError.httpError(status: response.statusCode, message: Self.errorMessage(from: data))
+        }
     }
 
     // MARK: Helpers

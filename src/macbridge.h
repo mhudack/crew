@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QWindow>
 
+#include <functional>
 #include <memory>
 
 // Native macOS AppKit integration (unified transparent titlebar, sidebar
@@ -34,6 +35,12 @@ public:
     Q_INVOKABLE void zoomWindow(QWindow *window);
     Q_INVOKABLE void minimizeWindow(QWindow *window);
     Q_INVOKABLE void hideApp();
+
+    // Delivers a native macOS desktop notification (UNUserNotificationCenter
+    // when running as Crew.app, osascript fallback when unbundled). Returns
+    // false on non-macOS platforms or when running offscreen.
+    static bool showNotification(const QString &id, const QString &title, const QString &body,
+                                 std::function<void()> onActivate = {});
 
 signals:
     void changed();

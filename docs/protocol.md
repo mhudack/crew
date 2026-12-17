@@ -78,6 +78,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `peek` | `true` when this crewd supports the `peek` request. Optional. |
 | `config` | `true` when this crewd supports relaying `crewd --config` requests. Optional. |
 | `events` | `true` when this crewd supports fleet snapshots (`crewd --agents`) and event subscriptions (`crewd --events`). Optional. |
+| `notify` | `true` when this crewd supports push notifications (`crewd --notify` and Supervisor MCP `notify_user`). Optional. |
 | `actions` | `true` when this crewd supports fleet action relays (`fleet_action_req`) and `crewd --mcp`. Optional. |
 | `supervisor` | `true` when this crewd can run the headless Supervisor CLI agent on the primary computer. Optional. |
 | `transcript` | `true` when this crewd supports normalized non-terminal transcript streaming (`transcript_watch` / `transcript_unwatch`). Optional. |
@@ -243,6 +244,20 @@ iOS configuration synced through the Hub:
 
 If no client handles config, `crewd` reads/writes local `config.json` and
 `ios.json` in its state directory directly.
+
+### Push notifications (`crewd --notify`, `notify`)
+
+When an agent runs `crewd --notify [--target all|desktop|phone] [--title "..."] "<message>"`
+or the headless Supervisor calls `notify_user`, the CLI sends `{t: "notify", r, body, title?, target?, from?, supervisor?}`
+to `crewd` (no `hello` needed). After rate-limiting (max 4 / 5 min per sender, 12 / 5 min total),
+`crewd` broadcasts a `notify` frame to every greeted client and, when `target != "desktop"` and
+`<stateDir>/sync.json` has Hub credentials, posts `POST /v1/notify` to the Sync Hub for APNs delivery:
+
+```
+← {t: "notify", id: "…", title: "Crew Supervisor", body: "Build finished.", target: "all", from: "Supervisor", from_id: "supervisor", computer: "hetzner", at: 1797235200000}
+```
+
+Clients deduplicate by `id` (as does the Sync Hub for 24 hours) so desktop and mobile alerts never fire twice.
 
 ### Fleet visibility & event stream (`crewd --agents`, `crewd --events`)
 

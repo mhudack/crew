@@ -484,4 +484,10 @@ final class AppAgents: VoiceAgentSource {
                 ?? ["ok": false, "error": "config isn't available"]
         }
     }
+
+    func notifyUser(title: String, message: String, target: String) -> JSON {
+        MainActor.assumeIsolated {
+            PushModel.shared.sendFromSupervisor(title: title, message: message, target: target)
+        }
+    }
 }

@@ -565,6 +565,11 @@ void Daemon::handle(Client *client, const Value &message) {
         agentSend(client, message);
         return;
     }
+    // `crewd --notify` or Supervisor MCP `notify_user`: push notification to desktop/phone.
+    if (type == "notify") {
+        handleNotify(client, message);
+        return;
+    }
     // `crewd --mcp`: fleet-wide agent action (peek, answer, start, close, restart, rename, focus).
     if (type == "fleet_action") {
         handleFleetAction(client, message);
@@ -627,6 +632,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"config", true},
                                  {"events", true},
                                  {"messages", true},
+                                 {"notify", true},
                                  {"actions", true},
                                  {"stream", true},
                                  {"supervisor", true},

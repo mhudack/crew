@@ -45,6 +45,8 @@ public final class Connection {
     /// An agent's structured transcript changed.
     public var onTranscript: ((_ id: String) -> Void)?
     public var onBell: ((_ id: String) -> Void)?
+    /// A push notification broadcast by this crewd (`crewd --notify` or Supervisor MCP).
+    public var onNotification: ((_ notification: CrewNotification) -> Void)?
     /// Handles a relayed `crewd --config` request from an agent on this computer.
     /// Set before `connect()` so `hello` advertises `config: true`.
     public var onConfigRequest: ((_ request: JSON) -> JSON)?
@@ -272,6 +274,8 @@ public final class Connection {
             onScreen?(id)
         case "bell":
             onBell?(message["id"].string)
+        case "notify":
+            onNotification?(CrewNotification(message))
         case "transcript_snapshot":
             let id = message["id"].string
             guard watchedTranscripts[id] != nil else { return }
@@ -446,6 +450,13 @@ public final class Connection {
 
     /// Stops every agent there, and crewd.
     public func shutdown() { send(["t": "shutdown"]) }
+
+    /// Broadcasts a push notification via crewd (reaches connected desktop/phone clients).
+    public func notify(title: String, body: String, target: String = "all") {
+        var msg: [String: CBOR] = ["t": "notify", "r": 0, "supervisor": .bool(true), "body": CBOR(body), "target": CBOR(target)]
+        if !title.isEmpty { msg["title"] = CBOR(title) }
+        send(.map(msg))
+    }
 
     /// Pushes a full fleet agent snapshot to crewd while `fleet_watch` is active.
     public func sendFleetSnapshot(_ agents: [JSON]) {

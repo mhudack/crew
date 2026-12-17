@@ -18,6 +18,7 @@
 #include <QUrl>
 #include <QUuid>
 
+#include "macbridge.h"
 #include "markdown.h"
 #include "tailscale.h"
 #include "wire.h"
@@ -322,6 +323,9 @@ void Backend::connectHostSignals(Host *host) {
     host->setHandlesActions(true);
     connect(host, &Host::fleetActionRequest, this, [this, host](const QCborMap &message) {
         handleFleetAction(host, message);
+    });
+    connect(host, &Host::notificationReceived, this, [this, host](const QCborMap &message) {
+        handleNotification(host, message);
     });
     connect(host, &Host::stateChanged, this, [this, host] {
         sendMessagePolicy(host);
@@ -1316,4 +1320,117 @@ bool Backend::openLink(const QString &url) const {
     if (!Markdown::isSafeUrl(url))
         return false;
     return QDesktopServices::openUrl(QUrl(url.trimmed()));
+}
+
+void Backend::handleNotification(Host *source, const QCborMap &message) {
+    const QString id = message.value(QStringLiteral("id")).toString();
+    const QString title = message.value(QStringLiteral("title")).toString();
+    const QString body = message.value(QStringLiteral("body")).toString();
+    const QString target = message.value(QStringLiteral("target")).toString();
+    const QString from = message.value(QStringLiteral("from")).toString();
+    const QString fromId = message.value(QStringLiteral("from_id")).toString();
+    QString computer = message.value(QStringLiteral("computer")).toString();
+    if (computer.isEmpty() && source)
+        computer = source->name();
+    notifyUser(title, body, target, from, fromId, computer, id);
+}
+
+QJsonObject Backend::notifyUser(const QString &title, const QString &body, const QString &target,
+                                const QString &agentName, const QString &agentId,
+                                const QString &computer, const QString &id) {
+    const QString cleanBody = body.simplified();
+    if (cleanBody.isEmpty())
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Notification message is empty.")}};
+    if (cleanBody.size() > 500)
+        return QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Notification message is too long (max 500 characters).")}};
+
+    QString resolvedTarget = target.trimmed().toLower();
+    if (resolvedTarget.isEmpty())
+        resolvedTarget = QStringLiteral("all");
+    if (resolvedTarget != QLatin1String("all") && resolvedTarget != QLatin1String("desktop")
+        && resolvedTarget != QLatin1String("phone")) {
+        return QJsonObject{{QStringLiteral("ok"), false},
+                           {QStringLiteral("error"), QStringLiteral("Target must be 'all', 'desktop', or 'phone'.")}};
+    }
+
+    QString resolvedTitle = title.simplified();
+    if (resolvedTitle.isEmpty()) {
+        if (!agentName.trimmed().isEmpty() && !computer.trimmed().isEmpty())
+            resolvedTitle = QStringLiteral("%1 on %2").arg(agentName.trimmed(), computer.trimmed());
+        else if (!agentName.trimmed().isEmpty())
+            resolvedTitle = agentName.trimmed();
+        else
+            resolvedTitle = QStringLiteral("Crew Supervisor");
+    }
+    if (resolvedTitle.size() > 120)
+        resolvedTitle = resolvedTitle.left(117) + QStringLiteral("...");
+
+    const QString resolvedId = id.trimmed().isEmpty()
+        ? QUuid::createUuid().toString(QUuid::WithoutBraces)
+        : id.trimmed();
+    if (m_seenNotificationIds.contains(resolvedId)) {
+        return QJsonObject{{QStringLiteral("ok"), true},
+                           {QStringLiteral("id"), resolvedId},
+                           {QStringLiteral("target"), resolvedTarget},
+                           {QStringLiteral("deduplicated"), true}};
+    }
+    m_seenNotificationIds.append(resolvedId);
+    while (m_seenNotificationIds.size() > 200)
+        m_seenNotificationIds.removeFirst();
+
+    const bool wantDesktop = (resolvedTarget == QLatin1String("all") || resolvedTarget == QLatin1String("desktop"));
+    const bool wantPhone = (resolvedTarget == QLatin1String("all") || resolvedTarget == QLatin1String("phone"));
+
+    bool desktopSent = false;
+    if (wantDesktop) {
+        if (m_notificationHandler) {
+            m_notificationHandler(resolvedId, resolvedTitle, cleanBody, resolvedTarget, agentName, agentId, computer);
+            desktopSent = true;
+        } else if (QGuiApplication::platformName() != QLatin1String("offscreen")) {
+            auto activate = [self = QPointer<Backend>(this), agentId]() {
+                if (!self || agentId.isEmpty())
+                    return;
+                for (int i = 0; i < self->m_sessions.size(); ++i) {
+                    if (self->m_sessions[i] && self->m_sessions[i]->id() == agentId) {
+                        self->setCurrent(i);
+                        return;
+                    }
+                }
+            };
+            if (MacBridge::showNotification(resolvedId, resolvedTitle, cleanBody, std::move(activate))) {
+                desktopSent = true;
+            } else {
+                const QString notifySend = QStandardPaths::findExecutable(QStringLiteral("notify-send"));
+                if (!notifySend.isEmpty()) {
+                    desktopSent = QProcess::startDetached(
+                        notifySend, {QStringLiteral("-a"), QStringLiteral("Crew"),
+                                     QStringLiteral("-i"), QStringLiteral("crew"),
+                                     resolvedTitle, cleanBody});
+                }
+            }
+        }
+    }
+
+    bool phoneQueued = false;
+    if (wantPhone && m_sync && m_sync->isSignedIn()) {
+        QJsonObject payload{{QStringLiteral("id"), resolvedId},
+                            {QStringLiteral("title"), resolvedTitle},
+                            {QStringLiteral("body"), cleanBody},
+                            {QStringLiteral("target"), resolvedTarget}};
+        if (!agentName.trimmed().isEmpty())
+            payload.insert(QStringLiteral("agent"), agentName.trimmed());
+        if (!agentId.trimmed().isEmpty())
+            payload.insert(QStringLiteral("agent_id"), agentId.trimmed());
+        if (!computer.trimmed().isEmpty())
+            payload.insert(QStringLiteral("computer"), computer.trimmed());
+        m_sync->sendPushNotification(payload);
+        phoneQueued = true;
+    }
+
+    emit notificationDispatched(resolvedId, resolvedTitle, cleanBody, resolvedTarget, agentName, computer);
+    return QJsonObject{{QStringLiteral("ok"), true},
+                       {QStringLiteral("id"), resolvedId},
+                       {QStringLiteral("target"), resolvedTarget},
+                       {QStringLiteral("desktop"), desktopSent},
+                       {QStringLiteral("phone"), phoneQueued}};
 }
