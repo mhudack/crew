@@ -26,7 +26,13 @@ Rectangle {
 
     Text {
         id: text
-        anchors.centerIn: parent
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideRight
         text: button.label
         color: button.primary ? theme.accentForeground : button.checked ? theme.accent : win.ink
         font.pixelSize: 13

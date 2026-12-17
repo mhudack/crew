@@ -3500,6 +3500,7 @@ private slots:
         click("settingsTab:voice");
         QVERIFY(item(window->contentItem(), "settingsPanel:voice")->isVisible());
         QVERIFY(!item(window->contentItem(), "settingsPanel:supervisor")->isVisible());
+        QTRY_VERIFY(item(window->contentItem(), "voice:Kore")->x() > 0);
         click("voice:Kore");
         QCOMPARE(voice.voiceName(), QString("Kore"));
         click("bargeInToggle");

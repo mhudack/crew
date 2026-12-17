@@ -1251,6 +1251,8 @@ Rectangle {
                                         id: languageButton
                                         objectName: "languageButton"
                                         implicitHeight: 28
+                                        Layout.minimumWidth: 0
+                                        Layout.maximumWidth: 230
                                         label: (voice.language.length ? voice.languageName(voice.language)
                                                                       : qsTr("Automatic: %1").arg(voice.languageName(voice.automaticLanguage)))
                                                + "  ▾"
