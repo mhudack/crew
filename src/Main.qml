@@ -13,12 +13,6 @@ ApplicationWindow {
     visible: true
     title: session ? qsTr("%1 · Crew").arg(session.name) : "Crew"
     color: macBridge.vibrancy ? "transparent" : bg
-    // Keep the unified macOS titlebar flush with the window controls instead of
-    // letting Qt::ExpandedClientAreaHint's SafeArea inset push contentItem down.
-    topPadding: 0
-    leftPadding: 0
-    rightPadding: 0
-    bottomPadding: 0
 
     MacBridge { id: macBridge }
 
@@ -246,6 +240,15 @@ ApplicationWindow {
     onOverlayOpenChanged: if (!overlayOpen) Qt.callLater(focusTerminal)
     onActiveChanged: if (active) Qt.callLater(focusTerminal)
     Component.onCompleted: {
+        // Keep the unified macOS titlebar flush with the window controls instead of
+        // letting Qt::ExpandedClientAreaHint's SafeArea inset push contentItem down.
+        // ApplicationWindow padding properties were added in Qt 6.9; guard for Qt 6.4.
+        if ("topPadding" in win) {
+            win.topPadding = 0
+            win.leftPadding = 0
+            win.rightPadding = 0
+            win.bottomPadding = 0
+        }
         voice.panelOpen = backend.supervisorOpen
         Qt.callLater(() => {
             macBridge.attachWindow(win, theme.light, theme.background)

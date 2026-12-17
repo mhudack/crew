@@ -167,6 +167,7 @@ Rectangle {
         property color subtitleColor: win.faint
         property int subtitleFormat: Text.PlainText
         Layout.fillWidth: true
+        Layout.minimumWidth: 0
         spacing: 2
         Text {
             Layout.fillWidth: true
@@ -197,6 +198,11 @@ Rectangle {
         signal toggled()
         implicitWidth: 36
         implicitHeight: 20
+        Layout.preferredWidth: 36
+        Layout.minimumWidth: 36
+        Layout.preferredHeight: 20
+        Layout.minimumHeight: 20
+        Layout.alignment: Qt.AlignVCenter
         Accessible.role: Accessible.CheckBox
         Accessible.name: description
         Accessible.checked: checked

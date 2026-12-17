@@ -149,6 +149,7 @@ struct AgentsView: View {
         }
     }
 
+    @ViewBuilder
     private func row(_ entry: AppModel.Entry) -> some View {
         let rowTint: Color = entry.agent.needsYou ? Color.orange.opacity(0.08)
             : entry.agent.phase == .failed ? Color.red.opacity(0.07)

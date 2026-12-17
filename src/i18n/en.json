@@ -122,6 +122,7 @@
   "Couldn't save changes (HTTP %1).": "Couldn't save changes (HTTP %1).",
   "Couldn't save changes after repeated conflicts.": "Couldn't save changes after repeated conflicts.",
   "Couldn't save downloaded update.": "Couldn't save downloaded update.",
+  "Couldn't speak reply: %1": "Couldn't speak reply: %1",
   "Couldn't stage the updated AppImage.": "Couldn't stage the updated AppImage.",
   "Couldn't start a terminal: %1": "Couldn't start a terminal: %1",
   "Couldn't start the local sign-in listener.": "Couldn't start the local sign-in listener.",

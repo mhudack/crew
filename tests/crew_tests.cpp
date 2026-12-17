@@ -3414,6 +3414,8 @@ private slots:
         askedTerminal->feed("\033[2J\033[" + std::to_string(askedTerminal->rows()) + ";1HContinue? (y/n)");
         askedTerminal->hook("blocked", "permission", "Continue?");
         QTRY_VERIFY(chip->isVisible());
+        QTRY_VERIFY(item(window->contentItem(), "approvalChoice:No")
+                    && item(window->contentItem(), "approvalChoice:No")->isVisible());
         press("approvalChoice:No");
         QTRY_VERIFY(screen(askedTerminal).contains("(y/n)n"));
         QTRY_VERIFY(feedHas("decision", "state", "answered"));
@@ -3443,17 +3445,28 @@ private slots:
         const auto click = [&](const char *name) {
             auto *target = item(window->contentItem(), name);
             QVERIFY2(target && target->isVisible(), name);
+            QTRY_VERIFY2(target->width() > 0 && target->height() > 0, name);
+            const auto settle = [&] {
+                QPointF prev = target->mapToScene(QPointF(target->width() / 2, target->height() / 2));
+                for (int i = 0; i < 6; ++i) {
+                    QTest::qWait(25);
+                    const QPointF cur = target->mapToScene(QPointF(target->width() / 2, target->height() / 2));
+                    if ((cur - prev).manhattanLength() < 0.5)
+                        break;
+                    prev = cur;
+                }
+            };
+            settle();
             if (auto *flick = item(window->contentItem(), "settingsFlick")) {
                 for (QQuickItem *p = target->parentItem(); p; p = p->parentItem()) {
                     if (p == flick) {
-                        QTest::qWait(20);
                         const qreal top = target->mapToItem(flick, QPointF(0, 0)).y();
                         const qreal bottom = top + target->height();
                         if (top < 0 || bottom > flick->height()) {
                             const qreal curY = flick->property("contentY").toReal();
                             const qreal maxY = qMax<qreal>(0, flick->property("contentHeight").toReal() - flick->height());
                             flick->setProperty("contentY", qBound<qreal>(0, curY + top - flick->height() / 3, maxY));
-                            QTest::qWait(20);
+                            settle();
                         }
                         break;
                     }
@@ -4950,9 +4963,18 @@ JSON
         rig.startDaemon({});
         QTRY_VERIFY_WITH_TIMEOUT(rig.local()->connected(), 15000);
         QTRY_COMPARE(rig.backend->historyState(), QString("connected"));
-        QTRY_COMPARE(rig.backend->feed().size(), 2);
+        const auto userTexts = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &v : list) {
+                const QVariantMap m = v.toMap();
+                if (m.value("kind") == "you")
+                    out << m.value("text").toString();
+            }
+            return out;
+        };
+        QTRY_COMPARE(userTexts(rig.backend->feed()), (QStringList{"before", "while it was away"}));
         Backend other(rig.dir.path() + "/other", rig.socket());
-        QTRY_COMPARE(other.feed().size(), 2);
+        QTRY_COMPARE(userTexts(other.feed()), (QStringList{"before", "while it was away"}));
     }
 
     // The panel's rows are kept by who they are: a row that changes changes
@@ -6083,6 +6105,10 @@ JSON
         };
 
         // 1. While primary is false, posting a user entry does NOT wake the Supervisor.
+        // Wait for Backend's initial connect-time supervisor_config, then turn primary off.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().primary, 5000);
+        rig.local()->send({{"t", "supervisor_config"}, {"primary", false}, {"agent", "claude"}, {"model", ""}});
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.daemon->daemon().supervisor()->config().primary, 5000);
         rig.local()->send({{"t", "stream_post"},
                            {"entries", QCborArray{QCborMap{{"key", "u/off"}, {"kind", "you"}, {"text", "hello while off"}}}}});
         QTRY_VERIFY(!findEntry("u/off").isEmpty());
@@ -7203,7 +7229,8 @@ JSON
         notifyCli.start(QStringLiteral(CREWD_PROGRAM),
                         {QStringLiteral("--notify"), QStringLiteral("--socket"), rig.socket(),
                          QStringLiteral("--title"), QStringLiteral("From CLI"), QStringLiteral("Task complete.")});
-        QVERIFY(notifyCli.waitForFinished(5000));
+        QTRY_COMPARE_WITH_TIMEOUT(notifyCli.state(), QProcess::NotRunning, 5000);
+        QCOMPARE(notifyCli.exitStatus(), QProcess::NormalExit);
         QCOMPARE(notifyCli.exitCode(), 0);
         QTRY_COMPARE(desktopDelivered.size(), 3);
         QCOMPARE(desktopDelivered.last().title, QString("From CLI"));
