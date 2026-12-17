@@ -163,33 +163,41 @@ Rectangle {
         color: win.line
     }
 
-    component RowLabels: Column {
+    component RowLabels: Item {
         property string title
         property string subtitle: ""
         property color subtitleColor: win.faint
         property int subtitleFormat: Text.PlainText
+        implicitWidth: 0
+        implicitHeight: lblCol.implicitHeight
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        spacing: 2
-        Text {
+        Layout.preferredWidth: 0
+        Layout.preferredHeight: lblCol.implicitHeight
+        Column {
+            id: lblCol
             width: parent.width
-            text: parent.title
-            color: win.ink
-            font.pixelSize: 13
-            font.weight: Font.Medium
-            elide: Text.ElideRight
-        }
-        Text {
-            width: parent.width
-            visible: text.length > 0
-            text: parent.subtitle
-            color: parent.subtitleColor
-            textFormat: parent.subtitleFormat
-            linkColor: theme.accent
-            font.pixelSize: 12
-            wrapMode: Text.Wrap
-            onLinkActivated: link => Qt.openUrlExternally(link)
-            HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+            spacing: 2
+            Text {
+                width: parent.width
+                text: parent.parent.title
+                color: win.ink
+                font.pixelSize: 13
+                font.weight: Font.Medium
+                elide: Text.ElideRight
+            }
+            Text {
+                width: parent.width
+                visible: text.length > 0
+                text: parent.parent.subtitle
+                color: parent.parent.subtitleColor
+                textFormat: parent.parent.subtitleFormat
+                linkColor: theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+                onLinkActivated: link => Qt.openUrlExternally(link)
+                HoverHandler { cursorShape: parent.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor }
+            }
         }
     }
 
