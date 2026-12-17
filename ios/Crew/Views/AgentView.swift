@@ -22,16 +22,6 @@ struct AgentView: View {
         SessionDisplayMode(rawValue: displayModeRaw) ?? .chat
     }
 
-    private var displayModeBinding: Binding<SessionDisplayMode> {
-        Binding(
-            get: { displayMode },
-            set: { next in
-                voiceMode = false
-                displayModeRaw = next.rawValue
-            }
-        )
-    }
-
     var body: some View {
         if let host = model.host(ref.computer) {
             content(host)
@@ -48,43 +38,6 @@ struct AgentView: View {
                 Banner(text: problem, action: "Try again") { host.connect() }
             } else if let agent, !agent.error.isEmpty {
                 Banner(text: agent.error, action: "Restart") { host.restart(agent.id) }
-            }
-            if !(displayMode == .terminal && typing && !voiceMode) {
-                HStack(spacing: 10) {
-                    Picker("Session view", selection: displayModeBinding) {
-                        ForEach(SessionDisplayMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-
-                    let voiceActiveHere = voice.isVoiceActive(for: .agent(ref))
-                    Button {
-                        typing = false
-                        voiceMode.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "waveform")
-                                .symbolEffect(.variableColor.iterative, isActive: voiceActiveHere && !voice.muted)
-                            Text("Voice")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle((voiceMode || voiceActiveHere) ? Color.white : Color.crewAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            (voiceMode || voiceActiveHere) ? Color.crewAccent : Color.crewAccent.opacity(0.12),
-                            in: Capsule()
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(voiceMode ? "Exit voice chat" : "Voice chat with \(agent?.name ?? "agent")")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.bar)
-                Divider()
             }
             if voiceMode {
                 SessionVoiceStage(
@@ -162,16 +115,43 @@ struct AgentView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                let voiceActiveHere = voice.isVoiceActive(for: .agent(ref))
                 Menu {
-                    Button("Rename", systemImage: "pencil") {
-                        newName = agent?.name ?? ""
-                        renaming = true
+                    Section {
+                        Button {
+                            voiceMode = false
+                            displayModeRaw = SessionDisplayMode.chat.rawValue
+                        } label: {
+                            Label("Chat", systemImage: (!voiceMode && displayMode == .chat) ? "checkmark" : "bubble.left.and.bubble.right")
+                        }
+                        Button {
+                            voiceMode = false
+                            displayModeRaw = SessionDisplayMode.terminal.rawValue
+                        } label: {
+                            Label("Terminal", systemImage: (!voiceMode && displayMode == .terminal) ? "checkmark" : "terminal")
+                        }
+                        Button {
+                            typing = false
+                            voiceMode.toggle()
+                        } label: {
+                            Label(
+                                voiceMode ? "Exit Voice" : "Voice",
+                                systemImage: (voiceMode || voiceActiveHere) ? "waveform.circle.fill" : "waveform"
+                            )
+                        }
                     }
-                    Button("Restart", systemImage: "arrow.clockwise") { host.restart(ref.agent) }
-                    Button("Close", systemImage: "xmark", role: .destructive) { closing = true }
+                    Section {
+                        Button("Restart", systemImage: "arrow.clockwise") { host.restart(ref.agent) }
+                        Button("Rename", systemImage: "pencil") {
+                            newName = agent?.name ?? ""
+                            renaming = true
+                        }
+                        Button("Close", systemImage: "xmark", role: .destructive) { closing = true }
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("Session options")
             }
         }
         .onAppear {
