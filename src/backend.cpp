@@ -592,7 +592,7 @@ void Backend::rebuild() {
         grouped << host->sessions();
 
     QList<Session *> sessions = grouped;
-    if (m_tabLayout == QLatin1String("horizontal") && !m_tabOrder.isEmpty()) {
+    if (!m_tabOrder.isEmpty()) {
         QHash<QString, Session *> byKey;
         for (Session *s : std::as_const(grouped))
             byKey.insert(sessionOrderKey(s), s);
@@ -817,51 +817,41 @@ void Backend::move(int from, int to) {
     Session *session = m_sessions.value(from);
     if (!session || !session->host() || to < 0 || to >= m_sessions.size() || from == to)
         return;
-    if (m_tabLayout == QLatin1String("horizontal")) {
-        // Horizontal tab bar allows placing any tab anywhere, including across
-        // computers, and updates immediately without waiting on a crewd roundtrip.
-        m_sessions.move(from, to);
-        QStringList nextOrder;
-        QSet<QString> liveKeys;
-        for (Session *s : std::as_const(m_sessions)) {
-            const QString k = sessionOrderKey(s);
-            nextOrder << k;
-            liveKeys.insert(k);
-        }
-        for (const QString &k : std::as_const(m_tabOrder)) {
-            if (liveKeys.contains(k))
-                continue;
-            const QString hostKey = k.section(QLatin1Char('/'), 0, 0);
-            if (Host *h = hostByKey(hostKey); h && !h->connected())
-                nextOrder << k;
-        }
-        m_tabOrder = nextOrder;
-        if (m_shown)
-            m_current = int(m_sessions.indexOf(m_shown.data()));
-        emit sessionsChanged();
-        emit currentChanged();
-        m_saveLater.start();
-
-        // Keep per-host order in crewd aligned with the relative order here.
-        int local = 0;
-        for (Session *s : std::as_const(m_sessions)) {
-            if (s == session)
-                break;
-            if (s->host() == session->host())
-                ++local;
-        }
-        const QList<Session *> own = session->host()->sessions();
-        if (own.value(local) != session)
-            session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
-        return;
+    // Free-form ordering across all computers in both sidebar and tab bar modes;
+    // updates immediately without waiting on a crewd roundtrip.
+    m_sessions.move(from, to);
+    QStringList nextOrder;
+    QSet<QString> liveKeys;
+    for (Session *s : std::as_const(m_sessions)) {
+        const QString k = sessionOrderKey(s);
+        nextOrder << k;
+        liveKeys.insert(k);
     }
-    // Vertical sidebar: as far as the first or last of its own computer's agents.
+    for (const QString &k : std::as_const(m_tabOrder)) {
+        if (liveKeys.contains(k))
+            continue;
+        const QString hostKey = k.section(QLatin1Char('/'), 0, 0);
+        if (Host *h = hostByKey(hostKey); h && !h->connected())
+            nextOrder << k;
+    }
+    m_tabOrder = nextOrder;
+    if (m_shown)
+        m_current = int(m_sessions.indexOf(m_shown.data()));
+    emit sessionsChanged();
+    emit currentChanged();
+    m_saveLater.start();
+
+    // Keep per-host order in crewd aligned with the relative order here.
+    int local = 0;
+    for (Session *s : std::as_const(m_sessions)) {
+        if (s == session)
+            break;
+        if (s->host() == session->host())
+            ++local;
+    }
     const QList<Session *> own = session->host()->sessions();
-    const int first = int(m_sessions.indexOf(own.first()));
-    const int local = qBound(0, to - first, int(own.size()) - 1);
-    if (own.value(local) == session)
-        return;
-    session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
+    if (own.value(local) != session)
+        session->host()->send({{"t", "move"}, {"id", session->id()}, {"to", local}});
 }
 
 void Backend::copy(const QString &text) {

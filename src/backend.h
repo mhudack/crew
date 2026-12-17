@@ -282,8 +282,8 @@ private:
     QSet<Host *> m_fleetWatchers;
     QHash<QString, QCborMap> m_fleetTracked;
     QList<Session *> m_sessions;
-    // Free-form cross-computer tab order ("<hostKey>/<sessionId>") used in
-    // horizontal tab mode, persisted in window.json.
+    // Free-form cross-computer session order ("<hostKey>/<sessionId>"),
+    // shared by the vertical sidebar and horizontal tab bar, persisted in window.json.
     QStringList m_tabOrder;
     int m_current = -1;
     QPointer<Session> m_shown;

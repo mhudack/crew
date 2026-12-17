@@ -1615,10 +1615,9 @@ private slots:
         remote->setVisible(true);
         remote->attach(10, 40);
         QTRY_VERIFY(screen(remote).contains("over there"));
-        // Moving can't take it to another computer's agents.
+        // Moving works freely across computers and survives disconnect/reconnect.
         rig.backend->move(1, 0);
-        QTest::qWait(200);
-        QCOMPARE(rig.backend->session(1), remote);
+        QCOMPARE(rig.backend->session(0), remote);
 
         // The link drops; the agent carries on, and the window finds it again.
         QFile pidFile(far.path() + "/ssh.pid");
@@ -1629,7 +1628,7 @@ private slots:
         QCOMPARE(rig.backend->sessions().size(), 2);
         QTRY_VERIFY_WITH_TIMEOUT(devbox->connected(), 10000);
         QVERIFY(remote->reachable());
-        QCOMPARE(rig.backend->session(1), remote);
+        QCOMPARE(rig.backend->session(0), remote);
         for (const char c : QByteArray("still here\r"))
             remote->character(uint32_t(c), VTERM_MOD_NONE);
         QTRY_COMPARE(screen(remote).count("still here"), 2);
@@ -1767,17 +1766,16 @@ private slots:
             return target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint();
         };
 
-        // It keeps its place in the list, under this computer: a row as an
-        // agent has, with a red dot and why underneath.
+        // The sidebar isn't grouped by machine, so connected computers don't get
+        // section headers; an unreachable computer with no agents still appears
+        // at the bottom with a red dot and why underneath.
         QTRY_COMPARE(bare->status(), QString("offline"));
         QVERIFY(!bare->error().isEmpty());
-        QQuickItem *local = nullptr, *header = nullptr;
-        QTRY_VERIFY((local = item(window->contentItem(), "hostHeader:local")) && local->isVisible());
+        QQuickItem *header = nullptr;
         QTRY_VERIFY((header = item(window->contentItem(), "hostHeader:bare")) && header->isVisible());
-        QVERIFY(header->mapToScene({0, 0}).y() > local->mapToScene({0, 0}).y());
+        QVERIFY(!item(window->contentItem(), "hostHeader:local"));
         auto *mark = item(window->contentItem(), "hostRow:bare");
         QTRY_VERIFY(mark && mark->isVisible());
-        QVERIFY(!item(window->contentItem(), "hostRow:local")->isVisible());
         QTRY_COMPARE(item(window->contentItem(), "hostDot:bare")->property("phase").toString(), QString("unreachable"));
 
         // Hovering says why.
@@ -4594,22 +4592,19 @@ JSON
             return out;
         };
 
-        // Vertical mode groups by host: local-a, local-b, far-1, far-2.
+        // Initial order before any drag: local-a, local-b, far-1, far-2.
         QCOMPARE(names(), QStringList({"local-a", "local-b", "far-1", "far-2"}));
 
-        // Switch to horizontal mode and move far-2 to index 0, and far-1 between local-a and local-b.
-        backend.setTabLayout("horizontal");
+        // Vertical sidebar allows moving any agent across computers directly.
         backend.move(3, 0);
         QCOMPARE(names(), QStringList({"far-2", "local-a", "local-b", "far-1"}));
         backend.move(3, 2);
         QCOMPARE(names(), QStringList({"far-2", "local-a", "far-1", "local-b"}));
 
-        // Switching to vertical re-groups by host (preserving per-host relative order).
-        backend.setTabLayout("vertical");
-        QTRY_COMPARE(names(), QStringList({"local-a", "local-b", "far-2", "far-1"}));
-
-        // Switching back to horizontal restores the exact interleaved order.
+        // Switching between horizontal tabs and vertical sidebar preserves the exact interleaved order.
         backend.setTabLayout("horizontal");
+        QCOMPARE(names(), QStringList({"far-2", "local-a", "far-1", "local-b"}));
+        backend.setTabLayout("vertical");
         QCOMPARE(names(), QStringList({"far-2", "local-a", "far-1", "local-b"}));
 
         // Restart Backend: tabOrder reloads from window.json even as remote reconnects.
@@ -4617,7 +4612,7 @@ JSON
         const QString localSock = rig.socket();
         rig.backend.reset();
         Backend reopened(stateDir, localSock);
-        QCOMPARE(reopened.tabLayout(), QString("horizontal"));
+        QCOMPARE(reopened.tabLayout(), QString("vertical"));
         QTRY_COMPARE(reopened.sessions().size(), 4);
         QStringList reopenedNames;
         for (int i = 0; i < reopened.sessions().size(); ++i)

@@ -18,9 +18,18 @@ Rectangle {
     // The row being dragged and where it would land, or -1.
     property int dragFrom: -1
     property int dragTo: -1
-    // Agents are grouped under their computer's name once there's more than
-    // one computer.
-    readonly property bool grouped: backend.hosts.length > 1
+    // Show each agent's machine as a row badge once there's more than one computer.
+    readonly property bool multiHost: backend.hosts.length > 1
+
+    // Disconnected or connecting computers with no agents yet stay visible in
+    // the footer so the user can open HostPage to retry, install crewd, or remove.
+    readonly property var offlineHosts: {
+        const out = []
+        for (const host of backend.hosts)
+            if (!host.connected && host.sessionCount === 0)
+                out.push(host)
+        return out
+    }
 
     function search() {
         win.sidebarVisible = true
@@ -35,21 +44,6 @@ Rectangle {
         renaming = index
     }
 
-    // The computers with no agents listed that come before `key` in the
-    // list, after the last one with agents; all those at the end for "".
-    function emptyHostsBefore(key) {
-        let empty = []
-        for (const host of backend.hosts) {
-            if (host.key === key)
-                return empty
-            if (host.sessionCount > 0)
-                empty = []
-            else
-                empty.push(host)
-        }
-        return key.length ? [] : empty
-    }
-
     function matches(session) {
         if (waitingOnly && session.phase !== "blocked")
             return false
@@ -60,6 +54,8 @@ Rectangle {
             || session.directory.toLowerCase().indexOf(needle) >= 0
             || session.title.toLowerCase().indexOf(needle) >= 0
             || session.agentName.toLowerCase().indexOf(needle) >= 0
+            || (!!session.host && session.host.name.toLowerCase().indexOf(needle) >= 0)
+            || session.hostKey.toLowerCase().indexOf(needle) >= 0
     }
 
     // The first agent the filter leaves, for Enter in the field.
@@ -196,9 +192,7 @@ Rectangle {
             ScrollBar.vertical: ScrollBar {}
 
             // Where the dragged row would land, from the height of its middle
-            // in the list's content: the row under it, or the nearest past a
-            // computer's name, or the first or last; and never among another
-            // computer's agents, as it can't move there.
+            // in the list's content: any slot across all computers.
             function landing(middle, from) {
                 let index = indexAt(width / 2, middle)
                 for (let d = 8; index < 0 && d <= 40; d += 8) {
@@ -208,52 +202,15 @@ Rectangle {
                 }
                 if (index < 0)
                     index = middle < 0 ? 0 : backend.sessions.length - 1
-                const sessions = backend.sessions
-                const key = sessions[from].hostKey
-                let first = from, last = from
-                while (first > 0 && sessions[first - 1].hostKey === key)
-                    --first
-                while (last < sessions.length - 1 && sessions[last + 1].hostKey === key)
-                    ++last
-                return Math.max(first, Math.min(last, index))
+                return Math.max(0, Math.min(backend.sessions.length - 1, index))
             }
 
-            section.property: "hostKey"
-            section.criteria: ViewSection.FullString
-            // Each computer's name above its agents, and before it any
-            // computers that list none, so every computer keeps its place:
-            // one that can't be reached says so there.
-            section.delegate: Column {
-                id: header
-                required property string section
-                readonly property var host: backend.hosts.length >= 0 ? backend.host(section) : null
-                // Not by `visible`: the list sets that on its sections itself.
-                readonly property bool shown: sidebar.grouped && !!host
-                    && (!sidebar.waitingOnly || backend.sessions.some(s => s.hostKey === section && sidebar.matches(s)))
-                width: list.width
-                height: shown ? implicitHeight : 0
-
-                Repeater {
-                    model: !header.shown || sidebar.waitingOnly || sidebar.filter.length ? [] : sidebar.emptyHostsBefore(header.section)
-                    delegate: HostHeader {
-                        required property var modelData
-                        width: header.width
-                        host: modelData
-                    }
-                }
-                HostHeader {
-                    width: header.width
-                    visible: header.shown
-                    host: header.host
-                }
-            }
-
-            // The computers after the last that lists agents.
+            // Computers that aren't connected and list no agents yet.
             footer: Column {
                 width: list.width
-                visible: sidebar.grouped && !sidebar.waitingOnly && !sidebar.filter.length
+                visible: !sidebar.waitingOnly && !sidebar.filter.length && sidebar.offlineHosts.length > 0
                 Repeater {
-                    model: sidebar.emptyHostsBefore("")
+                    model: sidebar.offlineHosts
                     delegate: HostHeader {
                         required property var modelData
                         width: list.width
@@ -478,14 +435,40 @@ Rectangle {
                         elide: Text.ElideRight
                     }
 
-                    // Tier 3: Consistent metadata footer — folder (middle-elided) + CLI + auto.
+                    // Tier 3: Consistent metadata footer — host badge (when multi-host) + folder + CLI + auto.
                     RowLayout {
                         width: parent.width
                         spacing: 5
 
+                        Rectangle {
+                            objectName: "sessionHostBadge:" + entry.index
+                            visible: sidebar.multiHost && !!entry.session.host
+                            Layout.leftMargin: 14
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.maximumWidth: 96
+                            implicitWidth: Math.min(hostBadgeText.implicitWidth + 8, 96)
+                            implicitHeight: 14
+                            radius: 3
+                            color: Qt.alpha(win.ink, 0.08)
+                            Text {
+                                id: hostBadgeText
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: 4
+                                anchors.rightMargin: 4
+                                textFormat: Text.PlainText
+                                text: entry.session.host ? entry.session.host.name : ""
+                                color: win.dim
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                            }
+                        }
+
                         Text {
                             Layout.fillWidth: true
-                            leftPadding: 14
+                            leftPadding: sidebar.multiHost && !!entry.session.host ? 0 : 14
                             textFormat: Text.PlainText
                             text: entry.session.displayDirectory
                             color: win.faint
@@ -525,7 +508,7 @@ Rectangle {
                     id: drag
                     target: null
                     xAxis.enabled: false
-                    enabled: !entry.editing
+                    enabled: !entry.editing && !sidebar.filter.length && !sidebar.waitingOnly
                     cursorShape: Qt.ClosedHandCursor
                     // The list would scroll rather than let go of the row.
                     grabPermissions: PointerHandler.CanTakeOverFromAnything

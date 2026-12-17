@@ -127,14 +127,14 @@ Rectangle {
                 title: named ? qsTr("Move %1 up").arg(name) : qsTr("Move up"),
                 words: "move up left reorder order",
                 keys: index === backend.current ? "Ctrl+Shift+PgUp" : "",
-                enabled: index > 0 && (win.horizontalTabs || backend.sessions[index - 1].hostKey === session.hostKey),
+                enabled: index > 0,
                 run: () => backend.move(index, index - 1)
             },
             {
                 title: named ? qsTr("Move %1 down").arg(name) : qsTr("Move down"),
                 words: "move down right reorder order",
                 keys: index === backend.current ? "Ctrl+Shift+PgDown" : "",
-                enabled: !last && (win.horizontalTabs || backend.sessions[index + 1].hostKey === session.hostKey),
+                enabled: !last,
                 run: () => backend.move(index, index + 1)
             },
             {
