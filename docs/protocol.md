@@ -385,8 +385,8 @@ the stream. `approve_action` and `approve_message` are never exposed via MCP.
 
 When `welcome.supervisor` is `true`, the primary computer's `crewd` runs the
 Supervisor as a headless CLI agent (`claude`, `codex`, or `agy`) using the
-user's installed CLI and sign-in, restricted to Crew's fleet tools via
-`crewd --mcp` (no arbitrary host shell or filesystem tools).
+user's installed CLI, sign-in, native tools, and MCP servers, with Crew's
+fleet tools added via `crewd --mcp`.
 
 ```
 client → crewd: {t: "supervisor_config", primary: true, agent: "claude", model: ""}

@@ -13,8 +13,9 @@ namespace crewd {
 
 // Headless CLI Supervisor runner on the primary crewd.
 // Drives Claude Code (`claude`), Antigravity (`agy`), or Codex (`codex`)
-// without a terminal, restricted to Crew's fleet tools via `crewd --mcp`,
-// reading user turns from the shared stream and streaming replies/actions back.
+// without a terminal, with full native CLI tools plus Crew's fleet tools via
+// `crewd --mcp`, reading user turns from the shared stream and streaming
+// replies/actions back.
 class SupervisorAgent {
 public:
     struct Config {
@@ -93,6 +94,7 @@ private:
     void emitReplyUpdate(const std::string &text, const std::string &status);
     void emitAction(const std::string &summary);
     void finishActiveTurn(const std::string &finalText, const std::string &status);
+    bool retryWithoutResumeIfMissing(const std::string &errorText);
 
     std::string m_stateDirectory;
     std::string m_stateFile;
@@ -119,6 +121,7 @@ private:
     int m_activeReplyRank = 0;
     int m_activeActionSeq = 0;
     bool m_activeReplyPosted = false;
+    bool m_retriedWithoutResume = false;
 
     pid_t m_pid = -1;
     int m_stdinFd = -1;

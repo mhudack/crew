@@ -679,5 +679,161 @@ final class CrewdTests: XCTestCase {
         XCTAssertEqual(r4["ok"].bool, true)
         XCTAssertEqual(r4["to"]["id"].string, agentId)
     }
+
+    func testSupervisorRunsUnconstrainedToolsAcrossClis() throws {
+        guard let crewd = ProcessInfo.processInfo.environment["CREWD"], !crewd.isEmpty else {
+            throw XCTSkip("Set CREWD to a crewd binary to test against it.")
+        }
+
+        let binDir = folder.appendingPathComponent("fake-bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let logDir = folder.appendingPathComponent("logs")
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+
+        func writeExe(_ name: String, _ body: String) throws {
+            let url = binDir.appendingPathComponent(name)
+            try Data(body.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        let claudeLog = logDir.appendingPathComponent("claude.log").path
+        try writeExe("claude", """
+        #!/bin/sh
+        {
+          printf 'PWD=%s\\n' "$(pwd)"
+          for a in "$@"; do printf 'ARG=%s\\n' "$a"; done
+        } > '\(claudeLog)'
+        while IFS= read -r line; do
+          printf '{"type":"assistant","session_id":"cl-1","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","name":"Read","input":{"file_path":"/tmp/supervisor_agent.cpp"}}]}}\\n'
+          printf '{"type":"result","session_id":"cl-1","result":"Claude unconstrained ok."}\\n'
+        done
+        """)
+
+        let codexLog = logDir.appendingPathComponent("codex.log").path
+        try writeExe("codex", """
+        #!/bin/sh
+        {
+          printf 'PWD=%s\\n' "$(pwd)"
+          for a in "$@"; do printf 'ARG=%s\\n' "$a"; done
+        } > '\(codexLog)'
+        printf '{"type":"thread.started","thread_id":"cx-1"}\\n'
+        printf '{"type":"item.started","item":{"type":"command_execution","command":"ls -la"}}\\n'
+        printf '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Codex unconstrained ok."}}\\n'
+        printf '{"type":"turn.completed"}\\n'
+        """)
+
+        let agyLog = logDir.appendingPathComponent("agy.log").path
+        try writeExe("agy", """
+        #!/bin/sh
+        {
+          printf 'PWD=%s\\n' "$(pwd)"
+          for a in "$@"; do printf 'ARG=%s\\n' "$a"; done
+        } > '\(agyLog)'
+        while IFS= read -r line; do
+          printf '{"type":"assistant","session_id":"ag-1","message":{"content":[{"type":"tool_use","name":"run_command","input":{"CommandLine":"pwd"}}]}}\\n'
+          printf '{"type":"result","session_id":"ag-1","result":"Agy unconstrained ok."}\\n'
+        done
+        """)
+
+        var supEnv = environment
+        supEnv["PATH"] = binDir.path + ":" + (supEnv["PATH"] ?? "/usr/bin:/bin")
+        supEnv["CREW_SOCKET"] = folder.appendingPathComponent("sup.sock").path
+        supEnv["CREW_STATE"] = folder.appendingPathComponent("sup-state").path
+        let supQueue = DispatchQueue(label: "crewkit-sup-test")
+        let supConn = Connection(queue: supQueue) { ProcessTransport(executable: crewd, environment: supEnv) }
+        defer {
+            supQueue.sync { supConn.shutdown() }
+            Thread.sleep(forTimeInterval: 0.2)
+            supQueue.sync { supConn.disconnect() }
+        }
+
+        var entries: [JSON] = []
+        var lastStatus: JSON?
+        supQueue.sync {
+            supConn.onStream = { batch, reset, _ in
+                if reset { entries = batch } else { entries.append(contentsOf: batch) }
+            }
+            supConn.onSupervisorStatus = { st in lastStatus = st }
+            supConn.connect()
+        }
+
+        func waitSup(_ what: String, until cond: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if supQueue.sync(execute: cond) { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTFail("Timed out waiting for \(what)")
+        }
+
+        waitSup("welcome") { supConn.isConnected }
+
+        // 1. Claude: unconstrained built-in tools + user MCPs + HOME cwd + native tool summaries.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "claude", model: "") }
+        waitSup("claude idle") { lastStatus?["active"].bool == true && lastStatus?["agent"].string == "claude" }
+        supQueue.sync {
+            supConn.postToStream([["key": "u/cl1", "kind": "you", "text": "check git", "at": 1]])
+        }
+        waitSup("claude reply") {
+            entries.contains { $0["key"].string == "r/u/cl1" && $0["status"].string == "done" }
+        }
+        let claudeLines = try String(contentsOfFile: claudeLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(claudeLines.contains("PWD=\(folder.path)"), "Expected HOME cwd, got \(claudeLines)")
+        XCTAssertTrue(claudeLines.contains("ARG=--mcp-config"))
+        XCTAssertTrue(claudeLines.contains("ARG=--permission-mode"))
+        XCTAssertTrue(claudeLines.contains("ARG=bypassPermissions"))
+        XCTAssertTrue(claudeLines.contains("ARG=--allow-dangerously-skip-permissions"))
+        XCTAssertTrue(claudeLines.contains("ARG=--append-system-prompt"))
+        XCTAssertFalse(claudeLines.contains("ARG=--tools"))
+        XCTAssertFalse(claudeLines.contains("ARG=--strict-mcp-config"))
+        XCTAssertFalse(claudeLines.contains("ARG=--effort"))
+        XCTAssertFalse(claudeLines.contains("ARG=--system-prompt"))
+        let claudeActions = supQueue.sync {
+            entries.filter { $0["kind"].string == "action" && $0["replyTo"].string == "u/cl1" }
+                .compactMap { $0["text"].string }
+        }
+        XCTAssertEqual(claudeActions, ["Ran git status", "Read supervisor_agent.cpp"])
+
+        // 2. Codex: bypasses sandbox/approvals instead of read-only sandbox + native command summaries.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "codex", model: "") }
+        waitSup("codex idle") { lastStatus?["agent"].string == "codex" && lastStatus?["state"].string == "idle" }
+        supQueue.sync {
+            supConn.postToStream([["key": "u/cx1", "kind": "you", "text": "list dir", "at": 2]])
+        }
+        waitSup("codex reply") {
+            entries.contains { $0["key"].string == "r/u/cx1" && $0["status"].string == "done" }
+        }
+        let codexLines = try String(contentsOfFile: codexLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(codexLines.contains("PWD=\(folder.path)"))
+        XCTAssertTrue(codexLines.contains("ARG=--dangerously-bypass-approvals-and-sandbox"))
+        XCTAssertFalse(codexLines.contains("ARG=--sandbox"))
+        XCTAssertFalse(codexLines.contains("ARG=read-only"))
+        XCTAssertFalse(codexLines.contains { $0.contains("model_reasoning_effort") })
+        let codexActions = supQueue.sync {
+            entries.filter { $0["kind"].string == "action" && $0["replyTo"].string == "u/cx1" }
+                .compactMap { $0["text"].string }
+        }
+        XCTAssertEqual(codexActions, ["Ran ls -la"])
+
+        // 3. Agy: keeps --dangerously-skip-permissions and drops --disable-slash-commands.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "agy", model: "") }
+        waitSup("agy idle") { lastStatus?["agent"].string == "agy" && lastStatus?["state"].string == "idle" }
+        supQueue.sync {
+            supConn.postToStream([["key": "u/ag1", "kind": "you", "text": "check pwd", "at": 3]])
+        }
+        waitSup("agy reply") {
+            entries.contains { $0["key"].string == "r/u/ag1" && $0["status"].string == "done" }
+        }
+        let agyLines = try String(contentsOfFile: agyLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(agyLines.contains("PWD=\(folder.path)"))
+        XCTAssertTrue(agyLines.contains("ARG=--dangerously-skip-permissions"))
+        XCTAssertTrue(agyLines.contains("ARG=--settings"))
+        XCTAssertFalse(agyLines.contains("ARG=--disable-slash-commands"))
+        let agyActions = supQueue.sync {
+            entries.filter { $0["kind"].string == "action" && $0["replyTo"].string == "u/ag1" }
+                .compactMap { $0["text"].string }
+        }
+        XCTAssertEqual(agyActions, ["Ran pwd"])
+    }
 }
 #endif

@@ -967,7 +967,7 @@ Rectangle {
 
                                     RowLabels {
                                         title: qsTr("Agent CLI")
-                                        subtitle: qsTr("Uses your installed CLI & sign-in, restricted to Crew fleet tools")
+                                        subtitle: qsTr("Uses your installed CLI, tools & sign-in, plus Crew fleet tools")
                                     }
                                     SegmentedBar {
                                         SegmentItem {

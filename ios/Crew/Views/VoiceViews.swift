@@ -856,7 +856,7 @@ struct VoiceSettingsView: View {
                     case "offline":
                         Text("\(voice.stream.computerName) isn't connected.")
                     default:
-                        Text("Runs headlessly on \(voice.stream.computerName) using your installed CLI and sign-in, restricted to Crew's fleet tools.")
+                        Text("Runs headlessly on \(voice.stream.computerName) using your installed CLI, tools, and sign-in, plus Crew's fleet tools.")
                     }
                 }
 
