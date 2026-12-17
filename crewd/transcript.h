@@ -61,7 +61,7 @@ private:
     void parseClaude(const Value &obj, Value::List *out);
     void parseCodex(const Value &obj, Value::List *out);
     void parseAgy(const Value &obj, Value::List *out);
-    void emit(Value item, Value::List *out);
+    void appendItem(Value item, Value::List *out);
 
     Config m_config;
     std::string m_source;

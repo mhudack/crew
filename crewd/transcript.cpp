@@ -552,7 +552,7 @@ Value::List TranscriptStream::parseText(const std::string &agent, const std::str
     return Value::List(stream.m_items.begin(), stream.m_items.end());
 }
 
-void TranscriptStream::emit(Value item, Value::List *out) {
+void TranscriptStream::appendItem(Value item, Value::List *out) {
     if (!item.contains("id") || item["id"].toString().empty())
         item.insert("id", m_source + "-" + std::to_string(++m_seq));
     else
@@ -596,7 +596,7 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
             const std::string text = cleanClaudeUserText(content.toString());
             if (!text.empty()) {
                 m_lastUserText = text;
-                emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
             }
             return;
         }
@@ -622,13 +622,13 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
                                              {"call_id", callId},
                                              {"is_error", isErr},
                                              {"text", truncateUtf8(trimmed(resultText), kMaxTextBytes)}});
-                    emit(std::move(item), out);
+                    appendItem(std::move(item), out);
                 }
             }
             const std::string clean = cleanClaudeUserText(userText);
             if (!clean.empty()) {
                 m_lastUserText = clean;
-                emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(clean, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(clean, kMaxTextBytes)}}), out);
             }
         }
         return;
@@ -638,7 +638,7 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
     if (content.isString()) {
         const std::string text = trimmed(content.toString());
         if (!text.empty())
-            emit(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            appendItem(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         return;
     }
     if (!content.isArray())
@@ -650,11 +650,11 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
         if (bt == "thinking") {
             const std::string think = trimmed(b["thinking"].toString());
             if (!think.empty())
-                emit(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(think, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(think, kMaxTextBytes)}}), out);
         } else if (bt == "text") {
             const std::string text = trimmed(b["text"].toString());
             if (!text.empty())
-                emit(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         } else if (bt == "tool_use") {
             const std::string tool = b["name"].toString();
             const std::string callId = b["id"].toString();
@@ -669,7 +669,7 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
                                      {"summary", summary},
                                      {"files", Value::strings(files)},
                                      {"input", inputPreview}});
-            emit(std::move(item), out);
+            appendItem(std::move(item), out);
         }
     }
 }
@@ -697,29 +697,29 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
                 text = trimmed(text);
                 if (!text.empty() && text != m_lastUserText) {
                     m_lastUserText = text;
-                    emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                    appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
                 }
             }
         } else if (pt == "user_message") {
             const std::string text = trimmed(payload["message"].toString());
             if (!text.empty() && text != m_lastUserText) {
                 m_lastUserText = text;
-                emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
             }
         } else if (pt == "agent_reasoning") {
             const std::string text = trimmed(payload["text"].toString());
             if (!text.empty())
-                emit(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         } else if (pt == "turn_aborted") {
             const std::string reason = payload["reason"].toString();
-            emit(Value::map({{"kind", "status"},
+            appendItem(Value::map({{"kind", "status"},
                              {"ts", ts},
                              {"text", reason.empty() ? "Interrupted" : ("Turn aborted: " + reason)}}),
                  out);
         } else if (pt == "task_complete" && payload["error"].isMap()) {
             const std::string err = trimmed(payload["error"]["message"].toString());
             if (!err.empty())
-                emit(Value::map({{"kind", "status"}, {"ts", ts}, {"is_error", true},
+                appendItem(Value::map({{"kind", "status"}, {"ts", ts}, {"is_error", true},
                                  {"text", truncateUtf8(err, 512)}}),
                      out);
         }
@@ -745,7 +745,7 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
             }
             text = trimmed(text);
             if (!text.empty())
-                emit(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         } else if (role == "user") {
             std::string text;
             for (const Value &c : payload["content"].list()) {
@@ -761,7 +761,7 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
             text = trimmed(text);
             if (!isCodexBoilerplateUserText(text) && text != m_lastUserText) {
                 m_lastUserText = text;
-                emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
             }
         }
     } else if (pt == "reasoning") {
@@ -775,7 +775,7 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
         }
         text = trimmed(text);
         if (!text.empty())
-            emit(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            appendItem(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
     } else if (pt == "function_call" || pt == "custom_tool_call") {
         const std::string tool = payload["name"].toString();
         const std::string callId = payload["call_id"].toString();
@@ -795,7 +795,7 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
         std::string summary, inputPreview;
         std::vector<std::string> files;
         summarizeTool(tool, parsedArgs, rawInput, &summary, &files, &inputPreview);
-        emit(Value::map({{"kind", "tool_call"},
+        appendItem(Value::map({{"kind", "tool_call"},
                          {"ts", ts},
                          {"call_id", callId},
                          {"tool", tool},
@@ -823,7 +823,7 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
         const bool isErr = startsWith(clean, "Error:")
             || (clean.find("Process exited with code ") != std::string::npos
                 && clean.find("Process exited with code 0") == std::string::npos);
-        emit(Value::map({{"kind", "tool_result"},
+        appendItem(Value::map({{"kind", "tool_result"},
                          {"ts", ts},
                          {"call_id", callId},
                          {"is_error", isErr},
@@ -842,7 +842,7 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
         if (!text.empty()) {
             m_pendingAgyTools.clear();
             m_lastUserText = text;
-            emit(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         }
         return;
     }
@@ -850,11 +850,11 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
     if (type == "PLANNER_RESPONSE") {
         const std::string think = trimmed(obj["thinking"].toString());
         if (!think.empty())
-            emit(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(think, kMaxTextBytes)}}), out);
+            appendItem(Value::map({{"kind", "thinking"}, {"ts", ts}, {"text", truncateUtf8(think, kMaxTextBytes)}}), out);
 
         const std::string text = trimmed(obj["content"].toString());
         if (!text.empty())
-            emit(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            appendItem(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
 
         const Value &calls = obj["tool_calls"];
         if (calls.isArray()) {
@@ -870,7 +870,7 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
                 m_pendingAgyTools.emplace_back(callId, tool);
                 if (m_pendingAgyTools.size() > 64)
                     m_pendingAgyTools.pop_front();
-                emit(Value::map({{"kind", "tool_call"},
+                appendItem(Value::map({{"kind", "tool_call"},
                                  {"ts", ts},
                                  {"call_id", callId},
                                  {"tool", tool},
@@ -904,12 +904,12 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
                                  {"tool", tool},
                                  {"is_error", isErr},
                                  {"text", truncateUtf8(output, kMaxTextBytes)}});
-        emit(std::move(item), out);
+        appendItem(std::move(item), out);
         return;
     }
 
     if (type == "CHECKPOINT") {
-        emit(Value::map({{"kind", "status"}, {"ts", ts}, {"text", "Context compacted"}}), out);
+        appendItem(Value::map({{"kind", "status"}, {"ts", ts}, {"text", "Context compacted"}}), out);
     }
 }
 
