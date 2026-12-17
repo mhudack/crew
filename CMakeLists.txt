@@ -172,6 +172,10 @@ endif()
 # The tests load the real Main.qml, so they carry the resources too, and run
 # the real crewd for what goes through --stdio.
 enable_testing()
+add_executable(agy_delivery_test tests/agy_delivery.cpp)
+target_link_libraries(agy_delivery_test PRIVATE crewd_core)
+add_test(NAME agy_delivery COMMAND agy_delivery_test)
+
 add_executable(crew_tests tests/crew_tests.cpp src/resources.qrc)
 target_link_libraries(crew_tests PRIVATE crew_core Qt6::Test)
 add_crewd_bundle(crew_tests)

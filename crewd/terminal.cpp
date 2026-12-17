@@ -395,8 +395,26 @@ void Terminal::writeRaw(const std::string &bytes) {
 }
 
 bool Terminal::readyForMessage() const {
-    return running() && !m_possibleDraft && m_activity != "working" && m_activity != "blocked" && !busy() &&
-           !m_observer.pending() && m_pending.empty();
+    if (!running() || m_activity == "working" || m_activity == "blocked" || busy() ||
+        m_observer.pending() || !m_pending.empty())
+        return false;
+    if (!m_possibleDraft)
+        return true;
+
+    // Backspace, Escape and navigation can leave the draft flag set forever.
+    // Let agy echo the last key before trusting its empty, single-line editor.
+    // Match the whole frame above the status footer, never a '>' in history.
+    if (m_agent != "agy" || (m_activity != "idle" && m_activity != "done") ||
+        m_rows < 4 || std::chrono::steady_clock::now() - m_lastInput < echoWindow)
+        return false;
+    const int footer = scrollbackLines() + m_rows - 1;
+    const auto row = [&](int line) { return text(line, 0, line, m_cols - 1); };
+    if (row(footer - 2) != ">")
+        return false;
+    std::string rule;
+    for (int col = 0; col < m_cols; ++col)
+        rule += "─";
+    return row(footer - 3) == rule && row(footer - 1) == rule;
 }
 
 bool Terminal::sendMessage(const std::string &text) {
