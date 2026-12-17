@@ -4,7 +4,9 @@ import SwiftUI
 /// Home: every agent on every computer, the ones waiting for you first.
 struct AgentsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(ConfigModel.self) private var config
     @Environment(SyncModel.self) private var sync
+    @Environment(VoiceModel.self) private var voice
     @State private var showingComputers = false
     @State private var showingNewAgent = false
     @State private var renaming: AppModel.Entry?
@@ -69,6 +71,21 @@ struct AgentsView: View {
 
     private var list: some View {
         List {
+            Section {
+                NavigationLink(value: AppRoute.supervisor) {
+                    SupervisorHomeRow()
+                }
+                .contextMenu {
+                    Button(voice.voiceOn ? "Turn voice off" : "Turn voice on",
+                           systemImage: voice.voiceOn ? "waveform.slash" : "waveform") {
+                        voice.toggle()
+                    }
+                    Button("Supervisor settings", systemImage: "gearshape") {
+                        voice.openSettings()
+                    }
+                }
+            }
+
             let waiting = model.waiting
             if !waiting.isEmpty {
                 Section("Waiting for you") {
@@ -107,7 +124,7 @@ struct AgentsView: View {
     }
 
     private func row(_ entry: AppModel.Entry, showComputer: Bool) -> some View {
-        NavigationLink(value: entry.id) {
+        NavigationLink(value: AppRoute.agent(entry.id)) {
             AgentRow(entry: entry, showComputer: showComputer)
         }
         .swipeActions(edge: .trailing) {
@@ -159,5 +176,93 @@ struct AgentRow: View {
         }
         let detail = agent.title.isEmpty ? entry.host.displayPath(agent.directory) : agent.title
         return showComputer ? "\(entry.host.name) · \(detail)" : detail
+    }
+}
+
+private struct SupervisorHomeRow: View {
+    @Environment(VoiceModel.self) private var voice
+    @Environment(ConfigModel.self) private var config
+
+    private var openDecisions: Int {
+        voice.stream.entries.filter { $0["kind"] == "decision" && $0["state"] == "open" }.count
+    }
+
+    private var isThinking: Bool {
+        voice.stream.supervisorState == "thinking" || voice.state == .thinking || voice.state == .connecting
+    }
+
+    private var dotStatus: Agent.Status {
+        if case .error = voice.state { return .failed }
+        if !voice.stream.supervisorError.isEmpty { return .failed }
+        if isThinking || voice.voiceOn { return .busy }
+        if openDecisions > 0 { return .attention }
+        return voice.stream.place == .connected ? .running : .notStarted
+    }
+
+    private var subtitle: String {
+        if case .error(let reason) = voice.state, !reason.isEmpty { return reason }
+        if !voice.stream.supervisorError.isEmpty { return voice.stream.supervisorError }
+        if isThinking { return "Thinking…" }
+        if voice.voiceOn {
+            return voice.muted ? "Voice muted" : voice.state.label
+        }
+        if openDecisions > 0 {
+            return openDecisions == 1 ? "1 decision waiting for you" : "\(openDecisions) decisions waiting for you"
+        }
+        if let last = voice.transcript.last(where: { $0.role == .supervisor || $0.role == .you }) {
+            let clean = last.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                return last.role == .you ? "You: \(clean)" : clean
+            }
+        }
+        return "Ask what everyone is doing or dispatch work"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.crewAccent.opacity(voice.voiceOn || isThinking ? 0.18 : 0.11))
+                    .frame(width: 32, height: 32)
+                Image(systemName: voice.voiceOn ? "waveform" : "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.crewAccent)
+                    .symbolEffect(.variableColor.iterative, isActive: voice.voiceOn && !voice.muted)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                StatusDot(status: dotStatus)
+                    .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 1.5))
+                    .offset(x: 2, y: 2)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Supervisor")
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    if openDecisions > 0 {
+                        Text("\(openDecisions)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(.orange, in: Capsule())
+                    }
+                }
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(openDecisions > 0 ? .orange : .secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 0)
+
+            Text(voice.voiceOn ? "voice" : config.supervisorAgent)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 2)
     }
 }

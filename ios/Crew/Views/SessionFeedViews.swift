@@ -36,6 +36,7 @@ struct SessionFeedContainer: View {
     let onSwitchToTerminal: () -> Void
 
     @State private var pinnedToBottom = true
+    @State private var scrollToBottomNonce = 0
     @State private var checkTerminal = false
     @FocusState private var composerFocused: Bool
 
@@ -62,7 +63,11 @@ struct SessionFeedContainer: View {
                 host: host,
                 id: id,
                 agent: agent,
-                focused: $composerFocused
+                focused: $composerFocused,
+                onSend: {
+                    pinnedToBottom = true
+                    scrollToBottomNonce &+= 1
+                }
             )
         }
         .background(mode == .turns ? Color(.systemGroupedBackground) : Color(.systemBackground))
@@ -129,69 +134,40 @@ struct SessionFeedContainer: View {
                 systemImage: mode.systemImage
             )
         } else {
-            ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: mode == .turns ? 14 : 16) {
-                            ForEach(turns) { turn in
-                                if mode == .chat {
-                                    ChatTurnView(turn: turn)
-                                } else {
-                                    CodexTurnCard(turn: turn, agentPhase: agent?.phase ?? .idle)
-                                }
-                            }
-                            if let agent, agent.phase == .working, turns.last?.isActive != true {
-                                WorkingPulseRow(label: "Working…")
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("transcript-bottom")
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 8).onChanged { value in
-                            if value.translation.height > 12 {
-                                pinnedToBottom = false
-                            }
-                        }
-                    )
-                    .onAppear {
-                        pinnedToBottom = true
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
-                    .onChange(of: transcript.items.count) { _, _ in
-                        if pinnedToBottom {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onChange(of: mode) { _, _ in
-                        pinnedToBottom = true
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
-
-                    if !pinnedToBottom {
-                        Button {
-                            pinnedToBottom = true
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.footnote.weight(.semibold))
-                                .padding(10)
-                                .background(.regularMaterial, in: Circle())
-                                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
-                        }
-                        .padding(.trailing, 14)
-                        .padding(.bottom, 12)
-                        .accessibilityLabel("Jump to bottom")
+            let lastItem = transcript.items.last
+            let lastTurn = turns.last
+            let scrollTrigger = SessionScrollTrigger(
+                itemCount: transcript.items.count,
+                lastSeq: lastItem?.seq ?? -1,
+                lastTextLength: lastItem?.text.count ?? 0,
+                turnCount: turns.count,
+                lastStepCount: lastTurn?.steps.count ?? 0,
+                lastReplyLength: lastTurn?.finalResponse?.count ?? 0,
+                isWorking: agent?.phase == .working,
+                needsYou: agent?.needsYou ?? false,
+                mode: mode,
+                composerFocused: composerFocused
+            )
+            AutoScrollFeed(
+                pinnedToBottom: $pinnedToBottom,
+                trigger: scrollTrigger,
+                forceScrollNonce: scrollToBottomNonce,
+                spacing: mode == .turns ? 14 : 16
+            ) {
+                ForEach(turns) { turn in
+                    if mode == .chat {
+                        ChatTurnView(turn: turn)
+                    } else {
+                        CodexTurnCard(turn: turn, agentPhase: agent?.phase ?? .idle)
                     }
                 }
+                if let agent, agent.phase == .working, turns.last?.isActive != true {
+                    WorkingPulseRow(label: "Working…")
+                }
+            }
+            .onChange(of: mode) { _, _ in
+                pinnedToBottom = true
+                scrollToBottomNonce &+= 1
             }
         }
     }
@@ -744,6 +720,7 @@ private struct SessionComposer: View {
     let id: String
     let agent: Agent?
     var focused: FocusState<Bool>.Binding
+    let onSend: () -> Void
 
     var body: some View {
         let draft = Binding(
@@ -769,6 +746,7 @@ private struct SessionComposer: View {
                     host.startIfNeeded(id)
                     host.say(id, message)
                     host.drafts[id] = nil
+                    onSend()
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 30))
@@ -795,5 +773,227 @@ private struct SessionComposer: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+// MARK: - Auto-Following Bottom Scroll Container (shared by Chat, Turns, and Supervisor)
+
+private struct SessionScrollTrigger: Equatable {
+    let itemCount: Int
+    let lastSeq: Int
+    let lastTextLength: Int
+    let turnCount: Int
+    let lastStepCount: Int
+    let lastReplyLength: Int
+    let isWorking: Bool
+    let needsYou: Bool
+    let mode: SessionDisplayMode
+    let composerFocused: Bool
+}
+
+private struct ScrollPinMetrics: Equatable {
+    let distanceFromBottom: Int
+    let contentHeight: Int
+    let containerHeight: Int
+}
+
+private struct BottomMaxYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct ContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Scroll container that opens anchored at the bottom, follows incoming
+/// messages and streaming height growth while pinned, stops fighting when the
+/// user scrolls up, and automatically re-pins when they scroll back down.
+struct AutoScrollFeed<Trigger: Equatable, Content: View>: View {
+    @Binding var pinnedToBottom: Bool
+    let trigger: Trigger
+    let forceScrollNonce: Int
+    var spacing: CGFloat = 14
+    var horizontalPadding: CGFloat = 14
+    var verticalPadding: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+
+    @State private var userScrolling = false
+    @State private var scrollTask: Task<Void, Never>?
+
+    private let bottomID = "auto-scroll-feed-bottom"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: spacing) {
+                            content()
+                            Color.clear
+                                .frame(height: 1)
+                                .id(bottomID)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: BottomMaxYKey.self,
+                                            value: geo.frame(in: .named("auto-scroll-feed")).maxY
+                                        )
+                                    }
+                                )
+                        }
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, verticalPadding)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: ContentHeightKey.self,
+                                    value: geo.size.height
+                                )
+                            }
+                        )
+                    }
+                    .coordinateSpace(name: "auto-scroll-feed")
+                    .defaultScrollAnchor(.bottom)
+                    .scrollDismissesKeyboard(.interactively)
+                    .modifier(
+                        BottomPinObserver(
+                            viewportHeight: viewport.size.height,
+                            pinnedToBottom: $pinnedToBottom,
+                            userScrolling: $userScrolling,
+                            onNeedPinFollow: {
+                                scheduleScroll(proxy, animated: false)
+                            }
+                        )
+                    )
+                    .onAppear {
+                        pinnedToBottom = true
+                        scheduleScroll(proxy, animated: false)
+                    }
+                    .onDisappear {
+                        scrollTask?.cancel()
+                    }
+                    .onChange(of: trigger) { _, _ in
+                        if pinnedToBottom && !userScrolling {
+                            scheduleScroll(proxy, animated: false)
+                        }
+                    }
+                    .onChange(of: forceScrollNonce) { _, _ in
+                        pinnedToBottom = true
+                        userScrolling = false
+                        scheduleScroll(proxy, animated: true)
+                    }
+                }
+
+                if !pinnedToBottom {
+                    Button {
+                        pinnedToBottom = true
+                        userScrolling = false
+                        scheduleScroll(proxy, animated: true)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.footnote.weight(.semibold))
+                            .padding(10)
+                            .background(.regularMaterial, in: Circle())
+                            .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+                    .accessibilityLabel("Jump to bottom")
+                }
+            }
+        }
+    }
+
+    private func scheduleScroll(_ proxy: ScrollViewProxy, animated: Bool) {
+        scrollTask?.cancel()
+        scrollTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            if animated {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(bottomID, anchor: .bottom)
+            }
+        }
+    }
+}
+
+private struct BottomPinObserver: ViewModifier {
+    let viewportHeight: CGFloat
+    @Binding var pinnedToBottom: Bool
+    @Binding var userScrolling: Bool
+    let onNeedPinFollow: () -> Void
+
+    @State private var lastContentHeight: Int = 0
+    @State private var lastDistanceFromBottom: Int = 0
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
+                    userScrolling = active
+                    if !active {
+                        if lastDistanceFromBottom <= 48 {
+                            pinnedToBottom = true
+                        } else if lastDistanceFromBottom > 80 {
+                            pinnedToBottom = false
+                        }
+                    }
+                }
+                .onScrollGeometryChange(for: ScrollPinMetrics.self) { geo in
+                    let distance = max(0, geo.contentSize.height - geo.visibleRect.maxY)
+                    return ScrollPinMetrics(
+                        distanceFromBottom: Int(distance.rounded()),
+                        contentHeight: Int(geo.contentSize.height.rounded()),
+                        containerHeight: Int(geo.containerSize.height.rounded())
+                    )
+                } action: { oldValue, newValue in
+                    lastDistanceFromBottom = newValue.distanceFromBottom
+                    let contentChanged = newValue.contentHeight != oldValue.contentHeight
+                    let containerShrank = newValue.containerHeight < oldValue.containerHeight
+                    if userScrolling {
+                        if newValue.distanceFromBottom > 80 {
+                            pinnedToBottom = false
+                        } else if newValue.distanceFromBottom <= 48 {
+                            pinnedToBottom = true
+                        }
+                    } else if pinnedToBottom && (contentChanged || containerShrank) && newValue.distanceFromBottom > 4 {
+                        onNeedPinFollow()
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { _ in userScrolling = true }
+                        .onEnded { _ in userScrolling = false }
+                )
+                .onPreferenceChange(BottomMaxYKey.self) { bottomMaxY in
+                    let distance = Int(max(0, bottomMaxY - viewportHeight).rounded())
+                    lastDistanceFromBottom = distance
+                    if userScrolling {
+                        if distance > 80 {
+                            pinnedToBottom = false
+                        } else if distance <= 48 {
+                            pinnedToBottom = true
+                        }
+                    } else if distance <= 48 {
+                        pinnedToBottom = true
+                    }
+                }
+                .onPreferenceChange(ContentHeightKey.self) { height in
+                    let rounded = Int(height.rounded())
+                    let grew = rounded != lastContentHeight
+                    lastContentHeight = rounded
+                    if grew && pinnedToBottom && !userScrolling {
+                        onNeedPinFollow()
+                    }
+                }
+        }
     }
 }

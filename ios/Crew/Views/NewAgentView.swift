@@ -121,7 +121,7 @@ struct NewAgentView: View {
             case .success(let id):
                 lastComputer = host.computer.id
                 dismiss()
-                model.path.append(AgentRef(computer: host.computer.id, agent: id))
+                model.path.append(.agent(AgentRef(computer: host.computer.id, agent: id)))
             case .failure(let problem):
                 error = problem.message
             }

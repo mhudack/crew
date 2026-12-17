@@ -28,12 +28,21 @@ struct CrewApp: App {
         WindowGroup {
             NavigationStack(path: $model.path) {
                 AgentsView()
-                    .navigationDestination(for: AgentRef.self) { ref in
-                        AgentView(ref: ref)
+                    .navigationDestination(for: AppRoute.self) { route in
+                        switch route {
+                        case .supervisor:
+                            SupervisorChatView(isSheet: false)
+                        case .agent(let ref):
+                            AgentView(ref: ref)
+                        }
                     }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { VoiceBar() }
-            .sheet(isPresented: $voice.showingTranscript) { TranscriptView() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !model.isViewingSupervisor {
+                    VoiceBar()
+                }
+            }
+            .sheet(isPresented: $voice.showingTranscript) { SupervisorChatView(isSheet: true) }
             .sheet(isPresented: $voice.showingSettings) { VoiceSettingsSheet() }
             .environment(model)
             .environment(config)

@@ -13,13 +13,16 @@ final class AppModel {
     /// The phone's ssh key; nil, with `keyError`, if the keychain refused.
     private(set) var key: PhoneKey?
     private(set) var keyError: String?
-    var path: [AgentRef] = [] {
+    var path: [AppRoute] = [] {
         didSet {
             if path.last != oldValue.last {
                 onFocusChanged?()
             }
         }
     }
+
+    var focusedAgent: AgentRef? { path.last?.agentRef }
+    var isViewingSupervisor: Bool { path.last == .supervisor }
     /// Some computer's state or agents changed (for the voice supervisor).
     @ObservationIgnored var onAgentsChanged: (() -> Void)?
     /// An agent's rendered terminal output changed (qualified id).
@@ -111,7 +114,7 @@ final class AppModel {
         computers.removeAll { $0.id == id }
         onAgentsChanged?()
         publishFleetDiff()
-        path.removeAll { $0.computer == id }
+        path.removeAll { $0.agentRef?.computer == id }
         ComputerStore.save(computers)
         sync?.enqueueMutation { list in
             list.filter { $0.id != id }
@@ -273,7 +276,7 @@ final class AppModel {
             question = agent.kind == "permission" ? "permission to go on"
                 : agent.kind == "auth" ? "signing in" : "an answer"
         }
-        let focused = path.last == AgentRef(computer: host.computer.id, agent: agent.id)
+        let focused = focusedAgent == AgentRef(computer: host.computer.id, agent: agent.id)
         var obj: [String: JSON] = [
             "id": .string(agent.id),
             "host": .string(host.computer.id),
@@ -650,7 +653,7 @@ final class AppModel {
             reply(["ok": true, "id": .string(target.id), "name": .string(newName),
                    "host": .string(crewdId), "computer": .string(host.name)])
         case "focus":
-            path = [AgentRef(computer: host.computer.id, agent: target.id)]
+            path = [.agent(AgentRef(computer: host.computer.id, agent: target.id))]
             reply(["ok": true, "id": .string(target.id), "name": .string(target.name),
                    "host": .string(crewdId), "computer": .string(host.name)])
         default:

@@ -378,7 +378,7 @@ final class AppAgents: VoiceAgentSource {
 
     var focusedAgent: String? {
         MainActor.assumeIsolated {
-            guard let ref = app?.path.last else { return nil }
+            guard let ref = app?.focusedAgent else { return nil }
             return "\(ref.computer)/\(ref.agent)"
         }
     }
@@ -436,7 +436,7 @@ final class AppAgents: VoiceAgentSource {
         guard let found = find(id) else { return }
         let (host, agent) = found
         MainActor.assumeIsolated {
-            app?.path = [AgentRef(computer: host.computer.id, agent: agent)]
+            app?.path = [.agent(AgentRef(computer: host.computer.id, agent: agent))]
         }
     }
 
@@ -445,7 +445,7 @@ final class AppAgents: VoiceAgentSource {
         let (host, agent) = found
         MainActor.assumeIsolated {
             host.close(agent)
-            if app?.path.last?.agent == agent { app?.path = [] }
+            if app?.focusedAgent?.agent == agent { app?.path = [] }
         }
     }
 

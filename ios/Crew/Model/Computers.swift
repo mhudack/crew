@@ -39,3 +39,14 @@ struct AgentRef: Hashable {
     var computer: String
     var agent: String
 }
+
+/// Top-level navigation destinations pushed from the Home screen.
+enum AppRoute: Hashable {
+    case supervisor
+    case agent(AgentRef)
+
+    var agentRef: AgentRef? {
+        if case .agent(let ref) = self { return ref }
+        return nil
+    }
+}

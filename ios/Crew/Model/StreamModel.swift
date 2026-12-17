@@ -254,7 +254,7 @@ final class StreamModel {
 
     func show(_ item: JSON) {
         guard let host = host(crewd: item["host"].string ?? "") else { return }
-        app.path = [AgentRef(computer: host.computer.id, agent: item["session"].string ?? "")]
+        app.path = [.agent(AgentRef(computer: host.computer.id, agent: item["session"].string ?? ""))]
     }
 
     // MARK: Agent Events & Decisions from Phone
