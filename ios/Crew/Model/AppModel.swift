@@ -10,6 +10,8 @@ import Observation
 final class AppModel {
     private(set) var computers: [Computer] = []
     private(set) var hosts: [String: HostModel] = [:]
+    /// User-defined flat ordering of sessions across all hosts (`"<computerId>/<agentId>"`).
+    private(set) var sessionOrder: [String] = []
     /// The phone's ssh key; nil, with `keyError`, if the keychain refused.
     private(set) var key: PhoneKey?
     private(set) var keyError: String?
@@ -50,6 +52,7 @@ final class AppModel {
             keyError = String(describing: error)
         }
         computers = ComputerStore.load()
+        sessionOrder = UserDefaults.standard.stringArray(forKey: Self.sessionOrderKey) ?? []
         for computer in computers { makeHost(computer) }
     }
 
@@ -120,6 +123,7 @@ final class AppModel {
         onAgentsChanged?()
         publishFleetDiff()
         path.removeAll { $0.agentRef?.computer == id }
+        pruneSessionOrder(removedComputers: [id])
         ComputerStore.save(computers)
         sync?.enqueueMutation { list in
             list.filter { $0.id != id }
@@ -195,6 +199,7 @@ final class AppModel {
             path.removeAll { route in
                 route.agentRef.map { removedIDs.contains($0.computer) } ?? false
             }
+            pruneSessionOrder(removedComputers: removedIDs)
         }
 
         let changed = next != computers || !removedIDs.isEmpty
@@ -276,6 +281,8 @@ final class AppModel {
         let agent: Agent
         let id: AgentRef
 
+        var orderKey: String { "\(id.computer)/\(id.agent)" }
+
         @MainActor init(host: HostModel, agent: Agent) {
             self.host = host
             self.agent = agent
@@ -283,11 +290,64 @@ final class AppModel {
         }
     }
 
+    private static let sessionOrderKey = "sessionOrder"
+
+    /// All sessions across all hosts in the user's flat custom order.
+    var orderedEntries: [Entry] {
+        let all = orderedHosts.flatMap { host in
+            host.agents.map { Entry(host: host, agent: $0) }
+        }
+        guard !sessionOrder.isEmpty else { return all }
+        var rank: [String: Int] = [:]
+        for (index, key) in sessionOrder.enumerated() where rank[key] == nil {
+            rank[key] = index
+        }
+        return all.enumerated()
+            .sorted { lhs, rhs in
+                let lRank = rank[lhs.element.orderKey]
+                let rRank = rank[rhs.element.orderKey]
+                switch (lRank, rRank) {
+                case (let a?, let b?): return a < b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return lhs.offset < rhs.offset
+                }
+            }
+            .map(\.element)
+    }
+
+    /// Reorders the flat session list and persists it locally, while preserving
+    /// remembered positions for sessions on hosts that are currently offline.
+    func moveSessions(from source: IndexSet, to destination: Int) {
+        var visibleKeys = orderedEntries.map(\.orderKey)
+        visibleKeys.move(fromOffsets: source, toOffset: destination)
+        let visibleSet = Set(visibleKeys)
+        let offlineComputerIDs = Set(
+            orderedHosts
+                .filter { $0.state != .connected && $0.agents.isEmpty }
+                .map(\.computer.id)
+        )
+        let preservedOffline = sessionOrder.filter { key in
+            guard !visibleSet.contains(key), let slash = key.firstIndex(of: "/") else { return false }
+            let compID = String(key[..<slash])
+            return offlineComputerIDs.contains(compID)
+        }
+        sessionOrder = visibleKeys + preservedOffline
+        UserDefaults.standard.set(sessionOrder, forKey: Self.sessionOrderKey)
+    }
+
+    private func pruneSessionOrder(removedComputers: Set<String>) {
+        guard !removedComputers.isEmpty, !sessionOrder.isEmpty else { return }
+        sessionOrder.removeAll { key in
+            guard let slash = key.firstIndex(of: "/") else { return false }
+            return removedComputers.contains(String(key[..<slash]))
+        }
+        UserDefaults.standard.set(sessionOrder, forKey: Self.sessionOrderKey)
+    }
+
     /// Agents that want you, on every computer.
     var waiting: [Entry] {
-        orderedHosts.flatMap { host in
-            host.agents.filter { $0.attention || $0.needsYou }.map { Entry(host: host, agent: $0) }
-        }
+        orderedEntries.filter { $0.agent.attention || $0.agent.needsYou }
     }
 
     var connectedHosts: [HostModel] { orderedHosts.filter { $0.state == .connected } }

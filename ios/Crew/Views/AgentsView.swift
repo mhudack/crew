@@ -1,7 +1,8 @@
 import CrewKit
 import SwiftUI
 
-/// Home: every agent on every computer, the ones waiting for you first.
+/// Home: Supervisor at the top, followed by a flat, user-ordered list of every
+/// session across all computers.
 struct AgentsView: View {
     @Environment(AppModel.self) private var model
     @Environment(ConfigModel.self) private var config
@@ -26,6 +27,11 @@ struct AgentsView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Button { showingComputers = true } label: { Image(systemName: "server.rack") }
                     .accessibilityLabel("Computers")
+            }
+            if model.orderedEntries.count > 1 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    EditButton()
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showingNewAgent = true } label: { Image(systemName: "plus") }
@@ -67,11 +73,16 @@ struct AgentsView: View {
     }
 
     private var list: some View {
-        List {
+        let entries = model.orderedEntries
+        let hostNotices = model.orderedHosts.filter { $0.problem != nil || ($0.state == .connecting && $0.agents.isEmpty) }
+
+        return List {
             Section {
                 NavigationLink(value: AppRoute.supervisor) {
                     SupervisorHomeRow()
                 }
+                .deleteDisabled(true)
+                .moveDisabled(true)
                 .contextMenu {
                     let supervisorVoiceOn = voice.isVoiceActive(for: .supervisor)
                     Button(supervisorVoiceOn ? "Turn voice off" : "Turn voice on",
@@ -84,34 +95,48 @@ struct AgentsView: View {
                 }
             }
 
-            let waiting = model.waiting
-            if !waiting.isEmpty {
-                Section("Waiting for you") {
-                    ForEach(waiting) { entry in
-                        row(entry, showComputer: true)
+            Section {
+                if entries.isEmpty {
+                    if hostNotices.isEmpty {
+                        Text("No sessions yet. Tap + to start one.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(entries) { entry in
+                        row(entry)
+                    }
+                    .onMove { source, destination in
+                        model.moveSessions(from: source, to: destination)
                     }
                 }
             }
-            ForEach(model.orderedHosts, id: \.computer.id) { host in
-                Section {
-                    if let problem = host.problem {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(problem).font(.callout).foregroundStyle(.secondary)
-                            Button("Try again") { host.connect() }
-                                .buttonStyle(.bordered)
+
+            if !hostNotices.isEmpty {
+                Section("Computers") {
+                    ForEach(hostNotices, id: \.computer.id) { host in
+                        if let problem = host.problem {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(host.name).font(.subheadline.weight(.medium))
+                                    Text(problem).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Button("Try again") { host.connect() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                            .padding(.vertical, 2)
+                        } else {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.mini)
+                                Text("Connecting to \(host.name)…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .padding(.vertical, 4)
-                    } else if host.state == .connected && host.agents.isEmpty {
-                        Text("No agents on \(host.name).").foregroundStyle(.secondary)
                     }
-                    ForEach(host.agents) { agent in
-                        row(AppModel.Entry(host: host, agent: agent), showComputer: false)
-                    }
-                } header: {
-                    HStack(spacing: 6) {
-                        Text(host.name)
-                        if host.state == .connecting { ProgressView().controlSize(.mini) }
-                    }
+                    .deleteDisabled(true)
+                    .moveDisabled(true)
                 }
             }
         }
@@ -121,10 +146,11 @@ struct AgentsView: View {
         }
     }
 
-    private func row(_ entry: AppModel.Entry, showComputer: Bool) -> some View {
+    private func row(_ entry: AppModel.Entry) -> some View {
         NavigationLink(value: AppRoute.agent(entry.id)) {
-            AgentRow(entry: entry, showComputer: showComputer)
+            AgentRow(entry: entry)
         }
+        .deleteDisabled(true)
         .swipeActions(edge: .trailing) {
             Button("Close", role: .destructive) { closing = entry }
             Button("Restart") { entry.host.restart(entry.agent.id) }
@@ -144,14 +170,13 @@ struct AgentsView: View {
 struct AgentRow: View {
     @Environment(VoiceModel.self) private var voice
     var entry: AppModel.Entry
-    var showComputer: Bool
 
     var body: some View {
         let agent = entry.agent
         let voiceActive = voice.isVoiceActive(for: .agent(entry.id))
         HStack(spacing: 12) {
             StatusDot(status: agent.status)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(agent.name).font(.body.weight(.medium)).lineLimit(1)
                     if voiceActive {
@@ -166,22 +191,35 @@ struct AgentRow: View {
                             .accessibilityLabel("Runs without permission prompts")
                     }
                 }
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
-                    .lineLimit(showComputer && agent.needsYou ? 3 : 1)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(agent.needsYou ? .orange : .secondary)
+                    .lineLimit(agent.needsYou ? 2 : 1)
             }
-            Spacer(minLength: 0)
-            Text(agent.agentName).font(.caption).foregroundStyle(.tertiary)
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(entry.host.name)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color(.secondarySystemFill), in: Capsule())
+                Text(agent.agentName)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
+        .padding(.vertical, 1)
     }
 
     private var subtitle: String {
         let agent = entry.agent
         if !agent.error.isEmpty { return agent.error }
         if agent.needsYou && !agent.message.isEmpty {
-            return showComputer ? "\(entry.host.name) · \(agent.message)" : agent.message
+            return agent.message
         }
-        let detail = agent.title.isEmpty ? entry.host.displayPath(agent.directory) : agent.title
-        return showComputer ? "\(entry.host.name) · \(detail)" : detail
+        return agent.title.isEmpty ? entry.host.displayPath(agent.directory) : agent.title
     }
 }
 
