@@ -376,6 +376,8 @@ void Daemon::readFrom(Client *client) {
             drop(client);
             return;
         }
+        client->lastReceivedMs = nowMs();
+        client->unresponsive = false;
         handle(client, message);
     }
     client->in.erase(0, pos);
@@ -422,50 +424,66 @@ void Daemon::drop(Client *client) {
     if (client->viewing)
         client->viewing->removeViewer();
     client->viewing = nullptr;
+    std::vector<int64_t> retryConfig;
     for (auto it = m_pendingConfig.begin(); it != m_pendingConfig.end();) {
         if (it->second.requester == client) {
             it = m_pendingConfig.erase(it);
         } else if (it->second.handler == client) {
-            Client *requester = it->second.requester;
-            const Value reqId = it->second.requestId;
-            it = m_pendingConfig.erase(it);
-            if (requester && !requester->gone)
-                send(requester, Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
-                                            {"error", "Crew client disconnected"}}));
+            it->second.handler = nullptr;
+            it->second.timeout.reset();
+            retryConfig.push_back(it->first);
+            ++it;
         } else {
             ++it;
         }
     }
+    std::vector<int64_t> retrySends;
     for (auto it = m_pendingSends.begin(); it != m_pendingSends.end();) {
-        auto current = it++;
-        if (current->second.requester == client)
-            m_pendingSends.erase(current);
-        else if (current->second.handler == client)
-            finishSend(current->first, Value::map({{"ok", false},
-                {"error", "Crew closed before it answered. The message may not have been sent."}}));
+        if (it->second.requester == client) {
+            it = m_pendingSends.erase(it);
+        } else if (it->second.handler == client) {
+            it->second.handler = nullptr;
+            it->second.timeout.reset();
+            retrySends.push_back(it->first);
+            ++it;
+        } else {
+            ++it;
+        }
     }
+    std::vector<int64_t> retryActions;
     for (auto it = m_pendingActionRelays.begin(); it != m_pendingActionRelays.end();) {
-        auto current = it++;
-        if (current->second.requester == client)
-            m_pendingActionRelays.erase(current);
-        else if (current->second.handler == client)
-            finishFleetAction(current->first, Value::map({{"ok", false},
-                {"error", "Crew client disconnected before the action completed."}}));
+        if (it->second.requester == client) {
+            it = m_pendingActionRelays.erase(it);
+        } else if (it->second.handler == client) {
+            it->second.handler = nullptr;
+            it->second.timeout.reset();
+            retryActions.push_back(it->first);
+            ++it;
+        } else {
+            ++it;
+        }
     }
+    std::vector<int64_t> retryFleet;
     for (auto it = m_pendingFleet.begin(); it != m_pendingFleet.end();) {
         if (it->second.requester == client) {
             it = m_pendingFleet.erase(it);
         } else if (it->second.handler == client) {
-            Client *requester = it->second.requester;
-            const Value reqId = it->second.requestId;
-            it = m_pendingFleet.erase(it);
-            if (requester && !requester->gone)
-                send(requester, Value::map({{"t", "fleet_res"}, {"r", reqId}, {"ok", true},
-                                            {"scope", "local"}, {"agents", localFleetAgents()}}));
+            it->second.handler = nullptr;
+            it->second.timeout.reset();
+            retryFleet.push_back(it->first);
+            ++it;
         } else {
             ++it;
         }
     }
+    for (int64_t id : retryConfig)
+        dispatchConfigRelay(id);
+    for (int64_t id : retrySends)
+        dispatchSendRelay(id);
+    for (int64_t id : retryActions)
+        dispatchActionRelay(id);
+    for (int64_t id : retryFleet)
+        dispatchFleetRelay(id);
     bool fleetStateChanged = false;
     bool providerDropped = false;
     if (m_fleetProvider == client) {
@@ -667,7 +685,7 @@ void Daemon::handle(Client *client, const Value &message) {
     if (type == "config_res") {
         const int64_t relayId = message["r"].toInt();
         auto it = m_pendingConfig.find(relayId);
-        if (it == m_pendingConfig.end())
+        if (it == m_pendingConfig.end() || it->second.handler != client)
             return;
         Client *requester = it->second.requester;
         const Value reqId = it->second.requestId;
@@ -685,7 +703,7 @@ void Daemon::handle(Client *client, const Value &message) {
         return;
     }
     if (type == "fleet_res") {
-        handleFleetResponse(message);
+        handleFleetResponse(client, message);
         return;
     }
     if (type == "agent_send_res") {
@@ -1053,38 +1071,108 @@ Terminal *Daemon::create(const std::string &agent, const std::string &directory,
     return terminal;
 }
 
-void Daemon::handleConfigRequest(Client *client, const Value &message) {
-    Client *handler = nullptr;
+Daemon::Client *Daemon::pickRelayClient(bool Client::*capability, const std::set<Client *> *exclude,
+                                        Client *preferred) const {
+    constexpr size_t kBacklogThreshold = 65536;
+    const auto eligible = [&](Client *c) -> bool {
+        if (!c || c->gone || !c->greeted || !(c->*capability) || c->unresponsive)
+            return false;
+        if (exclude && exclude->count(c))
+            return false;
+        return true;
+    };
+    if (eligible(preferred) && preferred->out.size() <= kBacklogThreshold)
+        return preferred;
+
+    Client *bestHealthy = nullptr;
+    Client *bestBackedUp = nullptr;
     for (const auto &candidate : m_clients) {
-        if (!candidate->gone && candidate->greeted && candidate->handlesConfig) {
-            handler = candidate.get();
-            break;
+        Client *c = candidate.get();
+        if (!eligible(c))
+            continue;
+        if (c->out.size() <= kBacklogThreshold) {
+            if (!bestHealthy || c->lastReceivedMs >= bestHealthy->lastReceivedMs)
+                bestHealthy = c;
+        } else {
+            if (!bestBackedUp || c->lastReceivedMs >= bestBackedUp->lastReceivedMs)
+                bestBackedUp = c;
         }
     }
-    if (!handler) {
+    return bestHealthy ? bestHealthy : bestBackedUp;
+}
+
+void Daemon::markClientUnresponsive(Client *client) {
+    if (!client || client->gone)
+        return;
+    client->unresponsive = true;
+    if (m_fleetProvider == client) {
+        m_fleetProvider = nullptr;
+        m_hasFleetCache = false;
+        m_fleetCache.clear();
+        syncFleetWatch(true);
+    }
+}
+
+bool Daemon::isLocalComputerSpec(const std::string &computer) const {
+    const std::string spec = lowercase(trimmed(computer));
+    return spec.empty() || spec == lowercase(hostName()) || spec == lowercase(m_id) || spec == "local";
+}
+
+void Daemon::handleConfigRequest(Client *client, const Value &message) {
+    if (!pickRelayClient(&Client::handlesConfig)) {
         send(client, handleLocalConfig(message));
         return;
     }
     const int64_t relayId = ++m_nextRelay;
-    auto timer = std::make_unique<Timer>();
-    timer->setSingleShot(true);
-    timer->setInterval(5000);
-    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
-        if (alive.expired())
-            return;
-        auto it = m_pendingConfig.find(relayId);
-        if (it == m_pendingConfig.end())
-            return;
+    PendingRelay pending;
+    pending.requester = client;
+    pending.requestId = message["r"];
+    pending.payload = message;
+    m_pendingConfig.emplace(relayId, std::move(pending));
+    dispatchConfigRelay(relayId);
+}
+
+void Daemon::dispatchConfigRelay(int64_t relayId) {
+    auto it = m_pendingConfig.find(relayId);
+    if (it == m_pendingConfig.end())
+        return;
+    Client *handler = pickRelayClient(&Client::handlesConfig, &it->second.tried);
+    if (!handler) {
         Client *requester = it->second.requester;
         const Value reqId = it->second.requestId;
+        const bool triedAny = !it->second.tried.empty();
+        const Value original = it->second.payload;
         m_pendingConfig.erase(it);
-        if (requester && !requester->gone)
-            send(requester, Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
-                                        {"error", "timed out waiting for Crew client"}}));
+        if (requester && !requester->gone) {
+            if (triedAny)
+                send(requester, Value::map({{"t", "config_res"}, {"r", reqId}, {"ok", false},
+                                            {"error", "timed out waiting for Crew client"}}));
+            else
+                send(requester, handleLocalConfig(original));
+        }
+        return;
+    }
+    it->second.tried.insert(handler);
+    it->second.handler = handler;
+    const bool hasMore = pickRelayClient(&Client::handlesConfig, &it->second.tried) != nullptr;
+    auto timer = std::make_unique<Timer>();
+    timer->setSingleShot(true);
+    timer->setInterval(hasMore ? 2500 : 5000);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId, handler] {
+        if (alive.expired())
+            return;
+        auto cur = m_pendingConfig.find(relayId);
+        if (cur == m_pendingConfig.end() || cur->second.handler != handler)
+            return;
+        cur->second.handler = nullptr;
+        cur->second.timeout.reset();
+        markClientUnresponsive(handler);
+        dispatchConfigRelay(relayId);
     });
     timer->start();
-    m_pendingConfig.emplace(relayId, PendingRelay{client, message["r"], handler, std::move(timer)});
+    it->second.timeout = std::move(timer);
 
+    const Value &message = it->second.payload;
     Value forwarded = Value::map({{"t", "config_req"}, {"r", relayId}, {"action", message["action"]}});
     if (message.contains("target"))
         forwarded.insert("target", message["target"]);
@@ -1342,14 +1430,7 @@ Value Daemon::localComputers() const {
 }
 
 void Daemon::handleFleetList(Client *client, const Value &message) {
-    Client *handler = nullptr;
-    for (const auto &candidate : m_clients) {
-        if (!candidate->gone && candidate->greeted && candidate->handlesFleet) {
-            handler = candidate.get();
-            break;
-        }
-    }
-    if (!handler) {
+    if (!pickRelayClient(&Client::handlesFleet)) {
         send(client, Value::map({{"t", "fleet_res"},
                                  {"r", message["r"]},
                                  {"ok", true},
@@ -1360,15 +1441,19 @@ void Daemon::handleFleetList(Client *client, const Value &message) {
         return;
     }
     const int64_t relayId = ++m_nextRelay;
-    auto timer = std::make_unique<Timer>();
-    timer->setSingleShot(true);
-    timer->setInterval(5000);
-    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
-        if (alive.expired())
-            return;
-        auto it = m_pendingFleet.find(relayId);
-        if (it == m_pendingFleet.end())
-            return;
+    PendingRelay pending;
+    pending.requester = client;
+    pending.requestId = message["r"];
+    m_pendingFleet.emplace(relayId, std::move(pending));
+    dispatchFleetRelay(relayId);
+}
+
+void Daemon::dispatchFleetRelay(int64_t relayId) {
+    auto it = m_pendingFleet.find(relayId);
+    if (it == m_pendingFleet.end())
+        return;
+    Client *handler = pickRelayClient(&Client::handlesFleet, &it->second.tried);
+    if (!handler) {
         Client *requester = it->second.requester;
         const Value reqId = it->second.requestId;
         m_pendingFleet.erase(it);
@@ -1380,16 +1465,34 @@ void Daemon::handleFleetList(Client *client, const Value &message) {
                                         {"agents", localFleetAgents()},
                                         {"computers", localComputers()},
                                         {"pending_decisions", pendingDecisions()}}));
+        return;
+    }
+    it->second.tried.insert(handler);
+    it->second.handler = handler;
+    const bool hasMore = pickRelayClient(&Client::handlesFleet, &it->second.tried) != nullptr;
+    auto timer = std::make_unique<Timer>();
+    timer->setSingleShot(true);
+    timer->setInterval(hasMore ? 2500 : 5000);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId, handler] {
+        if (alive.expired())
+            return;
+        auto cur = m_pendingFleet.find(relayId);
+        if (cur == m_pendingFleet.end() || cur->second.handler != handler)
+            return;
+        cur->second.handler = nullptr;
+        cur->second.timeout.reset();
+        markClientUnresponsive(handler);
+        dispatchFleetRelay(relayId);
     });
     timer->start();
-    m_pendingFleet.emplace(relayId, PendingRelay{client, message["r"], handler, std::move(timer)});
+    it->second.timeout = std::move(timer);
     send(handler, Value::map({{"t", "fleet_req"}, {"r", relayId}}));
 }
 
-void Daemon::handleFleetResponse(const Value &message) {
+void Daemon::handleFleetResponse(Client *client, const Value &message) {
     const int64_t relayId = message["r"].toInt();
     auto it = m_pendingFleet.find(relayId);
-    if (it == m_pendingFleet.end())
+    if (it == m_pendingFleet.end() || it->second.handler != client)
         return;
     Client *requester = it->second.requester;
     const Value reqId = it->second.requestId;
@@ -1451,16 +1554,10 @@ void Daemon::syncFleetWatch(bool forceLocalSnapshot) {
         m_localTracked.clear();
         return;
     }
-    if (m_fleetProvider && !m_fleetProvider->gone)
+    if (m_fleetProvider && !m_fleetProvider->gone && !m_fleetProvider->unresponsive)
         return;
 
-    Client *candidate = nullptr;
-    for (const auto &c : m_clients) {
-        if (!c->gone && c->greeted && c->handlesFleet) {
-            candidate = c.get();
-            break;
-        }
-    }
+    Client *candidate = pickRelayClient(&Client::handlesFleet);
     if (candidate) {
         m_fleetProvider = candidate;
         m_hasFleetCache = false;

@@ -577,5 +577,107 @@ final class CrewdTests: XCTestCase {
         XCTAssertEqual(supNotif.from, "Supervisor")
         XCTAssertEqual(supNotif.fromId, "supervisor")
     }
+
+    func testRelayPrefersResponsiveClientFailsOverAndFallsBackLocally() throws {
+        let crewdPath = ProcessInfo.processInfo.environment["CREWD"]!
+        let sockPath = environment["CREW_SOCKET"]!
+
+        // Client 1 connects first (simulating an older desktop connection) and ignores relay requests.
+        var client1Hits = 0
+        var client1ShouldAnswer = false
+        on {
+            connection.onAgentSendRequest = { _, reply in
+                client1Hits += 1
+                if client1ShouldAnswer {
+                    reply(["ok": true, "status": "queued", "to": ["name": "project", "computer": "client1"]])
+                }
+            }
+            connection.connect()
+        }
+        wait("client 1 welcome") { connection.isConnected }
+
+        guard case .success(let agentId)? = create("~/project") else { return XCTFail("create failed") }
+        wait("agent in list") { connection.agent(agentId) != nil }
+
+        // Client 2 connects later (simulating a live iPhone) and answers immediately.
+        let queue2 = DispatchQueue(label: "crewkit-test-client2")
+        let connection2 = Connection(queue: queue2) {
+            ProcessTransport(executable: crewdPath, environment: self.environment)
+        }
+        defer { queue2.sync { connection2.disconnect() } }
+
+        var client2Hits = 0
+        var client2ShouldAnswer = true
+        queue2.sync {
+            connection2.onAgentSendRequest = { _, reply in
+                client2Hits += 1
+                if client2ShouldAnswer {
+                    reply(["ok": true, "status": "queued", "to": ["name": "project", "computer": "client2"]])
+                }
+            }
+            connection2.connect()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if queue2.sync(execute: { connection2.isConnected }) { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertTrue(queue2.sync { connection2.isConnected })
+
+        func mcpSend(_ text: String) throws -> JSON {
+            let mcp = Process()
+            mcp.executableURL = URL(fileURLWithPath: crewdPath)
+            mcp.environment = environment
+            mcp.arguments = ["--mcp", "--socket", sockPath]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            mcp.standardInput = inPipe
+            mcp.standardOutput = outPipe
+            try mcp.run()
+            let callReq: JSON = [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": "send_message", "arguments": ["agent": "project", "text": .string(text)]],
+            ]
+            inPipe.fileHandleForWriting.write(try JSONEncoder().encode(callReq) + Data("\n".utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            mcp.waitUntilExit()
+            XCTAssertEqual(mcp.terminationStatus, 0)
+            let line = (String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resp = try JSON.parse(Data(line.utf8))
+            return try JSON.parse(Data((resp["result"]["content"][0]["text"].string ?? "").utf8))
+        }
+
+        // 1. Most recently active client (client2) is preferred over older silent client1.
+        let r1 = try mcpSend("first task")
+        XCTAssertEqual(r1["ok"].bool, true)
+        XCTAssertEqual(r1["to"]["computer"].string, "client2")
+        XCTAssertEqual(queue2.sync { client2Hits }, 1)
+        XCTAssertEqual(on { client1Hits }, 0)
+
+        // 2. When client2 stops answering and client1 responds, crewd fails over in the same call.
+        queue2.sync { client2ShouldAnswer = false }
+        on { client1ShouldAnswer = true }
+        let r2 = try mcpSend("second task")
+        XCTAssertEqual(r2["ok"].bool, true)
+        XCTAssertEqual(r2["to"]["computer"].string, "client1")
+        XCTAssertEqual(queue2.sync { client2Hits }, 2)
+        XCTAssertEqual(on { client1Hits }, 1)
+
+        // 3. Client2 is now marked unresponsive, so the next request goes straight to client1 with no retry on client2.
+        let r3 = try mcpSend("third task")
+        XCTAssertEqual(r3["ok"].bool, true)
+        XCTAssertEqual(r3["to"]["computer"].string, "client1")
+        XCTAssertEqual(queue2.sync { client2Hits }, 2)
+        XCTAssertEqual(on { client1Hits }, 2)
+
+        // 4. When all clients are unresponsive, a local target still delivers via local fallback.
+        on { client1ShouldAnswer = false }
+        let r4 = try mcpSend("local fallback task")
+        XCTAssertEqual(r4["ok"].bool, true)
+        XCTAssertEqual(r4["to"]["id"].string, agentId)
+    }
 }
 #endif

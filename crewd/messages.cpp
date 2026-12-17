@@ -97,16 +97,10 @@ void Daemon::agentSend(Client *client, const Value &message) {
     const Value from = fromSupervisor
         ? Value::map({{"id", "supervisor"}, {"name", "Supervisor"}, {"computer", hostName()}})
         : Value::map({{"id", sender->id()}, {"name", sender->name()}, {"computer", hostName()}});
+    const std::string computer = trimmed(message["computer"].toString());
 
-    Client *window = nullptr;
-    for (const auto &candidate : m_clients)
-        if (!candidate->gone && candidate->greeted && candidate->handlesMessages) {
-            window = candidate.get();
-            break;
-        }
-    if (!window) {
-        if (!message["computer"].toString().empty() &&
-            lowercase(message["computer"].toString()) != lowercase(hostName())) {
+    if (!pickRelayClient(&Client::handlesMessages)) {
+        if (!isLocalComputerSpec(computer)) {
             reply(failure("Crew isn't open, so only agents on this computer can be reached."));
             return;
         }
@@ -115,18 +109,67 @@ void Daemon::agentSend(Client *client, const Value &message) {
         reply(target ? enqueueMessage(from, target, text) : failure(problem));
         return;
     }
+
     const int64_t id = ++m_nextRelay;
+    PendingRelay pending;
+    pending.requester = client;
+    pending.requestId = request;
+    pending.payload = Value::map({{"from", from},
+                                  {"to", to},
+                                  {"computer", computer},
+                                  {"text", text},
+                                  {"senderId", sender ? sender->id() : std::string()}});
+    m_pendingSends.emplace(id, std::move(pending));
+    dispatchSendRelay(id);
+}
+
+void Daemon::dispatchSendRelay(int64_t id) {
+    const auto it = m_pendingSends.find(id);
+    if (it == m_pendingSends.end())
+        return;
+    Client *window = pickRelayClient(&Client::handlesMessages, &it->second.tried);
+    const Value &payload = it->second.payload;
+    const std::string computer = payload["computer"].toString();
+    if (!window) {
+        const bool triedAny = !it->second.tried.empty();
+        if (isLocalComputerSpec(computer)) {
+            const std::string senderId = payload["senderId"].toString();
+            Terminal *sender = senderId.empty() ? nullptr : byId(senderId);
+            std::string problem;
+            if (Terminal *target = findAgent(payload["to"].toString(), sender, &problem)) {
+                finishSend(id, enqueueMessage(payload["from"], target, payload["text"].toString()));
+                return;
+            }
+            finishSend(id, failure(triedAny ? "Crew didn't answer. The message may not have been sent." : problem));
+            return;
+        }
+        finishSend(id, failure(triedAny ? "Crew didn't answer. The message may not have been sent."
+                                        : "Crew isn't open, so only agents on this computer can be reached."));
+        return;
+    }
+
+    it->second.tried.insert(window);
+    it->second.handler = window;
+    const bool hasMore = pickRelayClient(&Client::handlesMessages, &it->second.tried) != nullptr;
+    const bool canFallbackLocal = isLocalComputerSpec(computer);
     auto timer = std::make_unique<Timer>();
     timer->setSingleShot(true);
-    timer->setInterval(relayMs);
-    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), id] {
-        if (!alive.expired())
-            finishSend(id, failure("Crew didn't answer. The message may not have been sent."));
+    timer->setInterval((hasMore || canFallbackLocal) ? 4000 : relayMs);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), id, window] {
+        if (alive.expired())
+            return;
+        const auto cur = m_pendingSends.find(id);
+        if (cur == m_pendingSends.end() || cur->second.handler != window)
+            return;
+        cur->second.handler = nullptr;
+        cur->second.timeout.reset();
+        markClientUnresponsive(window);
+        dispatchSendRelay(id);
     });
     timer->start();
-    m_pendingSends.emplace(id, PendingRelay{client, request, window, std::move(timer)});
-    send(window, Value::map({{"t", "agent_send_req"}, {"r", id}, {"from", from}, {"to", to},
-                             {"computer", message["computer"].toString()}, {"text", text}}));
+    it->second.timeout = std::move(timer);
+    send(window, Value::map({{"t", "agent_send_req"}, {"r", id}, {"from", payload["from"]},
+                             {"to", payload["to"]}, {"computer", computer}, {"text", payload["text"]}}));
 }
 
 void Daemon::finishSend(int64_t id, const Value &result) {

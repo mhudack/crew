@@ -87,9 +87,7 @@ void Daemon::handleFleetAction(Client *client, const Value &message) {
             return;
         }
         const std::string computer = trimmed(message["computer"].toString());
-        if (!computer.empty()
-            && lowercase(computer) != lowercase(hostName())
-            && lowercase(computer) != lowercase(m_id)) {
+        if (!isLocalComputerSpec(computer)) {
             reply(actionFailure("No Crew client is connected, so only agents on this computer (" + hostName() + ") can be reached."));
             return;
         }
@@ -103,38 +101,66 @@ void Daemon::handleFleetAction(Client *client, const Value &message) {
     }
 
     const int64_t relayId = ++m_nextRelay;
-    auto timer = std::make_unique<Timer>();
-    timer->setSingleShot(true);
-    timer->setInterval(actionRelayMs);
-    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
-        if (!alive.expired())
-            finishFleetAction(relayId, actionFailure("Crew client didn't answer in time."));
-    });
-    timer->start();
-
     PendingActionRelay pending;
     pending.requester = client;
     pending.requestId = requestId;
-    pending.handler = handler;
     pending.originalRequest = message;
-    pending.timeout = std::move(timer);
+    pending.confirmed = false;
     m_pendingActionRelays.emplace(relayId, std::move(pending));
-
-    Value req = message;
-    req.insert("t", "fleet_action_req");
-    req.insert("r", relayId);
-    req.insert("confirmed", false);
-    send(handler, req);
+    dispatchActionRelay(relayId);
 }
 
-Daemon::Client *Daemon::findActionHandler(Client *preferred) const {
-    if (preferred && !preferred->gone && preferred->greeted && preferred->handlesActions)
-        return preferred;
-    for (const auto &candidate : m_clients) {
-        if (!candidate->gone && candidate->greeted && candidate->handlesActions)
-            return candidate.get();
+Daemon::Client *Daemon::findActionHandler(Client *preferred, const std::set<Client *> *exclude) const {
+    return pickRelayClient(&Client::handlesActions, exclude, preferred);
+}
+
+void Daemon::dispatchActionRelay(int64_t relayId, Client *preferred) {
+    const auto it = m_pendingActionRelays.find(relayId);
+    if (it == m_pendingActionRelays.end())
+        return;
+    Client *handler = findActionHandler(preferred, &it->second.tried);
+    const std::string action = trimmed(it->second.originalRequest["action"].toString());
+    const std::string computer = trimmed(it->second.originalRequest["computer"].toString());
+    if (!handler) {
+        if (action != "focus" && isLocalComputerSpec(computer)) {
+            const std::string agentSpec = trimmed(it->second.originalRequest["agent"].toString());
+            const bool localTarget = (action == "start") || (findAgent(agentSpec, nullptr, nullptr) != nullptr);
+            if (localTarget) {
+                Value result = executeLocalAction(it->second.originalRequest, it->second.confirmed);
+                finishFleetAction(relayId, result);
+                return;
+            }
+        }
+        finishFleetAction(relayId, actionFailure("Crew client didn't answer in time."));
+        return;
     }
-    return nullptr;
+
+    it->second.tried.insert(handler);
+    it->second.handler = handler;
+    const bool hasMore = findActionHandler(nullptr, &it->second.tried) != nullptr;
+    const bool canFallbackLocal = action != "focus" && isLocalComputerSpec(computer);
+    auto timer = std::make_unique<Timer>();
+    timer->setSingleShot(true);
+    timer->setInterval((hasMore || canFallbackLocal) ? 4000 : actionRelayMs);
+    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId, handler] {
+        if (alive.expired())
+            return;
+        const auto cur = m_pendingActionRelays.find(relayId);
+        if (cur == m_pendingActionRelays.end() || cur->second.handler != handler)
+            return;
+        cur->second.handler = nullptr;
+        cur->second.timeout.reset();
+        markClientUnresponsive(handler);
+        dispatchActionRelay(relayId);
+    });
+    timer->start();
+    it->second.timeout = std::move(timer);
+
+    Value req = it->second.originalRequest;
+    req.insert("t", "fleet_action_req");
+    req.insert("r", relayId);
+    req.insert("confirmed", it->second.confirmed);
+    send(handler, req);
 }
 
 void Daemon::finishFleetAction(int64_t relayId, const Value &result) {
@@ -404,28 +430,13 @@ void Daemon::approveAction(Client *approver, const std::string &id, bool ok) {
     }
 
     const int64_t relayId = ++m_nextRelay;
-    auto timer = std::make_unique<Timer>();
-    timer->setSingleShot(true);
-    timer->setInterval(actionRelayMs);
-    timer->setCallback([this, alive = std::weak_ptr<bool>(m_alive), relayId] {
-        if (!alive.expired())
-            finishFleetAction(relayId, actionFailure("Crew client didn't answer in time."));
-    });
-    timer->start();
-
     PendingActionRelay pending;
-    pending.handler = handler;
     pending.originalRequest = action.request;
+    pending.confirmed = true;
     pending.approvalActionId = action.id;
     pending.decisionEntry = action.decisionEntry;
-    pending.timeout = std::move(timer);
     m_pendingActionRelays.emplace(relayId, std::move(pending));
-
-    Value req = action.request;
-    req.insert("t", "fleet_action_req");
-    req.insert("r", relayId);
-    req.insert("confirmed", true);
-    send(handler, req);
+    dispatchActionRelay(relayId, approver);
 }
 
 } // namespace crewd

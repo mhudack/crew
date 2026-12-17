@@ -120,6 +120,8 @@ private:
         bool subscribedEvents = false;
         bool awaitingFleetSnapshot = false;
         bool gone = false;
+        int64_t lastReceivedMs = 0;
+        bool unresponsive = false;
         std::map<Terminal *, Watch> watching;
         std::map<Terminal *, int> transcriptWatches;
         Terminal *viewing = nullptr;
@@ -142,6 +144,8 @@ private:
         Client *requester = nullptr;
         Value requestId;
         Client *handler = nullptr;
+        Value payload;
+        std::set<Client *> tried;
         std::unique_ptr<Timer> timeout;
     };
     struct PendingAction {
@@ -155,8 +159,10 @@ private:
         Value requestId;
         Client *handler = nullptr;
         Value originalRequest;
+        bool confirmed = false;
         std::string approvalActionId;
         Value decisionEntry;
+        std::set<Client *> tried;
         std::unique_ptr<Timer> timeout;
     };
 
@@ -171,8 +177,13 @@ private:
     Terminal *add(const std::string &id, const std::string &agent, const std::string &directory,
                   const std::string &name, bool skipPermissions);
     Terminal *byId(const std::string &id) const;
+    Client *pickRelayClient(bool Client::*capability, const std::set<Client *> *exclude = nullptr,
+                            Client *preferred = nullptr) const;
+    void markClientUnresponsive(Client *client);
+    bool isLocalComputerSpec(const std::string &computer) const;
     void handle(Client *client, const Value &message);
     void agentSend(Client *client, const Value &message);
+    void dispatchSendRelay(int64_t id);
     void handleNotify(Client *client, const Value &message);
     bool postNotifyToHub(const Value &notification);
     void finishSend(int64_t id, const Value &result);
@@ -181,7 +192,8 @@ private:
     Value enqueueMessage(const Value &from, Terminal *target, const std::string &text);
     void approveMessage(const std::string &id, bool ok);
     void handleFleetAction(Client *client, const Value &message);
-    Client *findActionHandler(Client *preferred) const;
+    Client *findActionHandler(Client *preferred, const std::set<Client *> *exclude = nullptr) const;
+    void dispatchActionRelay(int64_t relayId, Client *preferred = nullptr);
     void finishFleetAction(int64_t relayId, const Value &result);
     Value executeLocalAction(const Value &message, bool confirmed);
     Value queueActionApproval(const Value &request, const Value &checkResult);
@@ -202,10 +214,12 @@ private:
     std::string buildSupervisorContext() const;
     std::string resolveAgentDisplayName(const std::string &spec) const;
     void handleConfigRequest(Client *client, const Value &message);
+    void dispatchConfigRelay(int64_t relayId);
     Value handleLocalConfig(const Value &message);
     void handleFleetList(Client *client, const Value &message);
+    void dispatchFleetRelay(int64_t relayId);
     void handleEventsSub(Client *client);
-    void handleFleetResponse(const Value &message);
+    void handleFleetResponse(Client *client, const Value &message);
     void handleFleetSnapshot(Client *client, const Value &message);
     void handleFleetEvent(Client *client, const Value &message);
     void syncFleetWatch(bool forceLocalSnapshot = false);
