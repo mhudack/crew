@@ -141,6 +141,7 @@ Rectangle {
     component Card: Rectangle {
         default property alias body: cardCol.data
         Layout.fillWidth: true
+        Layout.minimumWidth: 0
         implicitHeight: cardCol.implicitHeight
         Layout.preferredHeight: cardCol.implicitHeight
         radius: settings.cardRadius
@@ -168,9 +169,11 @@ Rectangle {
         property int subtitleFormat: Text.PlainText
         Layout.fillWidth: true
         Layout.minimumWidth: 0
+        Layout.preferredWidth: 0
         spacing: 2
         Text {
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             text: parent.title
             color: win.ink
             font.pixelSize: 13
@@ -179,6 +182,7 @@ Rectangle {
         }
         Text {
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             visible: text.length > 0
             text: parent.subtitle
             color: parent.subtitleColor
