@@ -1535,7 +1535,7 @@ private slots:
         rig.backend->move(1, 0);
         QTRY_COMPARE(rig.backend->session(0)->name(), QString("s1"));
         QCOMPARE(rig.backend->current(), 0);
-        QCOMPARE(rig.crewd().terminal(0)->name(), std::string("s1"));
+        QTRY_COMPARE(rig.crewd().terminal(0)->name(), std::string("s1"));
         rig.backend->close(0);
         QTRY_COMPARE(rig.backend->sessions().size(), 2);
         QCOMPARE(rig.backend->session(0)->name(), QString("s0"));
