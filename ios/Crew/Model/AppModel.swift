@@ -187,7 +187,9 @@ final class AppModel {
             hosts[id] = nil
         }
         if !removedIDs.isEmpty {
-            path.removeAll { removedIDs.contains($0.computer) }
+            path.removeAll { route in
+                route.agentRef.map { removedIDs.contains($0.computer) } ?? false
+            }
         }
 
         let changed = next != computers || !removedIDs.isEmpty

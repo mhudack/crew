@@ -138,7 +138,7 @@ struct SessionFeedContainer: View {
             let lastTurn = turns.last
             let scrollTrigger = SessionScrollTrigger(
                 itemCount: transcript.items.count,
-                lastSeq: lastItem?.seq ?? -1,
+                lastItemID: lastItem?.id ?? "",
                 lastTextLength: lastItem?.text.count ?? 0,
                 turnCount: turns.count,
                 lastStepCount: lastTurn?.steps.count ?? 0,
@@ -780,7 +780,7 @@ private struct SessionComposer: View {
 
 private struct SessionScrollTrigger: Equatable {
     let itemCount: Int
-    let lastSeq: Int
+    let lastItemID: String
     let lastTextLength: Int
     let turnCount: Int
     let lastStepCount: Int
