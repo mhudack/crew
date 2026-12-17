@@ -8,41 +8,83 @@ struct MessageSheet: View {
     let id: String
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
+    @State private var attachments: [PendingImageAttachment] = []
+    @State private var isUploading = false
+    @State private var uploadError: String?
 
     var body: some View {
         let draft = Binding(get: { host.drafts[id, default: ""] }, set: { host.drafts[id] = $0 })
-        let empty = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let empty = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
         NavigationStack {
-            ScrollView {
-                TextField("Message", text: draft, axis: .vertical)
-                    .lineLimit(3...)
-                    .textInputAutocapitalization(.sentences)
-                    .focused($focused)
-                    .padding()
+            VStack(spacing: 0) {
+                AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
+                ScrollView {
+                    TextField("Message", text: draft, axis: .vertical)
+                        .lineLimit(3...)
+                        .textInputAutocapitalization(.sentences)
+                        .focused($focused)
+                        .padding()
+                }
             }
             .safeAreaInset(edge: .bottom) {
-                Label("Tap the microphone on the keyboard to dictate.", systemImage: "mic")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
+                HStack(spacing: 12) {
+                    ImageAttachButton(attachments: $attachments, disabled: host.state != .connected || isUploading)
+                    Label("Tap the microphone on the keyboard to dictate.", systemImage: "mic")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.bar)
             }
             .navigationTitle("Message")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isUploading)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") {
-                        host.say(id, draft.wrappedValue)
-                        host.drafts[id] = nil
-                        dismiss()
+                    if isUploading {
+                        ProgressView()
+                    } else {
+                        Button("Send") {
+                            let message = draft.wrappedValue
+                            let pending = attachments
+                            if pending.isEmpty {
+                                host.say(id, message)
+                                host.drafts[id] = nil
+                                dismiss()
+                                return
+                            }
+                            isUploading = true
+                            Task {
+                                do {
+                                    try await host.sendWithImages(id, text: message, images: pending)
+                                    host.drafts[id] = nil
+                                    isUploading = false
+                                    dismiss()
+                                } catch {
+                                    isUploading = false
+                                    uploadError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .disabled(empty || host.state != .connected)
                     }
-                    .disabled(empty || host.state != .connected)
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .onAppear { focused = true }
+        .alert("Couldn't upload image", isPresented: Binding(
+            get: { uploadError != nil },
+            set: { if !$0 { uploadError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(uploadError ?? "")
+        }
     }
 }

@@ -57,6 +57,8 @@ public struct VoiceLine: Identifiable, Equatable, Sendable {
     public var at: Double = (Date().timeIntervalSince1970 * 1000).rounded()
     /// Its key in the Supervisor's stream, once it's there.
     public var key: String?
+    /// Remote paths of any images attached to this message.
+    public var images: [String] = []
 
     /// Its kind in the stream, the same as the window's (src/voice.cpp).
     public var kind: String {
@@ -1585,6 +1587,11 @@ public final class VoiceSession {
             var line = VoiceLine(id: id, role: role, text: entry["text"].string ?? "", open: false)
             line.at = entry["at"].number ?? line.at
             line.key = key
+            line.images = entry["images"].array.compactMap { item -> String? in
+                if let s = item.string, !s.isEmpty { return s }
+                if let p = item["path"].string, !p.isEmpty { return p }
+                return nil
+            }
             lines.append(line)
         }
         let newest = lines.last?.at ?? 0

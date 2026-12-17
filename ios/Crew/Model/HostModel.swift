@@ -314,6 +314,89 @@ final class HostModel {
     func view(_ id: String) { connection.view(id) }
     func unview(_ id: String) { connection.unview(id) }
 
+    var supportsPasteImage: Bool { connection.welcome?.supportsPasteImage == true }
+    var supportsUploadImage: Bool { connection.welcome?.supportsUploadImage == true }
+
+    struct ImageUploadError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Uploads an image to this computer and pastes its remote path into a running agent.
+    func pasteImage(_ id: String, data: Data, ext: String) async throws -> String {
+        guard state == .connected else {
+            throw ImageUploadError(message: "\(name) isn't connected.")
+        }
+        guard supportsPasteImage else {
+            throw ImageUploadError(message: "Update crewd on \(name) to upload images.")
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            connection.pasteImage(id, data: data, ext: ext) { path, error in
+                if let path {
+                    continuation.resume(returning: path)
+                } else {
+                    continuation.resume(throwing: ImageUploadError(message: error ?? "Couldn't upload image."))
+                }
+            }
+        }
+    }
+
+    /// Uploads an image to this computer without targeting a terminal (for the headless Supervisor).
+    func uploadImage(data: Data, ext: String) async throws -> String {
+        guard state == .connected else {
+            throw ImageUploadError(message: "\(name) isn't connected.")
+        }
+        guard supportsUploadImage else {
+            throw ImageUploadError(message: "Update crewd on \(name) to upload images to the Supervisor.")
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            connection.uploadImage(data: data, ext: ext) { path, error in
+                if let path {
+                    continuation.resume(returning: path)
+                } else {
+                    continuation.resume(throwing: ImageUploadError(message: error ?? "Couldn't upload image."))
+                }
+            }
+        }
+    }
+
+    /// Sends text and/or images to an agent session, starting it first if needed.
+    func sendWithImages(_ id: String, text: String, images: [PendingImageAttachment]) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !images.isEmpty else { return }
+        if images.isEmpty {
+            startIfNeeded(id)
+            say(id, text)
+            return
+        }
+        guard state == .connected else {
+            throw ImageUploadError(message: "\(name) isn't connected.")
+        }
+        if agent(id)?.running != true {
+            startIfNeeded(id)
+            for _ in 0..<40 {
+                if agent(id)?.running == true { break }
+                try? await Task.sleep(for: .milliseconds(75))
+            }
+        }
+        guard agent(id)?.running == true else {
+            throw ImageUploadError(message: "The agent isn't running yet. Try again in a moment.")
+        }
+        for (index, img) in images.enumerated() {
+            if index > 0 {
+                connection.paste(id, " ")
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            _ = try await pasteImage(id, data: img.data, ext: img.ext)
+            try? await Task.sleep(for: .milliseconds(90))
+        }
+        if !trimmed.isEmpty {
+            connection.paste(id, " " + text)
+            try? await Task.sleep(for: .milliseconds(60))
+        }
+        connection.key(id, .enter)
+    }
+
     /// A message: the text as a paste (crewd brackets it when the terminal
     /// asks for that), then Enter on its own.
     func say(_ id: String, _ text: String) { connection.say(id, text) }

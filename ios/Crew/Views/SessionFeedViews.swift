@@ -528,6 +528,10 @@ private struct SessionComposer: View {
     let onSend: () -> Void
     let onStartVoice: () -> Void
 
+    @State private var attachments: [PendingImageAttachment] = []
+    @State private var isUploading = false
+    @State private var uploadError: String?
+
     var body: some View {
         let draft = Binding(
             get: { host.drafts[id, default: ""] },
@@ -536,53 +540,95 @@ private struct SessionComposer: View {
         let trimmed = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let connected = host.state == .connected
         let isWorking = agent?.phase == .working
+        let hasPayload = !trimmed.isEmpty || !attachments.isEmpty
 
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField("Message \(agent?.name ?? "agent")…", text: draft, axis: .vertical)
-                .lineLimit(1...5)
-                .textInputAutocapitalization(.sentences)
-                .focused(focused)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        VStack(spacing: 0) {
+            AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
 
-            if !trimmed.isEmpty {
-                Button {
-                    let message = draft.wrappedValue
-                    host.startIfNeeded(id)
-                    host.say(id, message)
-                    host.drafts[id] = nil
-                    onSend()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(connected ? Color.crewAccent : Color.secondary)
+            HStack(alignment: .bottom, spacing: 8) {
+                ImageAttachButton(attachments: $attachments, disabled: !connected || isUploading)
+
+                TextField("Message \(agent?.name ?? "agent")…", text: draft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textInputAutocapitalization(.sentences)
+                    .focused(focused)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                if isUploading {
+                    ProgressView()
+                        .frame(width: 28, height: 28)
+                } else if hasPayload {
+                    Button {
+                        send(message: draft.wrappedValue)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(connected ? Color.crewAccent : Color.secondary)
+                    }
+                    .disabled(!connected)
+                    .accessibilityLabel("Send message")
+                } else if isWorking {
+                    Button {
+                        host.interrupt(id)
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.orange)
+                    }
+                    .disabled(!connected)
+                    .accessibilityLabel("Stop agent")
+                } else {
+                    Button(action: onStartVoice) {
+                        Image(systemName: "waveform.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(connected ? Color.crewAccent : Color(.tertiaryLabel))
+                    }
+                    .disabled(!connected)
+                    .accessibilityLabel("Voice chat with \(agent?.name ?? "agent")")
                 }
-                .disabled(!connected)
-                .accessibilityLabel("Send message")
-            } else if isWorking {
-                Button {
-                    host.interrupt(id)
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.orange)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        }
+        .background(.bar)
+        .alert("Couldn't upload image", isPresented: Binding(
+            get: { uploadError != nil },
+            set: { if !$0 { uploadError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(uploadError ?? "")
+        }
+    }
+
+    private func send(message: String) {
+        let pending = attachments
+        if pending.isEmpty {
+            host.startIfNeeded(id)
+            host.say(id, message)
+            host.drafts[id] = nil
+            onSend()
+            return
+        }
+        isUploading = true
+        host.drafts[id] = nil
+        attachments = []
+        Task {
+            do {
+                try await host.sendWithImages(id, text: message, images: pending)
+                isUploading = false
+                onSend()
+            } catch {
+                isUploading = false
+                if (host.drafts[id] ?? "").isEmpty {
+                    host.drafts[id] = message
                 }
-                .disabled(!connected)
-                .accessibilityLabel("Stop agent")
-            } else {
-                Button(action: onStartVoice) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(connected ? Color.crewAccent : Color(.tertiaryLabel))
-                }
-                .disabled(!connected)
-                .accessibilityLabel("Voice chat with \(agent?.name ?? "agent")")
+                attachments.insert(contentsOf: pending, at: 0)
+                uploadError = error.localizedDescription
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(.bar)
     }
 }
 

@@ -13,6 +13,71 @@ namespace crewd {
 namespace {
 
 constexpr int turnTimeoutMs = 180 * 1000;
+constexpr size_t maxSupervisorImageBytes = 20 * 1024 * 1024;
+
+std::string encodeBase64(const std::string &input) {
+    static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < input.size()) {
+        const uint32_t v = (uint32_t(static_cast<unsigned char>(input[i])) << 16)
+            | (uint32_t(static_cast<unsigned char>(input[i + 1])) << 8)
+            | uint32_t(static_cast<unsigned char>(input[i + 2]));
+        out.push_back(table[(v >> 18) & 0x3F]);
+        out.push_back(table[(v >> 12) & 0x3F]);
+        out.push_back(table[(v >> 6) & 0x3F]);
+        out.push_back(table[v & 0x3F]);
+        i += 3;
+    }
+    if (i < input.size()) {
+        uint32_t v = uint32_t(static_cast<unsigned char>(input[i])) << 16;
+        if (i + 1 < input.size())
+            v |= uint32_t(static_cast<unsigned char>(input[i + 1])) << 8;
+        out.push_back(table[(v >> 18) & 0x3F]);
+        out.push_back(table[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < input.size() ? table[(v >> 6) & 0x3F] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string inferImageMime(const std::string &path, const std::string &hint) {
+    const std::string h = lowercase(trimmed(hint));
+    if (h == "image/jpeg" || h == "image/png" || h == "image/webp" || h == "image/gif")
+        return h;
+    const std::string lo = lowercase(path);
+    if (endsWith(lo, ".jpg") || endsWith(lo, ".jpeg"))
+        return "image/jpeg";
+    if (endsWith(lo, ".webp"))
+        return "image/webp";
+    if (endsWith(lo, ".gif"))
+        return "image/gif";
+    return "image/png";
+}
+
+bool isSafeUploadedImagePath(const std::string &rawPath, std::string *canonicalOut) {
+    const std::string canon = canonicalPath(rawPath);
+    if (canon.empty())
+        return false;
+    const std::string name = fileName(canon);
+    if (!startsWith(name, "crew-paste-"))
+        return false;
+    std::string tmpDir = env("TMPDIR");
+    while (tmpDir.size() > 1 && tmpDir.back() == '/')
+        tmpDir.pop_back();
+    if (tmpDir.empty() || !isDirectory(tmpDir))
+        tmpDir = "/tmp";
+    const std::string canonTmp = canonicalPath(tmpDir);
+    const std::string canonSlashTmp = canonicalPath("/tmp");
+    const bool inTmp = (!canonTmp.empty() && startsWith(canon, canonTmp + "/"))
+        || (!canonSlashTmp.empty() && startsWith(canon, canonSlashTmp + "/"));
+    if (!inTmp)
+        return false;
+    if (canonicalOut)
+        *canonicalOut = canon;
+    return true;
+}
 
 bool validAgent(const std::string &agent) {
     return agent == "claude" || agent == "codex" || agent == "agy";
@@ -385,18 +450,21 @@ void SupervisorAgent::stop() {
     cleanupProcess();
 }
 
-void SupervisorAgent::onUserPost(const std::string &turnKey, const std::string &text, int64_t at) {
+void SupervisorAgent::onUserPost(const std::string &turnKey,
+                                 const std::string &text,
+                                 const std::vector<ImageAttachment> &images,
+                                 int64_t at) {
     if (!m_config.primary)
         return;
     const std::string clean = trimmed(text);
-    if (turnKey.empty() || clean.empty())
+    if (turnKey.empty() || (clean.empty() && images.empty()))
         return;
     if (m_hasActiveTurn && m_activeTurn.key == turnKey)
         return;
     for (const Turn &q : m_queue)
         if (q.key == turnKey)
             return;
-    m_queue.push_back(Turn{turnKey, clean, at ? at : nowMs()});
+    m_queue.push_back(Turn{turnKey, clean, images, at ? at : nowMs()});
     pumpQueue();
 }
 
@@ -429,7 +497,7 @@ void SupervisorAgent::startTurn(const Turn &turn) {
             return;
         }
         Value msg = Value::map({{"type", "user"},
-                                {"message", Value::map({{"role", "user"}, {"content", formatUserTurn(turn)}})}});
+                                {"message", Value::map({{"role", "user"}, {"content", formatPersistentContent(turn)}})}});
         m_stdinBuf += msg.toCompactJson();
         m_stdinBuf.push_back('\n');
         onStdinWritable();
@@ -488,12 +556,56 @@ std::string SupervisorAgent::summarizeTool(const std::string &rawName, const Val
 }
 
 std::string SupervisorAgent::formatUserTurn(const Turn &turn) const {
+    std::string body = turn.text;
+    if (!turn.images.empty()) {
+        std::string header;
+        if (turn.images.size() == 1) {
+            header = "Attached image: " + turn.images[0].path;
+        } else {
+            header = "Attached images:";
+            for (const ImageAttachment &img : turn.images)
+                header += "\n- " + img.path;
+        }
+        if (m_config.agent == "agy")
+            header += "\n(Use read_file to inspect attached image files.)";
+        if (body.empty())
+            body = header + "\n\nPlease inspect the attached image" + (turn.images.size() == 1 ? "." : "s.");
+        else
+            body = header + "\n\n" + body;
+    }
     if (!m_turnContext)
-        return turn.text;
+        return body;
     const std::string ctx = trimmed(m_turnContext());
     if (ctx.empty())
-        return turn.text;
-    return turn.text + "\n\n" + ctx;
+        return body;
+    return body + "\n\n" + ctx;
+}
+
+Value SupervisorAgent::formatPersistentContent(const Turn &turn) const {
+    const std::string textBody = formatUserTurn(turn);
+    if (m_config.agent != "claude" || turn.images.empty())
+        return Value(textBody);
+    Value blocks = Value::array();
+    for (const ImageAttachment &img : turn.images) {
+        std::string safePath;
+        if (!isSafeUploadedImagePath(img.path, &safePath))
+            continue;
+        std::string bytes;
+        if (!readFile(safePath, &bytes) || bytes.empty() || bytes.size() > maxSupervisorImageBytes)
+            continue;
+        blocks.append(Value::map({
+            {"type", "image"},
+            {"source", Value::map({
+                {"type", "base64"},
+                {"media_type", inferImageMime(safePath, img.mime)},
+                {"data", encodeBase64(bytes)},
+            })},
+        }));
+    }
+    if (blocks.size() == 0)
+        return Value(textBody);
+    blocks.append(Value::map({{"type", "text"}, {"text", textBody}}));
+    return blocks;
 }
 
 std::string SupervisorAgent::systemPrompt() const {
@@ -595,6 +707,15 @@ std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) 
     if (!m_config.model.empty()) {
         argv.push_back("-m");
         argv.push_back(m_config.model);
+    }
+    if (singleShotTurn) {
+        for (const ImageAttachment &img : singleShotTurn->images) {
+            std::string safePath;
+            if (isSafeUploadedImagePath(img.path, &safePath)) {
+                argv.push_back("-i");
+                argv.push_back(safePath);
+            }
+        }
     }
     if (!m_conversationId.empty())
         argv.push_back(m_conversationId);

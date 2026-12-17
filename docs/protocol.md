@@ -394,7 +394,11 @@ crewd → client: {t: "supervisor_status", active: true, state: "idle", agent: "
 ```
 
 - Only the computer configured with `primary: true` starts the CLI when a
-  user turn (`kind: "you"`) arrives on `supervisor-stream.json`.
+  user turn (`kind: "you"`) arrives on `supervisor-stream.json`. Entries may
+  include an optional `images` array (`[{path, mime}]`) referencing files
+  uploaded via `uploadImage` (`{t: "uploadImage", r, data: <bytes>, ext}` →
+  `{t: "reply", r, path}`). Claude receives them as inline `image` blocks plus
+  the file path, Codex via `-i <path>`, and Antigravity via the file path.
 - Tool calls and replies are written back to `supervisor-stream.json` as
   `t/<turnKey>/<n>` (`kind: "action"`) and `r/<turnKey>` (`kind: "crew"`,
   `replyTo: "<turnKey>"`, `status: "streaming"|"done"|"error"`, with monotonic

@@ -85,6 +85,19 @@ final class StreamModel {
         return primary.connection.welcome?.supportsSupervisor == true
     }
 
+    var primarySupportsUploadImage: Bool {
+        guard let primary, primary.state == .connected else { return false }
+        return primary.connection.welcome?.supportsUploadImage == true
+    }
+
+    func uploadSupervisorImage(data: Data, ext: String) async throws -> String {
+        checkPrimary()
+        guard let primary else {
+            throw HostModel.ImageUploadError(message: "No primary computer is configured for the Supervisor.")
+        }
+        return try await primary.uploadImage(data: data, ext: ext)
+    }
+
     var supervisorState: String {
         guard let primary, primary.state == .connected else { return "offline" }
         guard primary.connection.welcome?.supportsSupervisor == true else { return "old" }
@@ -133,12 +146,21 @@ final class StreamModel {
         post(["kind": .string(line.kind), "text": .string(line.text), "at": .number(line.at)])
     }
 
-    /// Posts a user message to the primary stream, invoking `progress` on
-    /// streaming updates (`status == "streaming"`) and `reply` once the headless
-    /// Supervisor posts its final reply (`status == "done" | "error"`).
-    func askSupervisor(_ text: String, progress: ((String) -> Void)? = nil, reply: ((String) -> Void)? = nil) {
+    /// Posts a user message (with optional uploaded image attachments) to the
+    /// primary stream, invoking `progress` on streaming updates
+    /// (`status == "streaming"`) and `reply` once the headless Supervisor posts
+    /// its final reply (`status == "done" | "error"`).
+    func askSupervisor(_ text: String,
+                       images: [(path: String, mime: String)] = [],
+                       progress: ((String) -> Void)? = nil,
+                       reply: ((String) -> Void)? = nil) {
         checkPrimary()
-        let entry: [String: JSON] = ["kind": "you", "text": .string(text)]
+        var entry: [String: JSON] = ["kind": "you", "text": .string(text)]
+        if !images.isEmpty {
+            entry["images"] = .array(images.map {
+                ["path": .string($0.path), "mime": .string($0.mime)]
+            })
+        }
         guard let posted = stream.post(entry, device: device) else {
             reply?("Couldn't send message to the Supervisor.")
             return

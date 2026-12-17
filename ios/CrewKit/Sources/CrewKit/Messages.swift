@@ -9,6 +9,10 @@ public struct Welcome: Equatable, Sendable {
     public var id: String
     /// True when crewd supports the non-intrusive `peek` request.
     public var supportsPeek: Bool
+    /// True when crewd supports pasting binary images into a running agent (`pasteImage`).
+    public var supportsPasteImage: Bool
+    /// True when crewd supports session-less image uploads (`uploadImage`).
+    public var supportsUploadImage: Bool
     /// True when crewd supports fleet-wide agent event subscriptions (`crewd --events`).
     public var supportsEvents: Bool
     /// True when crewd keeps agent-to-agent messages (`crewd --send`).
@@ -31,6 +35,8 @@ public struct Welcome: Equatable, Sendable {
         crewdVersion = message["version"].string
         id = message["id"].string
         supportsPeek = message["peek"].bool
+        supportsPasteImage = message["pasteImage"].bool
+        supportsUploadImage = message["uploadImage"].bool
         supportsEvents = message["events"].bool
         supportsMessages = message["messages"].bool
         supportsNotify = message["notify"].bool

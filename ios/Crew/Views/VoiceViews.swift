@@ -116,6 +116,9 @@ struct SupervisorChatView: View {
     @Environment(VoiceModel.self) private var voice
     @AppStorage("supervisorPreferredMode") private var preferredModeRaw = SupervisorMode.text.rawValue
     @State private var draft = ""
+    @State private var attachments: [PendingImageAttachment] = []
+    @State private var isUploading = false
+    @State private var uploadError: String?
     @State private var confirmingClear = false
     @State private var pinnedToBottom = true
     @State private var scrollToBottomNonce = 0
@@ -273,6 +276,14 @@ struct SupervisorChatView: View {
                             titleVisibility: .visible) {
             Button("Clear history", role: .destructive) { voice.clearTranscript() }
         }
+        .alert("Couldn't upload image", isPresented: Binding(
+            get: { uploadError != nil },
+            set: { if !$0 { uploadError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(uploadError ?? "")
+        }
     }
 
     private var showThinking: Bool {
@@ -321,7 +332,10 @@ struct SupervisorChatView: View {
             }
 
             Divider()
+            AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
             HStack(alignment: .bottom, spacing: 8) {
+                ImageAttachButton(attachments: $attachments, disabled: isUploading || voice.stream.place != .connected)
+
                 TextField("Message the Supervisor, @ for an agent", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
@@ -332,7 +346,10 @@ struct SupervisorChatView: View {
                     .padding(.vertical, 6)
                     .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                if canSend {
+                if isUploading {
+                    ProgressView()
+                        .frame(width: 28, height: 28)
+                } else if canSend {
                     Button(action: send) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 28))
@@ -366,7 +383,7 @@ struct SupervisorChatView: View {
     }
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
     private var multipleComputers: Bool {
@@ -402,11 +419,28 @@ struct SupervisorChatView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let pending = attachments
+        guard (!text.isEmpty || !pending.isEmpty), !isUploading else { return }
         draft = ""
+        attachments = []
         pinnedToBottom = true
         scrollToBottomNonce &+= 1
-        voice.send(text)
+        if pending.isEmpty {
+            voice.send(text)
+            return
+        }
+        isUploading = true
+        Task {
+            do {
+                try await voice.send(text, images: pending)
+                isUploading = false
+            } catch {
+                isUploading = false
+                if draft.isEmpty { draft = text }
+                attachments.insert(contentsOf: pending, at: 0)
+                uploadError = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -431,7 +465,7 @@ private struct TranscriptRow: View {
     var body: some View {
         switch line.role {
         case .you:
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("You")
                         .font(.caption.weight(.semibold))
@@ -441,7 +475,10 @@ private struct TranscriptRow: View {
                         Text(clock(line.at)).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                MarkdownView(text: line.text, font: .body)
+                SentImageStrip(paths: line.images)
+                if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MarkdownView(text: line.text, font: .body)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)

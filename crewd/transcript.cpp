@@ -602,6 +602,7 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
         }
         if (content.isArray()) {
             std::string userText;
+            int imageCount = 0;
             for (const Value &b : content.list()) {
                 if (!b.isMap())
                     continue;
@@ -613,6 +614,8 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
                             userText += "\n";
                         userText += t;
                     }
+                } else if (bt == "image") {
+                    ++imageCount;
                 } else if (bt == "tool_result") {
                     const std::string callId = b["tool_use_id"].toString();
                     const bool isErr = b["is_error"].toBool();
@@ -625,7 +628,14 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
                     appendItem(std::move(item), out);
                 }
             }
-            const std::string clean = cleanClaudeUserText(userText);
+            std::string clean = cleanClaudeUserText(userText);
+            if (imageCount > 0) {
+                const std::string tag = imageCount == 1 ? "[Image]" : "[" + std::to_string(imageCount) + " images]";
+                if (clean.empty())
+                    clean = tag;
+                else
+                    clean = tag + "\n" + clean;
+            }
             if (!clean.empty()) {
                 m_lastUserText = clean;
                 appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(clean, kMaxTextBytes)}}), out);

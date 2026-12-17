@@ -436,6 +436,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Crew;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Crew connects to your computers over ssh to show their agents.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Crew lets you take photos to send to your agents or the Supervisor.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -467,6 +468,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Crew;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Crew connects to your computers over ssh to show their agents.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Crew lets you take photos to send to your agents or the Supervisor.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

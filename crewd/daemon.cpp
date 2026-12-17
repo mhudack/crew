@@ -646,6 +646,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"id", m_id},
                                  {"peek", true},
                                  {"pasteImage", true},
+                                 {"uploadImage", true},
                                  {"observer", true},
                                  {"config", true},
                                  {"events", true},
@@ -778,6 +779,17 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (type == "fleet_event") {
         handleFleetEvent(client, message);
+        return;
+    }
+    if (type == "uploadImage") {
+        const Value &request = message["r"];
+        std::string err;
+        const std::string path = savePastedImage(message["data"].toString(), message["ext"].toString(), &err);
+        if (path.empty()) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", err}}));
+            return;
+        }
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"path", path}}));
         return;
     }
 

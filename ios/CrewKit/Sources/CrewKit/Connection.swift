@@ -554,6 +554,40 @@ public final class Connection {
     /// Text, as a paste; line breaks become Enter.
     public func paste(_ id: String, _ text: String) { input(id, "paste", CBOR(text)) }
 
+    /// Uploads an image to the remote host and pastes its path into a running agent's terminal.
+    public func pasteImage(_ id: String, data: Data, ext: String, completion: @escaping (String?, String?) -> Void) {
+        request(["t": "pasteImage", "id": CBOR(id), "data": .bytes(Array(data)), "ext": CBOR(ext)]) { reply in
+            if reply == .null {
+                completion(nil, "Lost the connection while uploading the image.")
+            } else {
+                let err = reply["error"].string
+                if !err.isEmpty {
+                    completion(nil, err)
+                } else {
+                    let path = reply["path"].string
+                    completion(path.isEmpty ? nil : path, path.isEmpty ? "Image upload failed." : nil)
+                }
+            }
+        }
+    }
+
+    /// Uploads an image to the remote host without targeting a terminal (e.g. for the headless Supervisor).
+    public func uploadImage(data: Data, ext: String, completion: @escaping (String?, String?) -> Void) {
+        request(["t": "uploadImage", "data": .bytes(Array(data)), "ext": CBOR(ext)]) { reply in
+            if reply == .null {
+                completion(nil, "Lost the connection while uploading the image.")
+            } else {
+                let err = reply["error"].string
+                if !err.isEmpty {
+                    completion(nil, err)
+                } else {
+                    let path = reply["path"].string
+                    completion(path.isEmpty ? nil : path, path.isEmpty ? "Image upload failed." : nil)
+                }
+            }
+        }
+    }
+
     /// A message, the way a person types one: the text, then Enter.
     public func say(_ id: String, _ text: String) {
         if !text.isEmpty { paste(id, text) }

@@ -66,8 +66,25 @@ void Daemon::postToStream(Client *client, const Value &entries) {
     m_saveStream.start();
     if (m_supervisor && client) {
         for (const Value &entry : changed.list()) {
-            if (entry["kind"].toString() == "you" && !entry["replay"].toBool())
-                m_supervisor->onUserPost(entry["key"].toString(), entry["text"].toString(), entry["at"].toInt());
+            if (entry["kind"].toString() == "you" && !entry["replay"].toBool()) {
+                std::vector<SupervisorAgent::ImageAttachment> images;
+                if (entry["images"].isArray()) {
+                    for (const Value &img : entry["images"].list()) {
+                        if (images.size() >= 8)
+                            break;
+                        if (img.isString()) {
+                            const std::string p = trimmed(img.toString());
+                            if (!p.empty())
+                                images.push_back(SupervisorAgent::ImageAttachment{p, {}});
+                        } else if (img.isMap()) {
+                            const std::string p = trimmed(img["path"].toString());
+                            if (!p.empty())
+                                images.push_back(SupervisorAgent::ImageAttachment{p, trimmed(img["mime"].toString())});
+                        }
+                    }
+                }
+                m_supervisor->onUserPost(entry["key"].toString(), entry["text"].toString(), images, entry["at"].toInt());
+            }
         }
     }
 }

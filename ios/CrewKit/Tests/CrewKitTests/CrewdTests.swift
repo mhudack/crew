@@ -835,5 +835,169 @@ final class CrewdTests: XCTestCase {
         }
         XCTAssertEqual(agyActions, ["Ran pwd"])
     }
+
+    func testImageUploadForAgentAndSupervisor() throws {
+        guard let crewd = ProcessInfo.processInfo.environment["CREWD"], !crewd.isEmpty else {
+            throw XCTSkip("Set CREWD to a crewd binary to test against it.")
+        }
+
+        // 1. Agent pasteImage saves the bytes on disk and pastes the remote path into the PTY.
+        on { connection.connect() }
+        wait("welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsPasteImage }, true)
+        XCTAssertEqual(on { connection.welcome?.supportsUploadImage }, true)
+
+        guard case .success(let agentId)? = create("~/project") else { return XCTFail("create failed") }
+        on { connection.attach(agentId, rows: 24, columns: 80) }
+        wait("agent greeting") {
+            self.connection.screens[agentId]?.text.contains("hello from the fake agent") == true
+        }
+
+        let samplePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
+        var pastedPath: String?
+        var pasteErr: String?
+        on {
+            connection.pasteImage(agentId, data: samplePng, ext: "png") { path, err in
+                pastedPath = path
+                pasteErr = err
+            }
+        }
+        wait("pasteImage reply") { pastedPath != nil || pasteErr != nil }
+        XCTAssertNil(pasteErr)
+        let agentImagePath = try XCTUnwrap(pastedPath)
+        defer { try? FileManager.default.removeItem(atPath: agentImagePath) }
+        XCTAssertTrue(agentImagePath.hasSuffix(".png"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: agentImagePath)), samplePng)
+        on { connection.key(agentId, .enter) }
+        wait("agent echoes pasted path") {
+            self.connection.screens[agentId]?.text.contains(agentImagePath) == true
+        }
+
+        // 2. Session-less uploadImage + Supervisor stream_post delivers native image blocks to Claude
+        //    and `-i <path>` to Codex.
+        let binDir = folder.appendingPathComponent("img-bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let logDir = folder.appendingPathComponent("img-logs")
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+
+        func writeExe(_ name: String, _ body: String) throws {
+            let url = binDir.appendingPathComponent(name)
+            try Data(body.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        let claudeStdinLog = logDir.appendingPathComponent("claude-stdin.jsonl").path
+        try writeExe("claude", """
+        #!/bin/sh
+        while IFS= read -r line; do
+          printf '%s\\n' "$line" >> '\(claudeStdinLog)'
+          printf '{"type":"result","session_id":"cl-img-1","result":"Saw the screenshot."}\\n'
+        done
+        """)
+
+        let codexArgsLog = logDir.appendingPathComponent("codex-args.log").path
+        try writeExe("codex", """
+        #!/bin/sh
+        {
+          for a in "$@"; do printf '%s\\n' "$a"; done
+        } > '\(codexArgsLog)'
+        printf '{"type":"thread.started","thread_id":"cx-img-1"}\\n'
+        printf '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Codex saw it."}}\\n'
+        printf '{"type":"turn.completed"}\\n'
+        """)
+
+        var supEnv = environment
+        supEnv["PATH"] = binDir.path + ":" + (supEnv["PATH"] ?? "/usr/bin:/bin")
+        supEnv["CREW_SOCKET"] = folder.appendingPathComponent("sup-img.sock").path
+        supEnv["CREW_STATE"] = folder.appendingPathComponent("sup-img-state").path
+        let supQueue = DispatchQueue(label: "crewkit-sup-img-test")
+        let supConn = Connection(queue: supQueue) { ProcessTransport(executable: crewd, environment: supEnv) }
+        defer {
+            supQueue.sync { supConn.shutdown() }
+            Thread.sleep(forTimeInterval: 0.2)
+            supQueue.sync { supConn.disconnect() }
+        }
+
+        var entries: [JSON] = []
+        var lastStatus: JSON?
+        supQueue.sync {
+            supConn.onStream = { batch, reset, _ in
+                if reset { entries = batch } else { entries.append(contentsOf: batch) }
+            }
+            supConn.onSupervisorStatus = { st in lastStatus = st }
+            supConn.connect()
+        }
+        func waitSup(_ what: String, until cond: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if supQueue.sync(execute: cond) { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTFail("Timed out waiting for \(what)")
+        }
+        waitSup("welcome") { supConn.isConnected }
+
+        let sampleJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        var uploadedPath: String?
+        var uploadErr: String?
+        supQueue.sync {
+            supConn.uploadImage(data: sampleJpeg, ext: "jpg") { path, err in
+                uploadedPath = path
+                uploadErr = err
+            }
+        }
+        waitSup("uploadImage reply") { uploadedPath != nil || uploadErr != nil }
+        XCTAssertNil(uploadErr)
+        let supImagePath = try XCTUnwrap(uploadedPath)
+        defer { try? FileManager.default.removeItem(atPath: supImagePath) }
+        XCTAssertTrue(supImagePath.hasSuffix(".jpg"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: supImagePath)), sampleJpeg)
+
+        // Claude image-only post (empty caption) still triggers Supervisor with inline base64 image block.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "claude", model: "") }
+        waitSup("claude idle") { lastStatus?["active"].bool == true && lastStatus?["agent"].string == "claude" }
+        supQueue.sync {
+            supConn.postToStream([[
+                "key": "u/img-cl",
+                "kind": "you",
+                "text": "",
+                "images": [["path": .string(supImagePath), "mime": "image/jpeg"]],
+                "at": 10,
+            ]])
+        }
+        waitSup("claude image reply") {
+            entries.contains { $0["key"].string == "r/u/img-cl" && $0["status"].string == "done" }
+        }
+        let claudeLine = try String(contentsOfFile: claudeStdinLog, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let claudeMsg = try JSON.parse(Data(claudeLine.utf8))
+        let contentBlocks = claudeMsg["message"]["content"].array
+        XCTAssertEqual(contentBlocks.count, 2)
+        XCTAssertEqual(contentBlocks[0]["type"].string, "image")
+        XCTAssertEqual(contentBlocks[0]["source"]["type"].string, "base64")
+        XCTAssertEqual(contentBlocks[0]["source"]["media_type"].string, "image/jpeg")
+        XCTAssertEqual(contentBlocks[0]["source"]["data"].string, sampleJpeg.base64EncodedString())
+        XCTAssertEqual(contentBlocks[1]["type"].string, "text")
+        XCTAssertTrue(contentBlocks[1]["text"].string?.contains(supImagePath) == true)
+
+        // Codex receives `-i <path>` in its CLI arguments.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "codex", model: "") }
+        waitSup("codex idle") { lastStatus?["agent"].string == "codex" && lastStatus?["state"].string == "idle" }
+        supQueue.sync {
+            supConn.postToStream([[
+                "key": "u/img-cx",
+                "kind": "you",
+                "text": "check this screenshot",
+                "images": [["path": .string(supImagePath), "mime": "image/jpeg"]],
+                "at": 20,
+            ]])
+        }
+        waitSup("codex image reply") {
+            entries.contains { $0["key"].string == "r/u/img-cx" && $0["status"].string == "done" }
+        }
+        let codexArgs = try String(contentsOfFile: codexArgsLog, encoding: .utf8).components(separatedBy: .newlines)
+        let flagIdx = try XCTUnwrap(codexArgs.firstIndex(of: "-i"))
+        XCTAssertEqual(codexArgs[flagIdx + 1], supImagePath)
+    }
 }
 #endif

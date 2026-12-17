@@ -24,6 +24,11 @@ public:
         std::string model;
     };
 
+    struct ImageAttachment {
+        std::string path;
+        std::string mime;
+    };
+
     using PostFn = std::function<void(const Value &entries)>;
     using StatusFn = std::function<void(const Value &status)>;
     using ContextFn = std::function<std::string()>;
@@ -49,7 +54,13 @@ public:
     Value status() const;
 
     // Called by Daemon::postToStream when a new user post (`kind == "you"`) arrives.
-    void onUserPost(const std::string &turnKey, const std::string &text, int64_t at);
+    void onUserPost(const std::string &turnKey, const std::string &text, int64_t at) {
+        onUserPost(turnKey, text, {}, at);
+    }
+    void onUserPost(const std::string &turnKey,
+                    const std::string &text,
+                    const std::vector<ImageAttachment> &images,
+                    int64_t at);
 
     // Resets conversation memory (e.g. on `stream_clear`).
     void resetConversation();
@@ -65,6 +76,7 @@ private:
     struct Turn {
         std::string key;
         std::string text;
+        std::vector<ImageAttachment> images;
         int64_t at = 0;
     };
 
@@ -80,6 +92,7 @@ private:
     std::vector<std::string> buildArgv(const Turn *singleShotTurn) const;
     std::string systemPrompt() const;
     std::string formatUserTurn(const Turn &turn) const;
+    Value formatPersistentContent(const Turn &turn) const;
     std::string summarizeTool(const std::string &rawName, const Value &input) const;
 
     void onStdoutReadable();
