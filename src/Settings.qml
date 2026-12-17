@@ -162,18 +162,16 @@ Rectangle {
         color: win.line
     }
 
-    component RowLabels: ColumnLayout {
+    component RowLabels: Column {
         property string title
         property string subtitle: ""
         property color subtitleColor: win.faint
         property int subtitleFormat: Text.PlainText
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        Layout.preferredWidth: 0
         spacing: 2
         Text {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
+            width: parent.width
             text: parent.title
             color: win.ink
             font.pixelSize: 13
@@ -181,8 +179,7 @@ Rectangle {
             elide: Text.ElideRight
         }
         Text {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
+            width: parent.width
             visible: text.length > 0
             text: parent.subtitle
             color: parent.subtitleColor
