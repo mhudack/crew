@@ -142,7 +142,6 @@ Rectangle {
         default property alias body: cardCol.data
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        Layout.maximumWidth: content.width
         implicitHeight: cardCol.implicitHeight
         Layout.preferredHeight: cardCol.implicitHeight
         radius: settings.cardRadius
@@ -614,7 +613,7 @@ Rectangle {
                         id: content
                         x: 20
                         y: 16
-                        width: flick.width - 40
+                        width: Math.max(0, flick.width - 40)
                         spacing: 0
 
                         // ══════════════════════════════════════════════════

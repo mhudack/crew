@@ -3449,6 +3449,7 @@ private slots:
             const auto settle = [&] {
                 QPointF prev = target->mapToScene(QPointF(target->width() / 2, target->height() / 2));
                 for (int i = 0; i < 6; ++i) {
+                    window->requestUpdate();
                     QTest::qWait(25);
                     const QPointF cur = target->mapToScene(QPointF(target->width() / 2, target->height() / 2));
                     if ((cur - prev).manhattanLength() < 0.5)
@@ -3502,7 +3503,19 @@ private slots:
         QVERIFY(!item(window->contentItem(), "settingsPanel:supervisor")->isVisible());
         QTRY_VERIFY(item(window->contentItem(), "voice:Kore")->x() > 0);
         click("voice:Kore");
-        QCOMPARE(voice.voiceName(), QString("Kore"));
+        if (voice.voiceName() != QString("Kore")) {
+            auto *kore = item(window->contentItem(), "voice:Kore");
+            const QPointF sc = kore ? kore->mapToScene(QPointF(kore->width() / 2, kore->height() / 2)) : QPointF();
+            QVERIFY2(voice.voiceName() == QString("Kore"),
+                     qPrintable(QString("actual=%1 kore=%2x%3 at (%4,%5) scene=(%6,%7)")
+                                    .arg(voice.voiceName())
+                                    .arg(kore ? kore->width() : -1)
+                                    .arg(kore ? kore->height() : -1)
+                                    .arg(kore ? kore->x() : -1)
+                                    .arg(kore ? kore->y() : -1)
+                                    .arg(sc.x())
+                                    .arg(sc.y())));
+        }
         click("bargeInToggle");
         if (!voice.bargeIn()) {
             auto *tog = item(window->contentItem(), "bargeInToggle");
