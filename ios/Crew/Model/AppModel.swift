@@ -53,7 +53,12 @@ final class AppModel {
         }
         computers = ComputerStore.load()
         sessionOrder = UserDefaults.standard.stringArray(forKey: Self.sessionOrderKey) ?? []
-        for computer in computers { makeHost(computer) }
+        for computer in computers {
+            makeHost(computer)
+            if computer.hostKey == nil {
+                hosts[computer.id]?.setInstallWhenMissing(true)
+            }
+        }
     }
 
     private func makeHost(_ computer: Computer) {
@@ -105,6 +110,7 @@ final class AppModel {
         computers.append(computer)
         ComputerStore.save(computers)
         makeHost(computer)
+        hosts[computer.id]?.setInstallWhenMissing(true)
         hosts[computer.id]?.connect()
         let entry = DirectoryComputer(id: computer.id, name: computer.name, address: computer.address)
         sync?.enqueueMutation { list in
@@ -223,6 +229,9 @@ final class AppModel {
                 }
             } else {
                 makeHost(computer)
+                if computer.hostKey == nil {
+                    hosts[computer.id]?.setInstallWhenMissing(true)
+                }
                 hosts[computer.id]?.connect()
                 hostsChanged = true
             }

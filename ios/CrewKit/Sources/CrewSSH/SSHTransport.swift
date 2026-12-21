@@ -133,6 +133,7 @@ public final class SSHTransport: Transport {
         let bootstrap = ClientBootstrap(group: group)
             .connectTimeout(.seconds(15))
             .channelOption(ChannelOptions.socketOption(.so_keepalive), value: 1)
+            .channelOption(ChannelOptions.tcpOption(.tcp_nodelay), value: 1)
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
                     try channel.pipeline.syncOperations.addHandlers([
@@ -247,7 +248,7 @@ public final class SSHTransport: Transport {
 // MARK: Handlers
 
 /// Offers the one key, once.
-private final class PublicKeyAuth: NIOSSHClientUserAuthenticationDelegate {
+final class PublicKeyAuth: NIOSSHClientUserAuthenticationDelegate {
     let user: String
     let key: NIOSSHPrivateKey
     private var offered = false
@@ -274,7 +275,7 @@ private final class PublicKeyAuth: NIOSSHClientUserAuthenticationDelegate {
     }
 }
 
-private final class HostKeyValidator: NIOSSHClientServerAuthenticationDelegate {
+final class HostKeyValidator: NIOSSHClientServerAuthenticationDelegate {
     let check: SSHTransport.HostKeyCheck
     private(set) var failure: String?
 
@@ -323,7 +324,7 @@ private final class Keepalive: ChannelInboundHandler {
 }
 
 /// Keeps the first error, to say why the connection closed.
-private final class Failures: ChannelInboundHandler {
+final class Failures: ChannelInboundHandler {
     typealias InboundIn = Any
     var error: Error?
 

@@ -938,6 +938,7 @@ struct VoiceSettingsView: View {
                     Stepper(value: Binding(get: { Int(config.fontSize) }, set: { config.fontSize = Double($0) }), in: 8...22) {
                         LabeledContent("Terminal text size", value: "\(Int(config.fontSize)) pt")
                     }
+                    TerminalDisplayPickers()
                 } footer: {
                     Text("Settings are stored in flat config files and synced with your Crew hub, so any agent can view or edit them.")
                 }

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Packs crewd's installer, source, libvterm, and any ready-built binaries in
+# dist/ into a tar.gz bundle for Crew desktop or iOS to upload over ssh on
+# first connect.
+set -eu
+
+if [ $# -lt 1 ]; then
+    echo "usage: $0 <output.tar.gz>" >&2
+    exit 2
+fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$1"
+case "$out" in
+    /*) ;;
+    *) out="$(pwd)/$out" ;;
+esac
+
+mkdir -p "$(dirname "$out")"
+tmp="${out}.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+
+cd "$root"
+set -- LICENSE 3rdparty/libvterm/LICENSE crewd/install.sh
+for f in crewd/*.cpp crewd/*.h \
+         3rdparty/libvterm/include/*.h \
+         3rdparty/libvterm/src/*.c 3rdparty/libvterm/src/*.h \
+         3rdparty/libvterm/src/*.inc 3rdparty/libvterm/src/encoding/*.inc \
+         dist/crewd-*-*; do
+    if [ -f "$f" ]; then
+        set -- "$@" "$f"
+    fi
+done
+
+COPYFILE_DISABLE=1 tar czf "$tmp" "$@"
+mv -f "$tmp" "$out"

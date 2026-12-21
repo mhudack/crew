@@ -11,7 +11,7 @@ name: TestFlight
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, .github/workflows/testflight.yml, .github/scripts/asc-certs.py]
+    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/testflight.yml, .github/scripts/asc-certs.py]
   workflow_dispatch:
 
 permissions:

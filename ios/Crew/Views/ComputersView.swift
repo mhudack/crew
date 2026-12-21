@@ -204,10 +204,15 @@ struct PhoneKeySection: View {
                 Text(key.authorizedKey)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
-                Button("Copy the command that adds it", systemImage: "doc.on.doc") {
+                Button("Copy setup command", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = key.unrestrictedInstallCommand
+                }
+                ShareLink(item: key.unrestrictedInstallCommand) { Label("Share setup command", systemImage: "square.and.arrow.up") }
+                Button("Copy crewd-only restricted command", systemImage: "lock") {
                     UIPasteboard.general.string = key.installCommand
                 }
-                ShareLink(item: key.installCommand) { Label("Share the command", systemImage: "square.and.arrow.up") }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             } else {
                 Text(model.keyError ?? "There's no key.").foregroundStyle(.red)
             }
@@ -256,7 +261,19 @@ struct ComputerDetail: View {
                     Text("Kept from the first connection. If the computer's key changes, Crew won't connect: remove the computer and add it again.")
                 }
                 Section {
+                    if host.isInstalling {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(host.installProgress ?? "Installing crewd…")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if host.canInstallCrewd {
+                        Button(host.isIncompatibleCrewd ? "Update crewd on \(computer.name)" : "Install crewd on \(computer.name)") {
+                            host.installCrewd()
+                        }
+                    }
                     Button("Connect again") { host.connect() }
+                        .disabled(host.isInstalling)
                 }
             }
             .navigationTitle(computer.name)
@@ -264,6 +281,7 @@ struct ComputerDetail: View {
     }
 
     private func status(_ host: HostModel) -> String {
+        if let progress = host.installProgress { return progress }
         switch host.state {
         case .connected: return "Connected"
         case .connecting: return "Connecting…"
@@ -293,7 +311,7 @@ struct AddComputerView: View {
                     if !address.isEmpty && SSHEndpoint(parsing: address) == nil {
                         Text("Write it as user@host, or user@host:port.").foregroundStyle(.red)
                     } else {
-                        Text("A computer Crew already runs agents on: add it in Crew on your computer first, which installs crewd there. The phone must be able to reach it over ssh.")
+                        Text("Crew connects over ssh and automatically installs crewd on first connect if it isn't there yet.")
                     }
                 }
                 PhoneKeySection()

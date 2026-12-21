@@ -215,13 +215,19 @@ public final class Connection {
             closed("What came back isn't crewd's language.", generation: generation)
             return
         }
+        var dirtyScreens: [String] = []
+        var seenDirty: Set<String> = []
         for message in messages {
             guard generation == self.generation else { return }
-            handle(message)
+            handle(message, dirtyScreens: &dirtyScreens, seenDirty: &seenDirty)
+        }
+        for id in dirtyScreens {
+            guard generation == self.generation else { return }
+            onScreen?(id)
         }
     }
 
-    private func handle(_ message: CBOR) {
+    private func handle(_ message: CBOR, dirtyScreens: inout [String], seenDirty: inout Set<String>) {
         switch message["t"].string {
         case "welcome":
             welcome = Welcome(message)
@@ -264,14 +270,14 @@ public final class Connection {
             let screen = screens[id] ?? Screen()
             screens[id] = screen
             screen.apply(snapshot: message)
-            onScreen?(id)
+            if seenDirty.insert(id).inserted { dirtyScreens.append(id) }
         case "update":
             let id = message["id"].string
             guard let screen = screens[id] else { return }
             if !screen.apply(update: message), let size = wanted[id] {
                 send(["t": "attach", "id": CBOR(id), "rows": CBOR(size.rows), "cols": CBOR(size.columns)])
             }
-            onScreen?(id)
+            if seenDirty.insert(id).inserted { dirtyScreens.append(id) }
         case "bell":
             onBell?(message["id"].string)
         case "notify":

@@ -1108,7 +1108,7 @@ void Backend::reconcileDirectory() {
             remote->setAddress(address);
             remote->setDisplayName(name);
             connectHostSignals(remote);
-            if (m_justAddedIds.remove(id))
+            if (m_justAddedIds.remove(id) || (!m_seen.contains(id) && !m_seen.contains(address)))
                 remote->setInstallWhenMissing(true);
             const QJsonArray cached = m_seen.contains(id) ? m_seen.value(id).toArray()
                                                           : m_seen.value(address).toArray();

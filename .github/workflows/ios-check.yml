@@ -7,9 +7,9 @@ name: iPhone check
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/ios-check.yml]
   pull_request:
-    paths: [ios/**, share/voice/**, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/ios-check.yml]
   workflow_dispatch:
 
 permissions:
@@ -57,6 +57,8 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$plist" | grep -qx audio
           /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$plist"
           test -f "$app/prompt.md"
+          test -f "$app/crewd-bundle.tar.gz"
+          test -f "$app/JetBrainsMono-Regular.ttf"
 
       - name: Keep the generated project
         if: always()

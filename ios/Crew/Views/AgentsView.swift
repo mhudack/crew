@@ -75,7 +75,9 @@ struct AgentsView: View {
 
     private var list: some View {
         let entries = model.orderedEntries
-        let hostNotices = model.orderedHosts.filter { $0.problem != nil || ($0.state == .connecting && $0.agents.isEmpty) }
+        let hostNotices = model.orderedHosts.filter {
+            $0.isInstalling || $0.problem != nil || ($0.state == .connecting && $0.agents.isEmpty)
+        }
 
         return List {
             Section {
@@ -116,16 +118,31 @@ struct AgentsView: View {
             if !hostNotices.isEmpty {
                 Section("Computers") {
                     ForEach(hostNotices, id: \.computer.id) { host in
-                        if let problem = host.problem {
+                        if let progress = host.installProgress {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.mini)
+                                Text(progress)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let problem = host.problem {
                             HStack(alignment: .center, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(host.name).font(.subheadline.weight(.medium))
                                     Text(problem).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 8)
-                                Button("Try again") { host.connect() }
-                                    .buttonStyle(.bordered)
+                                if host.canInstallCrewd {
+                                    Button(host.isIncompatibleCrewd ? "Update" : "Install") {
+                                        host.installCrewd()
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
+                                } else {
+                                    Button("Try again") { host.connect() }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                }
                             }
                             .padding(.vertical, 2)
                         } else {

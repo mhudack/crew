@@ -21,8 +21,23 @@ public final class Screen {
     /// Goes up by one each time anything changes.
     public private(set) var version = 0
 
+    private var nextLineVersion = 1
+    private var screenRowVersions: [Int]
+    private var scrollbackRowVersions: [Int] = []
+
     public init() {
         screen = Array(repeating: Line(repeating: .blank, count: 80), count: 24)
+        screenRowVersions = (0..<24).map { _ in
+            let v = 1
+            return v
+        }
+        nextLineVersion = 2
+    }
+
+    private func allocLineVersion() -> Int {
+        let v = nextLineVersion
+        nextLineVersion &+= 1
+        return v
     }
 
     /// Scrollback and screen together.
@@ -33,6 +48,14 @@ public final class Screen {
         if index < scrollback.count { return index >= 0 ? scrollback[index] : [] }
         let row = index - scrollback.count
         return row < rows ? screen[row] : []
+    }
+
+    /// Monotonic version of line `index`, changing only when that line's cells
+    /// actually change. Lets renderers skip unchanged lines in O(1).
+    public func lineVersion(_ index: Int) -> Int {
+        if index < scrollbackRowVersions.count { return index >= 0 ? scrollbackRowVersions[index] : 0 }
+        let row = index - scrollbackRowVersions.count
+        return row >= 0 && row < screenRowVersions.count ? screenRowVersions[row] : 0
     }
 
     /// All of it as text, one line each, for tests and for copying.
@@ -48,6 +71,7 @@ public final class Screen {
         self.rows = max(1, rows)
         self.columns = max(1, columns)
         screen = Array(repeating: Line(repeating: .blank, count: self.columns), count: self.rows)
+        screenRowVersions = (0..<self.rows).map { _ in allocLineVersion() }
     }
 
     private func applyCursor(_ message: CBOR) {
@@ -63,8 +87,10 @@ public final class Screen {
         let size = message["size"]
         setSize(rows: size[0].intValue, columns: size[1].intValue)
         scrollback = message["sb"].array.map { Rows.decode($0) }
+        scrollbackRowVersions = (0..<scrollback.count).map { _ in allocLineVersion() }
         for (row, encoded) in message["rows"].array.prefix(rows).enumerated() {
             screen[row] = Rows.decode(encoded, columns: columns)
+            screenRowVersions[row] = allocLineVersion()
         }
         applyCursor(message)
         hasContent = true
@@ -83,19 +109,27 @@ public final class Screen {
         for what in message["lines"].array {
             if what.isArray {
                 scrollback.append(Rows.decode(what))
+                scrollbackRowVersions.append(allocLineVersion())
                 if scrollback.count > Screen.scrollbackLimit {
-                    scrollback.removeFirst(scrollback.count - Screen.scrollbackLimit)
+                    let drop = scrollback.count - Screen.scrollbackLimit
+                    scrollback.removeFirst(drop)
+                    scrollbackRowVersions.removeFirst(drop)
                 }
             } else if what.int == -1 {
-                if !scrollback.isEmpty { scrollback.removeLast() }
+                if !scrollback.isEmpty {
+                    scrollback.removeLast()
+                    scrollbackRowVersions.removeLast()
+                }
             } else {
                 scrollback.removeAll()
+                scrollbackRowVersions.removeAll()
             }
         }
         for entry in message["rows"].array {
             let row = entry[0].intValue
             if row >= 0 && row < rows {
                 screen[row] = Rows.decode(entry[1], columns: columns)
+                screenRowVersions[row] = allocLineVersion()
             }
         }
         applyCursor(message)

@@ -237,6 +237,33 @@ final class SyncTests: XCTestCase {
 
     // MARK: SSHKeys install command formatting
 
+    func testSSHCrewdInstallerCommandAndEmptyBundle() {
+        let fresh = SSHCrewdInstaller.remoteCommand(replace: false)
+        XCTAssertTrue(fresh.contains("tar xzf -"))
+        XCTAssertTrue(fresh.contains("exec sh crewd/install.sh'"))
+        XCTAssertFalse(fresh.contains("replace"))
+
+        let replace = SSHCrewdInstaller.remoteCommand(replace: true)
+        XCTAssertTrue(replace.contains("exec sh crewd/install.sh replace'"))
+
+        let exp = expectation(description: "empty bundle fails cleanly")
+        let installer = SSHCrewdInstaller()
+        let key = NIOSSHPrivateKey(p256Key: P256.Signing.PrivateKey())
+        installer.install(
+            endpoint: SSHEndpoint(host: "127.0.0.1", port: 22, user: "dev"),
+            key: key,
+            bundle: Data(),
+            checkHostKey: { _ in true },
+            onProgress: { _ in },
+            completion: { result in
+                if case .failure(.missingBundle) = result {
+                    exp.fulfill()
+                }
+            }
+        )
+        wait(for: [exp], timeout: 2)
+    }
+
     func testInstallCommandsFormatting() throws {
         let key = NIOSSHPrivateKey(p256Key: P256.Signing.PrivateKey()).publicKey
         let authorizedKey = SSHKeys.authorizedKey(key)

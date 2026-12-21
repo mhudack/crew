@@ -169,4 +169,103 @@ final class CodingTests: XCTestCase {
         XCTAssertTrue(crewdIsMissing("zsh:1: command not found: crewd"))
         XCTAssertFalse(crewdIsMissing("Permission denied (publickey)."))
     }
+
+    func testScreenLineVersionChangesOnlyForDirtyRows() {
+        let screen = Screen()
+        let fg: CBOR = .int(0x0200_0000)
+        let bg: CBOR = .int(0x0400_0000)
+        let rowA: CBOR = [[0, fg, bg, 1, "hello", false]]
+        let rowB: CBOR = [[0, fg, bg, 1, "world", false]]
+        let rowC: CBOR = [[0, fg, bg, 1, "updated", false]]
+
+        screen.apply(snapshot: [
+            "size": [3, 20],
+            "sb": [],
+            "rows": [rowA, rowB, []],
+            "cur": [0, 0, true],
+            "alt": false,
+            "mouse": 0,
+        ])
+        let v0 = screen.lineVersion(0)
+        let v1 = screen.lineVersion(1)
+        let v2 = screen.lineVersion(2)
+        XCTAssertGreaterThan(v0, 0)
+        XCTAssertNotEqual(v0, v1)
+
+        // Update only row 1: rows 0 and 2 keep their exact versions.
+        XCTAssertTrue(screen.apply(update: [
+            "lines": [],
+            "rows": [[1, rowC]],
+            "cur": [1, 3, true],
+            "alt": false,
+            "mouse": 0,
+            "sb": 0,
+        ]))
+        XCTAssertEqual(screen.lineVersion(0), v0)
+        XCTAssertNotEqual(screen.lineVersion(1), v1)
+        XCTAssertEqual(screen.lineVersion(2), v2)
+
+        // Pushing a scrollback line shifts screen row indices cleanly while keeping row versions distinct.
+        let v1After = screen.lineVersion(1)
+        XCTAssertTrue(screen.apply(update: [
+            "lines": [rowA],
+            "rows": [],
+            "cur": [1, 3, true],
+            "alt": false,
+            "mouse": 0,
+            "sb": 1,
+        ]))
+        XCTAssertEqual(screen.lineCount, 4)
+        XCTAssertEqual(screen.lineVersion(1), v0)
+        XCTAssertEqual(screen.lineVersion(2), v1After)
+        XCTAssertEqual(screen.lineVersion(3), v2)
+    }
+
+    func testConnectionCoalescesScreenCallbacksWithinSingleRead() {
+        final class FakeTransport: Transport {
+            var onReceive: (([UInt8]) -> Void)?
+            var onClose: ((String?) -> Void)?
+            func start(onReceive: @escaping ([UInt8]) -> Void, onClose: @escaping (String?) -> Void) {
+                self.onReceive = onReceive
+                self.onClose = onClose
+            }
+            func send(_ bytes: [UInt8]) {}
+            func close() {}
+        }
+
+        let transport = FakeTransport()
+        let queue = DispatchQueue(label: "test-coalesce")
+        let conn = Connection(queue: queue) { transport }
+        var screenCalls = 0
+        conn.onScreen = { _ in screenCalls += 1 }
+
+        queue.sync {
+            conn.connect()
+            conn.attach("a1", rows: 2, columns: 10)
+        }
+
+        let fg: CBOR = .int(0x0200_0000)
+        let bg: CBOR = .int(0x0400_0000)
+        let row1: CBOR = [[0, fg, bg, 1, "one", false]]
+        let row2: CBOR = [[0, fg, bg, 1, "two", false]]
+        let snap: CBOR = [
+            "t": "snapshot", "id": "a1", "size": [2, 10], "sb": [],
+            "rows": [row1, []], "cur": [0, 3, true], "alt": false, "mouse": 0,
+        ]
+        let upd1: CBOR = [
+            "t": "update", "id": "a1", "lines": [], "rows": [[0, row2]],
+            "cur": [0, 3, true], "alt": false, "mouse": 0, "sb": 0,
+        ]
+        let upd2: CBOR = [
+            "t": "update", "id": "a1", "lines": [], "rows": [[1, row1]],
+            "cur": [1, 3, true], "alt": false, "mouse": 0, "sb": 0,
+        ]
+        // Send snapshot + two rapid updates in one chunk: should fire onScreen ONCE.
+        let combined = Frame.encode(snap) + Frame.encode(upd1) + Frame.encode(upd2)
+        transport.onReceive?(combined)
+        queue.sync {}
+
+        XCTAssertEqual(screenCalls, 1)
+        XCTAssertEqual(queue.sync { conn.screens["a1"]?.screenText }, "two\none")
+    }
 }

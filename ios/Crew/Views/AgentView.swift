@@ -33,8 +33,23 @@ struct AgentView: View {
     private func content(_ host: HostModel) -> some View {
         let agent = host.agent(ref.agent)
         VStack(spacing: 0) {
-            if let problem = host.problem {
-                Banner(text: problem, action: "Try again") { host.connect() }
+            if let progress = host.installProgress {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(progress).font(.callout)
+                    Spacer()
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+                .background(.blue.opacity(0.12))
+            } else if let problem = host.problem {
+                if host.canInstallCrewd {
+                    Banner(text: problem, action: host.isIncompatibleCrewd ? "Update crewd" : "Install crewd") {
+                        host.installCrewd()
+                    }
+                } else {
+                    Banner(text: problem, action: "Try again") { host.connect() }
+                }
             } else if let agent, !agent.error.isEmpty {
                 Banner(text: agent.error, action: "Restart") { host.restart(agent.id) }
             }

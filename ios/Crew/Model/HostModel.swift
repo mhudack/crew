@@ -15,15 +15,19 @@ final class HostModel {
     private(set) var messages: [JSON] = []
     private(set) var supervisorState: String = ""
     private(set) var supervisorError: String = ""
-    /// Goes up when a terminal's screen changes, by agent id; views read it
-    /// to redraw.
-    private(set) var screenVersions: [String: Int] = [:]
     /// Live normalized transcripts, by agent id.
     private(set) var transcripts: [String: TranscriptState] = [:]
+    /// Live crewd auto-install progress text, when installing on this computer.
+    private(set) var installProgress: String?
+    private(set) var installError: String?
     /// What was typed in each agent's message box and not sent yet.
     var drafts: [String: String] = [:]
 
     @ObservationIgnored let connection: Connection
+    @ObservationIgnored private let phoneKey: PhoneKey
+    @ObservationIgnored private let hostKeyPin: HostKeyPin
+    @ObservationIgnored private var installWhenMissing = false
+    @ObservationIgnored private var activeInstaller: SSHCrewdInstaller?
     /// The terminal on screen, told straight away when its screen changes,
     /// without going through SwiftUI.
     @ObservationIgnored private var screenWatchers: [String: () -> Void] = [:]
@@ -60,12 +64,14 @@ final class HostModel {
 
     init(computer: Computer, key: PhoneKey) {
         self.computer = computer
+        self.phoneKey = key
         // The pin is checked on NIO's threads; what it learns comes back
         // here, on the main queue.
         let learned = Relay()
         let pin = HostKeyPin(computer.hostKey) { hostKey in
             DispatchQueue.main.async { learned.handler?(hostKey) }
         }
+        self.hostKeyPin = pin
         connection = Connection(queue: .main) {
             if let endpoint = computer.endpoint {
                 return SSHTransport(endpoint: endpoint, key: key.privateKey, checkHostKey: pin.check)
@@ -96,7 +102,6 @@ final class HostModel {
         connection.onScreen = { [weak self] id in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.screenVersions[id, default: 0] += 1
                 self.screenWatchers[id]?()
                 self.onScreenChange?("\(self.computer.id)/\(id)")
             }
@@ -171,8 +176,33 @@ final class HostModel {
 
     // MARK: Connecting
 
+    var isInstalling: Bool { installProgress != nil }
+
+    var canInstallCrewd: Bool {
+        guard !isInstalling, computer.endpoint != nil, Self.crewdBundleData() != nil else { return false }
+        switch state {
+        case .incompatible:
+            return true
+        case .failed(let reason):
+            return crewdIsMissing(reason ?? "")
+        default:
+            return false
+        }
+    }
+
+    var isIncompatibleCrewd: Bool {
+        if case .incompatible = state { return true }
+        return false
+    }
+
+    func setInstallWhenMissing(_ value: Bool) {
+        installWhenMissing = value
+    }
+
     func connect() {
+        guard !isInstalling else { return }
         wantConnected = true
+        installError = nil
         retry?.cancel()
         connection.connect()
     }
@@ -180,20 +210,88 @@ final class HostModel {
     func disconnect() {
         wantConnected = false
         retry?.cancel()
+        activeInstaller?.cancel()
+        activeInstaller = nil
+        installProgress = nil
         connection.disconnect()
     }
 
-    /// Why it isn't connected, in words; nil when it is, or is connecting.
+    /// Uploads the bundled `crewd-bundle.tar.gz` over ssh and runs `crewd/install.sh`,
+    /// then automatically reconnects on success.
+    func installCrewd(replace: Bool? = nil) {
+        guard !isInstalling, let endpoint = computer.endpoint else { return }
+        guard let bundle = Self.crewdBundleData() else {
+            installError = SSHCrewdInstaller.InstallError.missingBundle.localizedDescription
+            onChange?()
+            return
+        }
+        let shouldReplace = replace ?? isIncompatibleCrewd
+        retry?.cancel()
+        wantConnected = true
+        installWhenMissing = false
+        installError = nil
+        installProgress = "Sending crewd to \(name)…"
+        onChange?()
+
+        let installer = SSHCrewdInstaller()
+        activeInstaller = installer
+        let hostName = name
+        installer.install(
+            endpoint: endpoint,
+            key: phoneKey.privateKey,
+            bundle: bundle,
+            replace: shouldReplace,
+            checkHostKey: hostKeyPin.check,
+            onProgress: { [weak self] step in
+                DispatchQueue.main.async {
+                    guard let self, self.activeInstaller === installer else { return }
+                    switch step {
+                    case .sending:
+                        self.installProgress = "Sending crewd to \(hostName)…"
+                    case .building:
+                        self.installProgress = "Building crewd on \(hostName)…"
+                    case .installing:
+                        self.installProgress = "Installing crewd on \(hostName)…"
+                    }
+                }
+            },
+            completion: { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.activeInstaller === installer else { return }
+                    self.activeInstaller = nil
+                    self.installProgress = nil
+                    switch result {
+                    case .success:
+                        self.installError = nil
+                        self.failures = 0
+                        self.connection.connect()
+                    case .failure(let error):
+                        self.installError = error.localizedDescription
+                    }
+                    self.onChange?()
+                }
+            }
+        )
+    }
+
+    private static func crewdBundleData() -> Data? {
+        guard let url = Bundle.main.url(forResource: "crewd-bundle", withExtension: "tar.gz") else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// Why it isn't connected, in words; nil when it is, is connecting, or is installing.
     var problem: String? {
+        if isInstalling { return nil }
+        if let installError { return installError }
         switch state {
         case .connected, .connecting, .disconnected:
             return nil
         case .incompatible:
-            return "crewd on \(name) is a different version from this app's. Update it from Crew on your computer."
+            return "crewd on \(name) is a different version from this app's."
         case .failed(let reason):
             guard let reason else { return "\(name) closed the connection." }
             if crewdIsMissing(reason) {
-                return "crewd isn't installed on \(name). Add \(name) in Crew on your computer first: it installs crewd."
+                return "crewd isn't installed on \(name)."
             }
             return reason
         }
@@ -214,7 +312,17 @@ final class HostModel {
         state = connection.state
         agents = connection.agents
         recent = connection.recent
-        if case .connected = state { failures = 0 }
+        if case .connected = state {
+            failures = 0
+            installError = nil
+            installWhenMissing = false
+        }
+        if case .failed(let reason) = state, wantConnected,
+           crewdIsMissing(reason ?? ""), installWhenMissing, !isInstalling,
+           Self.crewdBundleData() != nil {
+            installCrewd(replace: false)
+            return
+        }
         if case .failed = state, wantConnected, !isLasting {
             // Try again, waiting longer each time, up to half a minute.
             failures += 1
@@ -400,6 +508,8 @@ final class HostModel {
     /// A message: the text as a paste (crewd brackets it when the terminal
     /// asks for that), then Enter on its own.
     func say(_ id: String, _ text: String) { connection.say(id, text) }
+    func paste(_ id: String, _ text: String) { connection.paste(id, text) }
+    func raw(_ id: String, _ bytes: [UInt8]) { connection.raw(id, bytes) }
     func interrupt(_ id: String) { connection.key(id, .escape) }
     func key(_ id: String, _ key: Key, _ modifiers: Modifiers = []) { connection.key(id, key, modifiers) }
     func character(_ id: String, _ scalar: Unicode.Scalar, _ modifiers: Modifiers = []) {

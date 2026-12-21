@@ -24,12 +24,19 @@ targets:
     scheme: {}
     sources:
       - path: Crew
+        excludes:
+          - Fonts/OFL.txt
       # The voice supervisor's system prompt, and the spec its tool
       # declarations are read from, shared with the desktop app.
       - path: ../share/voice/prompt.md
         buildPhase: resources
       - path: ../share/voice/SPEC.md
         buildPhase: resources
+    postCompileScripts:
+      - name: Pack crewd bundle
+        script: |
+          "${SRCROOT}/../bin/pack-crewd-bundle" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/crewd-bundle.tar.gz"
+        basedOnDependencyAnalysis: false
     # Keys the generated Info.plist can't take; merged with the
     # INFOPLIST_KEY_ settings below.
     info:
@@ -39,6 +46,12 @@ targets:
         # would otherwise write 1.0 and 1 here).
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Bundled JetBrains Mono terminal font faces (SIL OFL 1.1).
+        UIAppFonts:
+          - JetBrainsMono-Regular.ttf
+          - JetBrainsMono-Bold.ttf
+          - JetBrainsMono-Italic.ttf
+          - JetBrainsMono-BoldItalic.ttf
         # The voice supervisor keeps talking with the phone locked.
         UIBackgroundModes: [audio]
         # Callback URL scheme for Cloudflare Access sync sign-in (crew://auth).
@@ -57,6 +70,7 @@ targets:
         product: CrewSSH
     settings:
       base:
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         # Change to a bundle id of yours before running on a phone.
         PRODUCT_BUNDLE_IDENTIFIER: com.hudack.crew
         PRODUCT_NAME: Crew
