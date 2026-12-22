@@ -810,7 +810,8 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"r", request},
                                  {"list", Value::strings(completions(message["partial"].toString()))}}));
     } else if (type == "answer") {
-        const bool ok = terminal && terminal->answer(message["request"].toString(), message["choice"].toString());
+        const bool ok = terminal && terminal->answer(message["request"].toString(), message["choice"].toString(),
+                                                     message["text"].toString());
         send(client, Value::map({{"t", "reply"}, {"r", request}, {"ok", ok}}));
     } else if (type == "history") {
         send(client, Value::map({{"t", "reply"}, {"r", request},

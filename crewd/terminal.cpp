@@ -124,6 +124,30 @@ std::string cleanMessage(const std::string &text) {
     return clean;
 }
 
+// Free-text answer for an "Other" / "Type something" prompt choice: single
+// line, no control characters, bounded to a reasonable size.
+std::string sanitizeAnswerText(const std::string &text) {
+    std::string clean;
+    clean.reserve(std::min<size_t>(text.size(), 4000));
+    for (const char c : text) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '\r' || c == '\n' || c == '\t') {
+            clean += ' ';
+        } else if (u >= 0x20 && u != 0x7f) {
+            clean += c;
+        }
+    }
+    clean = trimmed(clean);
+    if (clean.size() > 4000) {
+        size_t cut = 4000;
+        while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xc0) == 0x80)
+            --cut;
+        clean.resize(cut);
+        clean = trimmed(clean);
+    }
+    return clean;
+}
+
 // Whether a title starts with a Braille character (U+2800 to U+28FF), the
 // spinner Codex shows there while it works.
 bool startsWithBraille(const std::string &title) {
@@ -172,6 +196,20 @@ Terminal::Terminal(std::string id, std::string agent, std::string directory)
 
     m_settle.setSingleShot(true);
     m_settle.setCallback([this] { observeScreen(); });
+    m_answerFollowUp.setSingleShot(true);
+    m_answerFollowUp.setCallback([this] {
+        if (!running() || m_master < 0 || m_answerFollowUpBytes.empty()) {
+            m_answerFollowUpBytes.clear();
+            return;
+        }
+        const std::string payload = std::move(m_answerFollowUpBytes);
+        m_answerFollowUpBytes.clear();
+        m_lastInput = std::chrono::steady_clock::now();
+        const bool sent = ::write(m_master, payload.data(), payload.size()) == ssize_t(payload.size());
+        m_observer.submitted(sent);
+        if (sent && m_awaitingNextQuestion && m_activity == "blocked" && m_kind == "question")
+            m_settle.start(250);
+    });
     m_quiet.setSingleShot(true);
     m_quiet.setInterval(quietMs);
     m_quiet.setCallback([this] {
@@ -273,7 +311,10 @@ void Terminal::start() {
     // reports, if it does.
     m_signalled = m_reported = false;
     m_reports.clear();
-    m_ambiguous = m_manualInput = false;
+    m_ambiguous = m_manualInput = m_awaitingNextQuestion = false;
+    m_answeredVisible.clear();
+    m_answerFollowUp.stop();
+    m_answerFollowUpBytes.clear();
     m_activeReport.clear();
     m_possibleDraft = false;
     m_observer.transition("started", {}, "process");
@@ -290,6 +331,10 @@ void Terminal::start() {
 }
 
 void Terminal::stop() {
+    m_answerFollowUp.stop();
+    m_answerFollowUpBytes.clear();
+    m_awaitingNextQuestion = false;
+    m_answeredVisible.clear();
     if (m_pid <= 0)
         return;
     // forkpty makes the child a session leader, so this reaches everything it
@@ -323,6 +368,10 @@ void Terminal::resize(int rows, int cols) {
 
 void Terminal::noteInput() {
     m_lastInput = std::chrono::steady_clock::now();
+    m_answerFollowUp.stop();
+    m_answerFollowUpBytes.clear();
+    m_awaitingNextQuestion = false;
+    m_answeredVisible.clear();
     if (m_activity == "blocked") {
         m_manualInput = true;
         m_settle.stop();
@@ -332,9 +381,17 @@ void Terminal::noteInput() {
 }
 
 void Terminal::observeScreen() {
-    if (m_activity != "blocked" || m_manualInput || m_ambiguous)
+    if (m_activity != "blocked" || m_manualInput || m_ambiguous || m_answerFollowUp.active())
         return;
-    if (m_observer.observe(visibleTail()))
+    const auto visible = visibleTail();
+    if (m_awaitingNextQuestion) {
+        if (visible == m_answeredVisible)
+            return;
+        m_awaitingNextQuestion = false;
+        m_answeredVisible.clear();
+        m_observer.rearmForNextQuestion();
+    }
+    if (m_observer.observe(visible))
         fire(on.activity);
 }
 
@@ -354,22 +411,43 @@ std::vector<std::string> Terminal::visibleTail() const {
     return visible;
 }
 
-bool Terminal::answer(const std::string &request, const std::string &choice) {
+bool Terminal::answer(const std::string &request, const std::string &choice, const std::string &text) {
     if (!running() || !m_observer.pending() || request.empty())
         return false;
     // Drain output already waiting in the PTY even if the socket fired first.
     readOutput();
-    if (!running() || m_settle.active() || m_manualInput || !m_pending.empty())
+    if (!running() || m_settle.active() || m_manualInput || !m_pending.empty() || m_answerFollowUp.active())
         return false;
     observeScreen();
+    std::string cleanText;
+    if (!text.empty()) {
+        cleanText = sanitizeAnswerText(text);
+        if (cleanText.empty() || !m_observer.isFreeTextChoice(request, choice))
+            return false;
+    }
+    const bool wasQuestion = m_activity == "blocked" && m_kind == "question";
+    const auto priorVisible = wasQuestion ? visibleTail() : std::vector<std::string>{};
     const auto bytes = m_observer.take(request, choice);
     if (bytes.empty())
         return false;
     // Never queue an approval behind a slow PTY. It might reach a later
     // prompt. Consume the request even if the write fails.
-    noteInput();
+    if (wasQuestion) {
+        m_lastInput = std::chrono::steady_clock::now();
+        m_settle.stop();
+        m_awaitingNextQuestion = true;
+        m_answeredVisible = priorVisible;
+    } else {
+        noteInput();
+    }
     const bool sent = ::write(m_master, bytes.data(), bytes.size()) == ssize_t(bytes.size());
     m_observer.submitted(sent);
+    if (sent && !cleanText.empty()) {
+        m_answerFollowUpBytes = cleanText + "\r";
+        m_answerFollowUp.start(100);
+    } else if (sent && wasQuestion) {
+        m_settle.start(250);
+    }
     fire(on.activity);
     return sent;
 }
@@ -579,6 +657,10 @@ void Terminal::finish(int status) {
     ::close(m_master);
     m_master = -1;
     m_pending.clear();
+    m_answerFollowUp.stop();
+    m_answerFollowUpBytes.clear();
+    m_awaitingNextQuestion = false;
+    m_answeredVisible.clear();
     m_quiet.stop();
     m_signalled = m_reported = false;
     setActivity({});
@@ -608,7 +690,11 @@ void Terminal::setActivity(const std::string &activity, const std::string &kind,
     if (!newRecord && activity == m_activity && newKind == m_kind && message == m_message && failed == m_failed)
         return;
     m_settle.stop();
+    m_answerFollowUp.stop();
+    m_answerFollowUpBytes.clear();
     m_manualInput = false;
+    m_awaitingNextQuestion = false;
+    m_answeredVisible.clear();
     const auto source = m_reported ? "osc7501" : m_agent == "codex" ? "title" : "hook";
     m_observer.transition(failed ? "error" : activity, newKind, source);
     if (blocked)
@@ -733,7 +819,7 @@ void Terminal::setBusy(bool busy) {
 
 int Terminal::onDamage(VTermRect rect, void *user) {
     auto *self = static_cast<Terminal *>(user);
-    if (self->m_activity == "blocked" && !self->m_manualInput)
+    if (self->m_activity == "blocked" && !self->m_manualInput && !self->m_answerFollowUp.active())
         self->m_settle.start(150);
     if (self->on.rows)
         self->on.rows(rect.start_row, rect.end_row);

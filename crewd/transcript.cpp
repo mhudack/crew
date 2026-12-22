@@ -200,6 +200,15 @@ void summarizeTool(const std::string &tool, const Value &args, const std::string
         if (filesOut->size() > 1)
             summary += " (+" + std::to_string(filesOut->size() - 1) + ")";
     }
+    if (summary.empty() && args.isMap() && args.contains("questions") && args["questions"].isArray()
+        && !args["questions"].list().empty()) {
+        const Value &firstQ = args["questions"].at(0);
+        if (firstQ.isMap() && firstQ["question"].isString()) {
+            const std::string q = stripQuotes(firstQ["question"].toString());
+            if (!q.empty())
+                summary = oneLine(q);
+        }
+    }
     if (summary.empty()) {
         for (const char *k : {"pattern", "query", "Query", "url", "Url", "Role", "Prompt"}) {
             const std::string q = fieldStr(k);

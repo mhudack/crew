@@ -826,6 +826,92 @@ private slots:
         QTRY_VERIFY(screen(&term).contains("Got:n"));
     }
 
+    void observerParsesDescriptionsFreeTextAndMultiSelect() {
+        crewd::Observer observer;
+        observer.transition("blocked", "question", "osc7501");
+        const std::vector<std::string> lines = {
+            "│ How should we store the cache",
+            "│ across restarts?",
+            "│ ❯ 1. PostgreSQL (Recommended)",
+            "│   Reuse the main database",
+            "│   2. SQLite",
+            "│   Fast local file",
+            "│   3. Type something.",
+            "│ ──────────────────────────",
+            "│ Enter to select · ↑/↓ to navigate · Esc to cancel",
+        };
+        QVERIFY(observer.observe(lines));
+        const auto req = observer.snapshot()["request"];
+        QCOMPARE(req["question"].toString(), std::string("How should we store the cache across restarts?"));
+        QCOMPARE(req["choices"].size(), size_t(3));
+        QCOMPARE(req["choices"].at(0)["label"].toString(), std::string("PostgreSQL (Recommended)"));
+        QCOMPARE(req["choices"].at(0)["description"].toString(), std::string("Reuse the main database"));
+        QVERIFY(!req["choices"].at(0)["freeText"].toBool());
+        QCOMPARE(req["choices"].at(1)["description"].toString(), std::string("Fast local file"));
+        QCOMPARE(req["choices"].at(2)["label"].toString(), std::string("Type something."));
+        QVERIFY(req["choices"].at(2)["freeText"].toBool());
+        const auto id = req["id"].toString();
+        QVERIFY(!observer.isFreeTextChoice(id, "1"));
+        QVERIFY(observer.isFreeTextChoice(id, "3"));
+
+        observer.transition("blocked", "question", "osc7501");
+        QVERIFY(observer.observe({"Which targets?", "(select all that apply)", "❯ 1. [ ] iOS", "2. [ ] Linux",
+                                  "Space to toggle · Enter to confirm"}));
+        QVERIFY(observer.snapshot()["request"]["multiSelect"].toBool());
+    }
+
+    void observerPTYMultiQuestionAndFreeText() {
+        crewd::Terminal term("multi", "claude", "/tmp");
+        term.setCommand({"/bin/sh", "-c",
+            "stty raw -echo; "
+            "printf '\\033]7501;state=blocked:kind=question\\007"
+            "Which cache backend?\\r\\n"
+            "❯ 1. Memory\\r\\n"
+            "  In-process only\\r\\n"
+            "  2. Disk\\r\\n"
+            "  Local files\\r\\n"
+            "  3. Other\\r\\n"
+            "Enter to select · Esc to cancel'; "
+            "k1=$(dd bs=1 count=1 2>/dev/null); "
+            "line=''; "
+            "while true; do "
+            "  c=$(dd bs=1 count=1 2>/dev/null); "
+            "  [ \"$c\" = \"$(printf '\\r')\" ] && break; "
+            "  [ \"$c\" = \"$(printf '\\n')\" ] && break; "
+            "  line=\"$line$c\"; "
+            "done; "
+            "printf '\\033[2J\\033[HDeploy now?\\r\\n"
+            "❯ 1. Yes\\r\\n"
+            "  2. Later\\r\\n"
+            "Enter to select · Esc to cancel'; "
+            "k2=$(dd bs=1 count=1 2>/dev/null); "
+            "printf '\\033[2J\\033[HDONE:%s:%s:%s' \"$k1\" \"$line\" \"$k2\"; "
+            "sleep 5"});
+        term.attach(12, 80);
+        QTRY_VERIFY(term.observer().pending());
+        const auto req1 = term.observer().snapshot()["request"];
+        QCOMPARE(req1["question"].toString(), std::string("Which cache backend?"));
+        QCOMPARE(req1["choices"].size(), size_t(3));
+        QVERIFY(req1["choices"].at(2)["freeText"].toBool());
+        const auto id1 = req1["id"].toString();
+
+        // Free-text payload is rejected on a non-freeText option.
+        QVERIFY(!term.answer(id1, "1", "Custom"));
+        // Answering "Other" with text writes '3', then sanitized text + CR.
+        QVERIFY(term.answer(id1, "3", "Use\nRedis\tnow"));
+        QVERIFY(!term.observer().pending());
+
+        // Question 2 arrives in the same blocked(question) state and re-arms.
+        QTRY_VERIFY(term.observer().pending());
+        const auto req2 = term.observer().snapshot()["request"];
+        const auto id2 = req2["id"].toString();
+        QVERIFY(id2 != id1);
+        QCOMPARE(req2["question"].toString(), std::string("Deploy now?"));
+        QCOMPARE(req2["choices"].size(), size_t(2));
+        QVERIFY(term.answer(id2, "2"));
+        QTRY_VERIFY(screen(&term).contains("DONE:3:Use Redis now:2"));
+    }
+
     void observerKeepsSiblingRequestsAndFiltersHookData() {
         crewd::Terminal term("test", "agy", "/tmp");
         term.feed("\033]7501;id=a:state=blocked:kind=question\007");

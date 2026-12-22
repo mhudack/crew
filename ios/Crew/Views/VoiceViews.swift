@@ -713,12 +713,22 @@ private struct DecisionRow: View {
                                                 .frame(minWidth: 20, minHeight: 20)
                                                 .background(idx == 0 ? Color.crewAccent : Color.secondary.opacity(0.16),
                                                             in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                            Text(choice["label"].string ?? "")
-                                                .font(.callout.weight(idx == 0 ? .medium : .regular))
-                                                .foregroundStyle(.primary)
-                                                .multilineTextAlignment(.leading)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(choice["label"].string ?? "")
+                                                    .font(.callout.weight(idx == 0 ? .medium : .regular))
+                                                    .foregroundStyle(.primary)
+                                                    .multilineTextAlignment(.leading)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                if let desc = choice["description"].string, !desc.isEmpty {
+                                                    Text(desc)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .multilineTextAlignment(.leading)
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                                }
+                                            }
                                         }
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 8)

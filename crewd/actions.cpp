@@ -276,9 +276,10 @@ Value Daemon::executeLocalAction(const Value &message, bool confirmed) {
     if (action == "answer") {
         const std::string request = trimmed(message["request"].toString());
         const std::string choice = trimmed(message["choice"].toString());
+        const std::string text = message["text"].toString();
         if (request.empty() || choice.empty())
             return actionFailure("Both request and choice are required.");
-        const bool ok = target->answer(request, choice);
+        const bool ok = target->answer(request, choice, text);
         if (!ok)
             return actionFailure("That prompt is no longer waiting or the choice didn't match.");
         return Value::map({{"ok", true},

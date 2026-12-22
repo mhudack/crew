@@ -470,41 +470,57 @@ struct InlineApprovalCard: View {
     let onSwitchToTerminal: () -> Void
     let onSubmitFailed: () -> Void
 
+    @State private var submittingChoice: String?
+    @State private var activeFreeTextChoice: String?
+    @State private var customAnswer = ""
+    @FocusState private var customFieldFocused: Bool
+
     var body: some View {
         let request = agent.observation["request"]
         let requestID = request["id"].string ?? ""
         let rawQuestion = request["question"].string ?? ""
         let question = rawQuestion.isEmpty ? agent.message : rawQuestion
         let choices = request["choices"].array
+        let isQuestion = agent.kind == "question"
+        let isMultiSelect = request["multiSelect"].bool ?? false
 
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill")
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: isQuestion ? "questionmark.circle.fill" : "hand.raised.fill")
                     .foregroundStyle(.orange)
+                    .padding(.top, 2)
                 Text(question.isEmpty ? "\(agent.name) needs your input" : question)
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !requestID.isEmpty && !choices.isEmpty {
+                    Button(action: onSwitchToTerminal) {
+                        Label("Terminal", systemImage: "terminal")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open in Terminal")
+                }
+            }
+
+            if isMultiSelect {
+                Text("Multi-select prompt — open Terminal if you need to toggle multiple options.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if !requestID.isEmpty && !choices.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(choices, id: \.text) { option in
-                            let label = option["label"].string ?? ""
-                            let choice = option["choice"].string ?? ""
-                            if !label.isEmpty && !choice.isEmpty {
-                                Button(label) {
-                                    host.connection.answer(agent.id, requestID: requestID, choice: choice) { ok in
-                                        if !ok { onSubmitFailed() }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(choice == "no" ? .secondary : Color.crewAccent)
-                                .controlSize(.small)
-                            }
-                        }
+                ViewThatFits(in: .vertical) {
+                    choicesStack(requestID: requestID, choices: choices)
+                    ScrollView {
+                        choicesStack(requestID: requestID, choices: choices)
                     }
+                    .frame(maxHeight: 260)
                 }
             } else {
                 Button("Respond in Terminal") { onSwitchToTerminal() }
@@ -515,8 +531,175 @@ struct InlineApprovalCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12))
+        .background(Color.orange.opacity(0.10))
         .overlay(alignment: .top) { Divider() }
+        .onChange(of: requestID) { _, _ in
+            submittingChoice = nil
+            activeFreeTextChoice = nil
+            customAnswer = ""
+            customFieldFocused = false
+        }
+    }
+
+    @ViewBuilder
+    private func choicesStack(requestID: String, choices: [JSON]) -> some View {
+        VStack(spacing: 6) {
+            ForEach(Array(choices.enumerated()), id: \.offset) { idx, option in
+                let label = option["label"].string ?? ""
+                let choice = option["choice"].string ?? ""
+                let description = option["description"].string ?? ""
+                let isFreeText = option["freeText"].bool ?? false
+                if !label.isEmpty && !choice.isEmpty {
+                    choiceRow(
+                        idx: idx,
+                        requestID: requestID,
+                        choice: choice,
+                        label: label,
+                        description: description,
+                        isFreeText: isFreeText
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func choiceRow(
+        idx: Int,
+        requestID: String,
+        choice: String,
+        label: String,
+        description: String,
+        isFreeText: Bool
+    ) -> some View {
+        let isSubmitting = submittingChoice == choice
+        let isAnySubmitting = submittingChoice != nil
+        let isEditingFreeText = activeFreeTextChoice == choice
+        let isPrimary = idx == 0 && choice != "no"
+        let badgeText = choice == "yes" ? "Y" : (choice == "no" ? "N" : choice)
+
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                if isFreeText {
+                    if isEditingFreeText {
+                        activeFreeTextChoice = nil
+                        customFieldFocused = false
+                    } else {
+                        activeFreeTextChoice = choice
+                        customFieldFocused = true
+                    }
+                } else {
+                    submit(requestID: requestID, choice: choice, text: nil)
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 9) {
+                    Text(badgeText)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(isPrimary ? .white : .secondary)
+                        .frame(minWidth: 22, minHeight: 22)
+                        .background(
+                            isPrimary ? Color.crewAccent : Color.secondary.opacity(0.18),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(label)
+                            .font(.subheadline.weight(isPrimary ? .semibold : .medium))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if !description.isEmpty {
+                            Text(description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                    if isSubmitting {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                    } else if isFreeText {
+                        Image(systemName: isEditingFreeText ? "chevron.up" : "pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 3)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isPrimary ? Color.crewAccent.opacity(0.10) : Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            (isEditingFreeText || isPrimary)
+                                ? Color.crewAccent.opacity(0.50)
+                                : Color.secondary.opacity(0.22)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isAnySubmitting)
+
+            if isFreeText && isEditingFreeText {
+                let trimmed = customAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+                HStack(alignment: .center, spacing: 8) {
+                    TextField("Type your answer…", text: $customAnswer)
+                        .textInputAutocapitalization(.sentences)
+                        .focused($customFieldFocused)
+                        .submitLabel(.send)
+                        .onSubmit {
+                            if !trimmed.isEmpty && !isAnySubmitting {
+                                submit(requestID: requestID, choice: choice, text: trimmed)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            Color(.systemBackground),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.crewAccent.opacity(0.45))
+                        )
+
+                    Button {
+                        submit(requestID: requestID, choice: choice, text: trimmed)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(trimmed.isEmpty || isAnySubmitting ? Color.secondary : Color.crewAccent)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(trimmed.isEmpty || isAnySubmitting)
+                    .accessibilityLabel("Send custom answer")
+                }
+                .padding(.leading, 31)
+            }
+        }
+    }
+
+    private func submit(requestID: String, choice: String, text: String?) {
+        submittingChoice = choice
+        customFieldFocused = false
+        host.connection.answer(agent.id, requestID: requestID, choice: choice, text: text) { ok in
+            submittingChoice = nil
+            if ok {
+                activeFreeTextChoice = nil
+                customAnswer = ""
+            } else {
+                onSubmitFailed()
+            }
+        }
     }
 }
 

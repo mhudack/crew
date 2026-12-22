@@ -91,7 +91,7 @@ public:
     std::vector<std::string> visibleTail() const;
     void restoreHistory(const Value &history) { m_observer.restoreHistory(history); }
     const Observer &observer() const { return m_observer; }
-    bool answer(const std::string &request, const std::string &choice);
+    bool answer(const std::string &request, const std::string &choice, const std::string &text = {});
 
     // Set in the agent's environment as well as crewd's own, NAME=value.
     void setEnvironment(const std::vector<std::string> &entries) { m_environment = entries; }
@@ -196,10 +196,12 @@ private:
     int m_viewers = 0;
     bool m_busy = false;
     bool m_attention = false;
-    Timer m_quiet, m_settle;
+    Timer m_quiet, m_settle, m_answerFollowUp;
+    std::string m_answerFollowUpBytes;
     bool m_possibleDraft = false;
     Observer m_observer;
-    bool m_manualInput = false, m_ambiguous = false;
+    bool m_manualInput = false, m_ambiguous = false, m_awaitingNextQuestion = false;
+    std::vector<std::string> m_answeredVisible;
     void observeScreen();
     struct Report { std::string state, kind, message; };
     std::map<std::string, Report> m_reports;

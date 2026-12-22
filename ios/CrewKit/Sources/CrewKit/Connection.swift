@@ -422,9 +422,19 @@ public final class Connection {
         }
     }
 
-    public func answer(_ id: String, requestID: String, choice: String, completion: @escaping (Bool) -> Void) {
+    public func answer(_ id: String, requestID: String, choice: String, text: String? = nil,
+                       completion: @escaping (Bool) -> Void) {
         guard !requestID.isEmpty else { return completion(false) }
-        request(["t": "answer", "id": CBOR(id), "request": CBOR(requestID), "choice": CBOR(choice)]) {
+        var msg: [String: CBOR] = [
+            "t": "answer",
+            "id": CBOR(id),
+            "request": CBOR(requestID),
+            "choice": CBOR(choice),
+        ]
+        if let text, !text.isEmpty {
+            msg["text"] = CBOR(text)
+        }
+        request(.map(msg)) {
             completion($0["ok"].bool)
         }
     }

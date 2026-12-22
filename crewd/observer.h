@@ -11,11 +11,15 @@ namespace crewd {
 class Observer {
 public:
     void transition(const std::string &state, const std::string &kind, const std::string &source);
+    // Allow observing a subsequent question in a multi-question prompt while
+    // staying in the same blocked(question) state.
+    void rearmForNextQuestion();
     // A one-off, explicitly requested structural replay sample.
     Value fixture(const std::vector<std::string> &visible) const;
     bool observe(const std::vector<std::string> &visible);
     bool invalidate();
     std::string take(const std::string &request, const std::string &choice);
+    bool isFreeTextChoice(const std::string &request, const std::string &choice) const;
     Value snapshot() const;
     Value history() const;
     void restoreHistory(const Value &history);
@@ -27,8 +31,9 @@ private:
     void record(const std::string &event);
     bool parse(std::vector<std::string> lines);
     std::string m_source, m_state, m_kind, m_id, m_question;
-    std::vector<std::string> m_labels, m_visible;
-    bool m_binary = false, m_consumed = false;
+    std::vector<std::string> m_labels, m_descriptions, m_visible;
+    std::vector<bool> m_freeText;
+    bool m_binary = false, m_multiSelect = false, m_consumed = false;
     int64_t m_since = 0, m_sequence = 0;
     std::deque<Value> m_events;
 };

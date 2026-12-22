@@ -999,5 +999,88 @@ final class CrewdTests: XCTestCase {
         let flagIdx = try XCTUnwrap(codexArgs.firstIndex(of: "-i"))
         XCTAssertEqual(codexArgs[flagIdx + 1], supImagePath)
     }
+
+    func testAnswersMultiQuestionAndFreeTextChoice() throws {
+        let crewd = try XCTUnwrap(ProcessInfo.processInfo.environment["CREWD"])
+        var env = environment
+        env["CREW_SOCKET"] = folder.appendingPathComponent("mc.sock").path
+        env["CREW_STATE"] = folder.appendingPathComponent("mc-state").path
+        env["CREW_PROGRAM_CLAUDE"] = """
+        stty raw -echo
+        printf '\\033]7501;state=blocked:kind=question\\007Which storage?\\r\\n❯ 1. Postgres\\r\\n  Managed cluster\\r\\n  2. Type something.\\r\\nEnter to select · Esc to cancel'
+        k1=$(dd bs=1 count=1 2>/dev/null)
+        line=''
+        while true; do
+          c=$(dd bs=1 count=1 2>/dev/null)
+          [ "$c" = "$(printf '\\r')" ] && break
+          [ "$c" = "$(printf '\\n')" ] && break
+          line="$line$c"
+        done
+        printf '\\033[2J\\033[HProceed?\\r\\n❯ 1. Yes\\r\\n  2. No\\r\\nEnter to select · Esc to cancel'
+        k2=$(dd bs=1 count=1 2>/dev/null)
+        printf '\\033[2J\\033[HANSWERED:%s:%s:%s' "$k1" "$line" "$k2"
+        sleep 5
+        """
+        let q = DispatchQueue(label: "crewkit-mc-test")
+        let conn = Connection(queue: q) { ProcessTransport(executable: crewd, environment: env) }
+        defer {
+            q.sync { conn.shutdown() }
+            Thread.sleep(forTimeInterval: 0.2)
+            q.sync { conn.disconnect() }
+        }
+        func waitFor(_ what: String, until cond: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if q.sync(execute: cond) { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTFail("Timed out waiting for \(what)")
+        }
+
+        q.sync { conn.connect() }
+        waitFor("welcome") { conn.isConnected }
+
+        var created: Result<String, CreateProblem>?
+        q.sync { conn.create(agent: "claude", directory: "~/project") { created = $0 } }
+        waitFor("create") { created != nil }
+        guard case .success(let id)? = created else { return XCTFail("create failed") }
+
+        q.sync { conn.attach(id, rows: 12, columns: 80) }
+        waitFor("question 1") {
+            let req = conn.agent(id)?.observation["request"] ?? .null
+            return !(req["id"].string ?? "").isEmpty && req["choices"].array.count == 2
+        }
+
+        let req1 = q.sync { conn.agent(id)!.observation["request"] }
+        let id1 = try XCTUnwrap(req1["id"].string)
+        XCTAssertEqual(req1["question"].string, "Which storage?")
+        XCTAssertEqual(req1["choices"][0]["description"].string, "Managed cluster")
+        XCTAssertEqual(req1["choices"][1]["freeText"].bool, true)
+
+        var ok1: Bool?
+        q.sync {
+            conn.answer(id, requestID: id1, choice: "2", text: "SQLite local") { ok1 = $0 }
+        }
+        waitFor("answer 1 reply") { ok1 != nil }
+        XCTAssertEqual(ok1, true)
+
+        waitFor("question 2") {
+            let req = conn.agent(id)?.observation["request"] ?? .null
+            let reqID = req["id"].string ?? ""
+            return !reqID.isEmpty && reqID != id1 && req["question"].string == "Proceed?"
+        }
+        let id2 = try XCTUnwrap(q.sync { conn.agent(id)?.observation["request"]["id"].string })
+
+        var ok2: Bool?
+        q.sync {
+            conn.answer(id, requestID: id2, choice: "1") { ok2 = $0 }
+        }
+        waitFor("answer 2 reply") { ok2 != nil }
+        XCTAssertEqual(ok2, true)
+
+        waitFor("final output") {
+            conn.screens[id]?.text.contains("ANSWERED:2:SQLite local:1") == true
+        }
+    }
 }
 #endif
