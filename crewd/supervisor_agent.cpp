@@ -314,6 +314,20 @@ SupervisorAgent::SupervisorAgent(const std::string &stateDirectory,
         cleanupProcess();
         finishActiveTurn("The Supervisor timed out waiting for " + cliDisplayName(m_config.agent) + ".", "error");
     });
+    m_codexExitWait.setSingleShot(true);
+    m_codexExitWait.setCallback([this, alive = std::weak_ptr<bool>(m_alive)] {
+        if (alive.expired())
+            return;
+        if (!m_hasActiveTurn && !m_persistent && m_pid > 0)
+            cleanupProcess();
+        pumpQueue();
+    });
+    m_retryTimer.setSingleShot(true);
+    m_retryTimer.setCallback([this, alive = std::weak_ptr<bool>(m_alive)] {
+        if (alive.expired() || !m_hasActiveTurn || m_persistent)
+            return;
+        launchSingleShotTurn();
+    });
 
     // Honor test/debug overrides from environment.
     for (const char *agent : {"claude", "agy", "codex"}) {
@@ -410,6 +424,7 @@ void SupervisorAgent::configure(const Config &next) {
     if (!m_config.primary) {
         m_queue.clear();
         m_hasActiveTurn = false;
+        m_retryTimer.stop();
         cleanupProcess();
         saveState();
         setState("off");
@@ -417,6 +432,7 @@ void SupervisorAgent::configure(const Config &next) {
     }
 
     if (agentChanged || modelChanged) {
+        m_retryTimer.stop();
         cleanupProcess();
         if (m_hasActiveTurn) {
             m_queue.push_front(m_activeTurn);
@@ -438,6 +454,8 @@ void SupervisorAgent::resetConversation() {
     m_activeActionSeq = 0;
     m_activeReplyPosted = false;
     m_retriedWithoutResume = false;
+    m_activeWriterRetries = 0;
+    m_retryTimer.stop();
     m_conversationId.clear();
     cleanupProcess();
     saveState();
@@ -447,6 +465,7 @@ void SupervisorAgent::resetConversation() {
 void SupervisorAgent::stop() {
     m_queue.clear();
     m_hasActiveTurn = false;
+    m_retryTimer.stop();
     cleanupProcess();
 }
 
@@ -471,12 +490,27 @@ void SupervisorAgent::onUserPost(const std::string &turnKey,
 void SupervisorAgent::pumpQueue() {
     if (!m_config.primary || m_hasActiveTurn || m_queue.empty())
         return;
+    // Let a finished single-shot Codex process exit cleanly and release its
+    // app-server thread writer lock before spawning `codex exec resume`.
+    if (!m_persistent && m_pid > 0) {
+        int status = 0;
+        if (::waitpid(m_pid, &status, WNOHANG) > 0) {
+            m_pid = -1;
+            cleanupProcess();
+        } else {
+            setState("thinking");
+            if (!m_codexExitWait.active())
+                m_codexExitWait.start(500);
+            return;
+        }
+    }
     Turn next = std::move(m_queue.front());
     m_queue.pop_front();
     startTurn(next);
 }
 
 void SupervisorAgent::startTurn(const Turn &turn) {
+    m_retryTimer.stop();
     m_hasActiveTurn = true;
     m_activeTurn = turn;
     m_activeReplyText.clear();
@@ -484,6 +518,7 @@ void SupervisorAgent::startTurn(const Turn &turn) {
     m_activeActionSeq = 0;
     m_activeReplyPosted = false;
     m_retriedWithoutResume = false;
+    m_activeWriterRetries = 0;
     m_stderrBuf.clear();
     setState("thinking");
 
@@ -501,28 +536,34 @@ void SupervisorAgent::startTurn(const Turn &turn) {
         m_stdinBuf += msg.toCompactJson();
         m_stdinBuf.push_back('\n');
         onStdinWritable();
+        m_turnTimeout.start();
     } else {
-        cleanupProcess();
-        const std::vector<std::string> argv = buildArgv(&turn);
-        if (argv.empty()) {
-            finishActiveTurn(cliDisplayName(m_config.agent) + " (`" + m_config.agent + "`) isn't installed on "
-                                 + m_hostName + ". Install it or pick another CLI in Settings → Supervisor.",
-                             "error");
-            return;
-        }
-        if (!spawnProcess(argv, &error)) {
-            finishActiveTurn(error, "error");
-            return;
-        }
-        // Single-shot process doesn't need stdin open.
-        if (m_stdinFd >= 0) {
-            Loop::instance().unwatch(m_stdinWatch);
-            m_stdinWatch = 0;
-            ::close(m_stdinFd);
-            m_stdinFd = -1;
-        }
+        launchSingleShotTurn();
     }
+}
 
+void SupervisorAgent::launchSingleShotTurn() {
+    cleanupProcess();
+    m_stderrBuf.clear();
+    const std::vector<std::string> argv = buildArgv(&m_activeTurn);
+    if (argv.empty()) {
+        finishActiveTurn(cliDisplayName(m_config.agent) + " (`" + m_config.agent + "`) isn't installed on "
+                             + m_hostName + ". Install it or pick another CLI in Settings → Supervisor.",
+                         "error");
+        return;
+    }
+    std::string error;
+    if (!spawnProcess(argv, &error)) {
+        finishActiveTurn(error, "error");
+        return;
+    }
+    // Single-shot process doesn't need stdin open.
+    if (m_stdinFd >= 0) {
+        Loop::instance().unwatch(m_stdinWatch);
+        m_stdinWatch = 0;
+        ::close(m_stdinFd);
+        m_stdinFd = -1;
+    }
     m_turnTimeout.start();
 }
 
@@ -1017,11 +1058,16 @@ void SupervisorAgent::handleCodexEvent(const Value &ev) {
         const std::string msg = trimmed(ev["error"]["message"].toString().empty()
                                             ? ev["message"].toString()
                                             : ev["error"]["message"].toString());
+        if (retryOnActiveWriter(msg))
+            return;
         finishActiveTurn(enhanceModelError(msg.empty() ? "Codex turn failed." : msg, m_config.agent), "error");
     } else if (type == "error") {
         const std::string msg = trimmed(ev["message"].toString());
-        if (!msg.empty())
+        if (!msg.empty()) {
+            if (retryOnActiveWriter(msg))
+                return;
             finishActiveTurn(enhanceModelError(msg, m_config.agent), "error");
+        }
     }
 }
 
@@ -1041,10 +1087,19 @@ void SupervisorAgent::handleChildExited() {
         }
         m_pid = -1;
     }
+    // Drain any remaining stderr before closing the pipe so error checks see it.
+    onStderrReadable();
     cleanupProcess();
 
-    if (!m_hasActiveTurn)
+    if (!m_hasActiveTurn) {
+        if (!m_queue.empty()) {
+            Loop::instance().post([this, alive = std::weak_ptr<bool>(m_alive)] {
+                if (!alive.expired())
+                    pumpQueue();
+            });
+        }
         return;
+    }
 
     const std::string reply = trimmed(m_activeReplyText);
     if (!m_persistent && exitCode == 0 && !reply.empty()) {
@@ -1052,6 +1107,8 @@ void SupervisorAgent::handleChildExited() {
         return;
     }
     const std::string errLine = lastNonEmptyLine(m_stderrBuf);
+    if (retryOnActiveWriter(errLine))
+        return;
     if (retryWithoutResumeIfMissing(errLine))
         return;
     std::string msg = cliDisplayName(m_config.agent) + " exited";
@@ -1066,6 +1123,7 @@ void SupervisorAgent::handleChildExited() {
 
 void SupervisorAgent::cleanupProcess() {
     m_turnTimeout.stop();
+    m_codexExitWait.stop();
     if (m_stdinWatch) {
         Loop::instance().unwatch(m_stdinWatch);
         m_stdinWatch = 0;
@@ -1141,6 +1199,24 @@ void SupervisorAgent::emitAction(const std::string &summary) {
     m_post(batch);
 }
 
+bool SupervisorAgent::retryOnActiveWriter(const std::string &errorText) {
+    if (!m_hasActiveTurn || m_persistent || m_config.agent != "codex" || m_conversationId.empty()
+        || m_activeWriterRetries >= 3)
+        return false;
+    const std::string low = lowercase(errorText);
+    if (low.find("already has an active writer") == std::string::npos)
+        return false;
+    static constexpr int delaysMs[] = {400, 800, 1500};
+    const int delay = delaysMs[m_activeWriterRetries];
+    ++m_activeWriterRetries;
+    m_activeReplyText.clear();
+    m_stderrBuf.clear();
+    cleanupProcess();
+    setState("thinking");
+    m_retryTimer.start(delay);
+    return true;
+}
+
 bool SupervisorAgent::retryWithoutResumeIfMissing(const std::string &errorText) {
     if (!m_hasActiveTurn || m_conversationId.empty() || m_retriedWithoutResume)
         return false;
@@ -1152,6 +1228,7 @@ bool SupervisorAgent::retryWithoutResumeIfMissing(const std::string &errorText) 
     if (!missingSession)
         return false;
     m_retriedWithoutResume = true;
+    m_retryTimer.stop();
     m_conversationId.clear();
     saveState();
     cleanupProcess();
@@ -1164,6 +1241,7 @@ bool SupervisorAgent::retryWithoutResumeIfMissing(const std::string &errorText) 
 
 void SupervisorAgent::finishActiveTurn(const std::string &finalText, const std::string &status) {
     m_turnTimeout.stop();
+    m_retryTimer.stop();
     if (!m_hasActiveTurn)
         return;
     emitReplyUpdate(finalText, status);

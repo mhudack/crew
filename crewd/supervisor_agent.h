@@ -85,6 +85,7 @@ private:
     void setState(const std::string &state, const std::string &error = {});
     void pumpQueue();
     void startTurn(const Turn &turn);
+    void launchSingleShotTurn();
     bool ensureProcess(std::string *error);
     bool spawnProcess(const std::vector<std::string> &argv, std::string *error);
     void writeMcpConfigs();
@@ -108,6 +109,7 @@ private:
     void emitAction(const std::string &summary);
     void finishActiveTurn(const std::string &finalText, const std::string &status);
     bool retryWithoutResumeIfMissing(const std::string &errorText);
+    bool retryOnActiveWriter(const std::string &errorText);
 
     std::string m_stateDirectory;
     std::string m_stateFile;
@@ -135,6 +137,7 @@ private:
     int m_activeActionSeq = 0;
     bool m_activeReplyPosted = false;
     bool m_retriedWithoutResume = false;
+    int m_activeWriterRetries = 0;
 
     pid_t m_pid = -1;
     int m_stdinFd = -1;
@@ -148,6 +151,8 @@ private:
     std::string m_stderrBuf;
     bool m_persistent = false;
     Timer m_turnTimeout;
+    Timer m_codexExitWait;
+    Timer m_retryTimer;
 
     std::map<std::string, std::vector<std::string>> m_programOverrides;
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);

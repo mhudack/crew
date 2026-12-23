@@ -1082,5 +1082,109 @@ final class CrewdTests: XCTestCase {
             conn.screens[id]?.text.contains("ANSWERED:2:SQLite local:1") == true
         }
     }
+
+    func testCodexSupervisorWaitsForCleanExitAndRetriesActiveWriter() throws {
+        let crewd = try XCTUnwrap(ProcessInfo.processInfo.environment["CREWD"])
+        let binDir = folder.appendingPathComponent("codex-race-bin")
+        let stateDir = folder.appendingPathComponent("codex-race-state")
+        let lockFile = folder.appendingPathComponent("codex-writer.lock").path
+        let attemptFile = folder.appendingPathComponent("codex-t2-attempts").path
+        let abortedFile = folder.appendingPathComponent("codex-aborted").path
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        // Fake `codex` that:
+        // 1. Holds a writer lock for 120ms AFTER emitting `final_answer` (simulating turn.completed + app-server release).
+        //    If killed by SIGTERM during teardown, records `abortedFile`!
+        // 2. On Turn 2's very first attempt, simulates a transient `already has an active writer (code -32600)` error on stderr
+        //    even after clean exit, verifying crewd retries on the SAME thread without losing conversation ID or erroring.
+        let fakeCodex = binDir.appendingPathComponent("codex")
+        let script = """
+        #!/bin/sh
+        prompt="$CREW_SUPERVISOR_PROMPT"
+        if [ -f '\(lockFile)' ]; then
+          echo "Error: thread/resume: thread/resume failed: thread cx-race-1 already has an active writer (code -32600)" >&2
+          exit 1
+        fi
+        if [ "$prompt" = "turn two" ]; then
+          if [ ! -f '\(attemptFile)' ]; then
+            echo 1 > '\(attemptFile)'
+            echo "Error: thread/resume: thread/resume failed: thread cx-race-1 already has an active writer (code -32600)" >&2
+            exit 1
+          fi
+          echo "2:$CREW_SUPERVISOR_CONVERSATION" > '\(attemptFile)'
+          printf '{"type":"thread.started","thread_id":"cx-race-1"}\\n'
+          printf '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Second reply ok."}}\\n'
+          printf '{"type":"turn.completed"}\\n'
+          exit 0
+        fi
+        trap 'echo aborted > "\(abortedFile)"; rm -f "\(lockFile)"; exit 143' TERM
+        touch '\(lockFile)'
+        printf '{"type":"thread.started","thread_id":"cx-race-1"}\\n'
+        printf '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"First reply ok."}}\\n'
+        sleep 0.12
+        printf '{"type":"turn.completed"}\\n'
+        rm -f '\(lockFile)'
+        exit 0
+        """
+        try Data(script.utf8).write(to: fakeCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+
+        var env = environment
+        env["PATH"] = binDir.path + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        env["CREW_SOCKET"] = folder.appendingPathComponent("codex-race.sock").path
+        env["CREW_STATE"] = stateDir.path
+        let q = DispatchQueue(label: "crewkit-codex-race-test")
+        let conn = Connection(queue: q) { ProcessTransport(executable: crewd, environment: env) }
+        defer {
+            q.sync { conn.shutdown() }
+            Thread.sleep(forTimeInterval: 0.2)
+            q.sync { conn.disconnect() }
+        }
+        var entries: [JSON] = []
+        var lastStatus: JSON?
+        q.sync {
+            conn.onStream = { batch, reset, _ in
+                if reset { entries = batch } else { entries.append(contentsOf: batch) }
+            }
+            conn.onSupervisorStatus = { st in lastStatus = st }
+            conn.connect()
+        }
+        func waitFor(_ what: String, timeout: TimeInterval = 10, until cond: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if q.sync(execute: cond) { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTFail("Timed out waiting for \(what)")
+        }
+
+        waitFor("welcome") { conn.isConnected }
+        q.sync { conn.configureSupervisor(primary: true, agent: "codex", model: "") }
+        waitFor("codex idle") { lastStatus?["active"].bool == true && lastStatus?["agent"].string == "codex" }
+
+        // Post two turns back-to-back so turn two is queued while turn one is running.
+        q.sync {
+            conn.postToStream([
+                ["key": "u/race-1", "kind": "you", "text": "turn one", "at": 100],
+                ["key": "u/race-2", "kind": "you", "text": "turn two", "at": 101],
+            ])
+        }
+        waitFor("both replies done") {
+            let r1 = entries.last(where: { $0["key"].string == "r/u/race-1" })
+            let r2 = entries.last(where: { $0["key"].string == "r/u/race-2" })
+            return r1?["status"].string == "done" && r2?["status"].string == "done"
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abortedFile),
+                       "Turn 1 should finish cleanly without SIGTERM abort")
+        let r1 = q.sync { entries.last(where: { $0["key"].string == "r/u/race-1" }) }
+        let r2 = q.sync { entries.last(where: { $0["key"].string == "r/u/race-2" }) }
+        XCTAssertEqual(r1?["text"].string, "First reply ok.")
+        XCTAssertEqual(r2?["text"].string, "Second reply ok.")
+        let attemptContent = try String(contentsOfFile: attemptFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(attemptContent, "2:cx-race-1",
+                       "Retry should preserve the same Codex conversation/thread ID")
+    }
 }
 #endif

@@ -6266,7 +6266,7 @@ JSON
 
         rig.local()->send({{"t", "stream_post"},
                            {"entries", QCborArray{QCborMap{{"key", "u/4"}, {"kind", "you"}, {"text", "second codex"}}}}});
-        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/4").value("status").toString(), QString("done"), 1500);
+        QTRY_COMPARE_WITH_TIMEOUT(findEntry("r/u/4").value("status").toString(), QString("done"), 2500);
         QCOMPARE(findEntry("r/u/4").value("text").toString(), QString("Codex turn: second codex"));
 
         // 5. Clearing the stream resets conversation memory cleanly.
