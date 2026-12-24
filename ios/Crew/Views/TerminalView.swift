@@ -107,7 +107,7 @@ struct TerminalView: View {
     @State private var jump = 0
     @State private var loaded = false
     @State private var showingPhotoPicker = false
-    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var uploadingImage = false
     @State private var uploadError: String?
 
@@ -134,7 +134,8 @@ struct TerminalView: View {
             onTyping: onTyping,
             onMessage: onMessage,
             onAttachImage: { showingPhotoPicker = true },
-            onPasteImage: { image in upload(image: image) })
+            onPasteImages: { images in upload(images: images) },
+            onPasteImageProviders: { providers in upload(providers: providers) })
             .overlay(alignment: .bottomTrailing) {
                 if !following {
                     Button {
@@ -156,13 +157,26 @@ struct TerminalView: View {
                 }
             }
             .background(Color(uiColor: resolvedTheme.background))
-            .photosPicker(isPresented: $showingPhotoPicker, selection: $pickedPhoto, matching: .images)
-            .onChange(of: pickedPhoto) { _, item in
-                guard let item else { return }
-                pickedPhoto = nil
+            .photosPicker(
+                isPresented: $showingPhotoPicker,
+                selection: $pickedPhotos,
+                maxSelectionCount: PendingImageAttachment.maxPerMessage,
+                matching: .images
+            )
+            .onChange(of: pickedPhotos) { _, items in
+                guard !items.isEmpty else { return }
+                let batch = Array(items.prefix(PendingImageAttachment.maxPerMessage))
+                pickedPhotos = []
                 Task {
-                    guard let data = try? await item.loadTransferable(type: Data.self),
-                          let prepared = PendingImageAttachment.prepare(from: data) else { return }
+                    var prepared: [PendingImageAttachment] = []
+                    for item in batch {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let ready = await Task.detached(priority: .userInitiated, operation: {
+                               PendingImageAttachment.prepare(from: data)
+                           }).value {
+                            prepared.append(ready)
+                        }
+                    }
                     await uploadPrepared(prepared)
                 }
             }
@@ -177,19 +191,47 @@ struct TerminalView: View {
             .onDisappear { host.detach(id) }
     }
 
-    private func upload(image: UIImage) {
+    private func upload(images: [UIImage]) {
+        let batch = Array(images.prefix(PendingImageAttachment.maxPerMessage))
+        guard !batch.isEmpty else { return }
         Task {
-            guard let prepared = PendingImageAttachment.prepare(from: image) else { return }
+            let prepared = await Task.detached(priority: .userInitiated) {
+                batch.compactMap { PendingImageAttachment.prepare(from: $0) }
+            }.value
+            await uploadPrepared(prepared)
+        }
+    }
+
+    private func upload(providers: [NSItemProvider]) {
+        let batch = Array(providers.prefix(PendingImageAttachment.maxPerMessage))
+        guard !batch.isEmpty else { return }
+        Task {
+            var prepared: [PendingImageAttachment] = []
+            for provider in batch {
+                if let ready = await PendingImageAttachment.loadPrepared(from: provider) {
+                    prepared.append(ready)
+                }
+            }
             await uploadPrepared(prepared)
         }
     }
 
     @MainActor
-    private func uploadPrepared(_ prepared: PendingImageAttachment) async {
+    private func uploadPrepared(_ prepared: [PendingImageAttachment]) async {
+        guard !prepared.isEmpty else { return }
         uploadingImage = true
         defer { uploadingImage = false }
         do {
-            _ = try await host.pasteImage(id, data: prepared.data, ext: prepared.ext)
+            for (index, item) in prepared.enumerated() {
+                if index > 0 {
+                    host.paste(id, " ")
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+                _ = try await host.pasteImage(id, data: item.data, ext: item.ext)
+                if index + 1 < prepared.count {
+                    try? await Task.sleep(for: .milliseconds(90))
+                }
+            }
         } catch {
             uploadError = error.localizedDescription
         }
@@ -211,7 +253,8 @@ private struct TerminalSurfaceView: UIViewRepresentable {
     let onTyping: (Bool) -> Void
     let onMessage: () -> Void
     let onAttachImage: () -> Void
-    let onPasteImage: (UIImage) -> Void
+    let onPasteImages: ([UIImage]) -> Void
+    let onPasteImageProviders: ([NSItemProvider]) -> Void
 
     final class Coordinator {
         var host: HostModel?
@@ -268,7 +311,8 @@ private struct TerminalSurfaceView: UIViewRepresentable {
         surface.onZoom = onZoom
         surface.onMessage = onMessage
         surface.onAttachImage = onAttachImage
-        surface.onPasteImage = onPasteImage
+        surface.onPasteImages = onPasteImages
+        surface.onPasteImageProviders = onPasteImageProviders
         surface.configure(theme: theme, fontSize: CGFloat(fontSize), fontChoice: fontChoice)
         if jump != coordinator.jump {
             coordinator.jump = jump
@@ -306,7 +350,8 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     var onTyping: ((Bool) -> Void)?
     var onMessage: (() -> Void)?
     var onAttachImage: (() -> Void)?
-    var onPasteImage: ((UIImage) -> Void)?
+    var onPasteImages: (([UIImage]) -> Void)?
+    var onPasteImageProviders: (([NSItemProvider]) -> Void)?
 
     private var screen: Screen?
     private var theme = TerminalTheme.midnight
@@ -673,10 +718,19 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     }
 
     func pasteClipboard() {
+        if UIPasteboard.general.hasImages {
+            let payload = PendingImageAttachment.clipboardImagesAndProviders()
+            if !payload.images.isEmpty {
+                onPasteImages?(payload.images)
+                return
+            }
+            if !payload.providers.isEmpty {
+                onPasteImageProviders?(payload.providers)
+                return
+            }
+        }
         if let text = UIPasteboard.general.string, !text.isEmpty {
             onPaste?(text)
-        } else if let image = UIPasteboard.general.image {
-            onPasteImage?(image)
         }
     }
 

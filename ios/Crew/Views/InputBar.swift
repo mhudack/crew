@@ -1,5 +1,6 @@
 import CrewKit
 import SwiftUI
+import UIKit
 
 /// A message written, or dictated, in full before it goes: sent as one
 /// paste, then Enter, the way a person types one.
@@ -7,8 +8,9 @@ struct MessageSheet: View {
     let host: HostModel
     let id: String
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
+    @State private var focused = false
     @State private var attachments: [PendingImageAttachment] = []
+    @State private var loadingImageCount = 0
     @State private var isUploading = false
     @State private var uploadError: String?
 
@@ -18,17 +20,25 @@ struct MessageSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
-                ScrollView {
-                    TextField("Message", text: draft, axis: .vertical)
-                        .lineLimit(3...)
-                        .textInputAutocapitalization(.sentences)
-                        .focused($focused)
-                        .padding()
-                }
+                ComposerTextInput(
+                    placeholder: "Message",
+                    text: draft,
+                    isFocused: $focused,
+                    attachments: $attachments,
+                    loadingCount: $loadingImageCount,
+                    imagesDisabled: host.state != .connected || isUploading,
+                    minLines: 3,
+                    maxLines: nil,
+                    contentInsets: UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+                )
             }
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 12) {
-                    ImageAttachButton(attachments: $attachments, disabled: host.state != .connected || isUploading)
+                    ImageAttachButton(
+                        attachments: $attachments,
+                        loadingCount: $loadingImageCount,
+                        disabled: host.state != .connected || isUploading
+                    )
                     Label("Tap the microphone on the keyboard to dictate.", systemImage: "mic")
                         .font(.footnote)
                         .foregroundStyle(.secondary)

@@ -117,12 +117,13 @@ struct SupervisorChatView: View {
     @AppStorage("supervisorPreferredMode") private var preferredModeRaw = SupervisorMode.text.rawValue
     @State private var draft = ""
     @State private var attachments: [PendingImageAttachment] = []
+    @State private var loadingImageCount = 0
     @State private var isUploading = false
     @State private var uploadError: String?
     @State private var confirmingClear = false
     @State private var pinnedToBottom = true
     @State private var scrollToBottomNonce = 0
-    @FocusState private var inputFocused: Bool
+    @State private var inputFocused = false
 
     private var mode: SupervisorMode {
         SupervisorMode(rawValue: preferredModeRaw) ?? .text
@@ -334,17 +335,25 @@ struct SupervisorChatView: View {
             Divider()
             AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
             HStack(alignment: .bottom, spacing: 8) {
-                ImageAttachButton(attachments: $attachments, disabled: isUploading || voice.stream.place != .connected)
+                ImageAttachButton(
+                    attachments: $attachments,
+                    loadingCount: $loadingImageCount,
+                    disabled: isUploading || voice.stream.place != .connected
+                )
 
-                TextField("Message the Supervisor, @ for an agent", text: $draft, axis: .vertical)
-                    .lineLimit(1...4)
-                    .textFieldStyle(.plain)
-                    .focused($inputFocused)
-                    .submitLabel(.send)
-                    .onSubmit(send)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                ComposerTextInput(
+                    placeholder: "Message the Supervisor, @ for an agent",
+                    text: $draft,
+                    isFocused: $inputFocused,
+                    attachments: $attachments,
+                    loadingCount: $loadingImageCount,
+                    imagesDisabled: isUploading || voice.stream.place != .connected,
+                    minLines: 1,
+                    maxLines: 4,
+                    returnKeyType: .send,
+                    onSubmit: send
+                )
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 if isUploading {
                     ProgressView()

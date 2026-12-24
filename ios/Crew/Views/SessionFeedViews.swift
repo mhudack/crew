@@ -35,7 +35,7 @@ struct SessionFeedContainer: View {
     @State private var pinnedToBottom = true
     @State private var scrollToBottomNonce = 0
     @State private var checkTerminal = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
 
     var body: some View {
         let agent = host.agent(id)
@@ -707,11 +707,12 @@ private struct SessionComposer: View {
     let host: HostModel
     let id: String
     let agent: Agent?
-    var focused: FocusState<Bool>.Binding
+    @Binding var focused: Bool
     let onSend: () -> Void
     let onStartVoice: () -> Void
 
     @State private var attachments: [PendingImageAttachment] = []
+    @State private var loadingImageCount = 0
     @State private var isUploading = false
     @State private var uploadError: String?
 
@@ -729,15 +730,23 @@ private struct SessionComposer: View {
             AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
 
             HStack(alignment: .bottom, spacing: 8) {
-                ImageAttachButton(attachments: $attachments, disabled: !connected || isUploading)
+                ImageAttachButton(
+                    attachments: $attachments,
+                    loadingCount: $loadingImageCount,
+                    disabled: !connected || isUploading
+                )
 
-                TextField("Message \(agent?.name ?? "agent")…", text: draft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .textInputAutocapitalization(.sentences)
-                    .focused(focused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                ComposerTextInput(
+                    placeholder: "Message \(agent?.name ?? "agent")…",
+                    text: draft,
+                    isFocused: $focused,
+                    attachments: $attachments,
+                    loadingCount: $loadingImageCount,
+                    imagesDisabled: !connected || isUploading,
+                    minLines: 1,
+                    maxLines: 5
+                )
+                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 if isUploading {
                     ProgressView()

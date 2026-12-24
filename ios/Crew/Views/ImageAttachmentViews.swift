@@ -1,10 +1,14 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// An image picked from Photos, Camera, or the clipboard, already resized and
 /// compressed for fast upload over SSH to `crewd`.
 struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
+    /// Matches `crewd/stream.cpp`'s 8-image cap per turn.
+    static let maxPerMessage = 8
+
     let id = UUID()
     let data: Data
     let ext: String
@@ -30,6 +34,99 @@ struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
         }
         let thumb = resized(normalized, maxDimension: 320)
         return PendingImageAttachment(data: jpeg, ext: "jpg", mime: "image/jpeg", thumbnail: thumb)
+    }
+
+    /// Reads all images currently on the general pasteboard, falling back to
+    /// image item providers for formats like WebP/HEIC that `.images` may skip.
+    @MainActor
+    static func clipboardImagesAndProviders() -> (images: [UIImage], providers: [NSItemProvider]) {
+        if let images = UIPasteboard.general.images, !images.isEmpty {
+            return (images, [])
+        }
+        let providers = UIPasteboard.general.itemProviders.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
+            $0.canLoadObject(ofClass: UIImage.self)
+        }
+        return ([], providers)
+    }
+
+    /// Compresses one or more pasted `UIImage`s off the main thread in order and
+    /// appends them up to `maxCount`.
+    @MainActor
+    static func appendImages(
+        _ images: [UIImage],
+        to attachments: Binding<[PendingImageAttachment]>,
+        loadingCount: Binding<Int>,
+        maxCount: Int = PendingImageAttachment.maxPerMessage
+    ) {
+        let remaining = max(0, maxCount - attachments.wrappedValue.count)
+        let batch = Array(images.prefix(remaining))
+        guard !batch.isEmpty else { return }
+        loadingCount.wrappedValue += batch.count
+        Task { @MainActor in
+            let prepared = await Task.detached(priority: .userInitiated) {
+                batch.compactMap { PendingImageAttachment.prepare(from: $0) }
+            }.value
+            loadingCount.wrappedValue = max(0, loadingCount.wrappedValue - batch.count)
+            let slots = max(0, maxCount - attachments.wrappedValue.count)
+            guard slots > 0, !prepared.isEmpty else { return }
+            attachments.wrappedValue.append(contentsOf: prepared.prefix(slots))
+        }
+    }
+
+    /// Loads one or more pasted `NSItemProvider` images in order, compresses
+    /// them off the main thread, and appends them up to `maxCount`.
+    @MainActor
+    static func appendImageProviders(
+        _ providers: [NSItemProvider],
+        to attachments: Binding<[PendingImageAttachment]>,
+        loadingCount: Binding<Int>,
+        maxCount: Int = PendingImageAttachment.maxPerMessage
+    ) {
+        let remaining = max(0, maxCount - attachments.wrappedValue.count)
+        let batch = Array(providers.prefix(remaining))
+        guard !batch.isEmpty else { return }
+        loadingCount.wrappedValue += batch.count
+        Task { @MainActor in
+            var prepared: [PendingImageAttachment] = []
+            for provider in batch {
+                if let item = await loadPrepared(from: provider) {
+                    prepared.append(item)
+                }
+            }
+            loadingCount.wrappedValue = max(0, loadingCount.wrappedValue - batch.count)
+            let slots = max(0, maxCount - attachments.wrappedValue.count)
+            guard slots > 0, !prepared.isEmpty else { return }
+            attachments.wrappedValue.append(contentsOf: prepared.prefix(slots))
+        }
+    }
+
+    static func loadPrepared(from provider: NSItemProvider) async -> PendingImageAttachment? {
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            let data: Data? = await withCheckedContinuation { continuation in
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    continuation.resume(returning: data)
+                }
+            }
+            if let data {
+                return await Task.detached(priority: .userInitiated) {
+                    PendingImageAttachment.prepare(from: data)
+                }.value
+            }
+        }
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            let image: UIImage? = await withCheckedContinuation { continuation in
+                _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    continuation.resume(returning: object as? UIImage)
+                }
+            }
+            if let image {
+                return await Task.detached(priority: .userInitiated) {
+                    PendingImageAttachment.prepare(from: image)
+                }.value
+            }
+        }
+        return nil
     }
 
     nonisolated private static func resized(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
@@ -105,13 +202,13 @@ final class UploadedImageCache {
 /// Clipboard image paste.
 struct ImageAttachButton: View {
     @Binding var attachments: [PendingImageAttachment]
-    var maxCount: Int = 4
+    @Binding var loadingCount: Int
+    var maxCount: Int = PendingImageAttachment.maxPerMessage
     var disabled: Bool = false
 
     @State private var showingPhotos = false
     @State private var showingCamera = false
     @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var loadingCount = 0
 
     private var remainingSlots: Int { max(0, maxCount - attachments.count) }
 
@@ -137,7 +234,10 @@ struct ImageAttachButton: View {
                 Button {
                     pasteFromClipboard()
                 } label: {
-                    Label("Paste Image", systemImage: "doc.on.clipboard")
+                    Label(
+                        UIPasteboard.general.numberOfItems > 1 ? "Paste Images" : "Paste Image",
+                        systemImage: "doc.on.clipboard"
+                    )
                 }
                 .disabled(remainingSlots == 0)
             }
@@ -170,55 +270,384 @@ struct ImageAttachButton: View {
         }
         .fullScreenCover(isPresented: $showingCamera) {
             CameraImagePicker { image in
-                guard remainingSlots > 0 else { return }
-                loadingCount += 1
-                Task.detached(priority: .userInitiated) {
-                    let prepared = PendingImageAttachment.prepare(from: image)
-                    await MainActor.run {
-                        loadingCount = max(0, loadingCount - 1)
-                        if let prepared, attachments.count < maxCount {
-                            attachments.append(prepared)
-                        }
-                    }
-                }
+                PendingImageAttachment.appendImages(
+                    [image],
+                    to: $attachments,
+                    loadingCount: $loadingCount,
+                    maxCount: maxCount
+                )
             }
             .ignoresSafeArea()
         }
     }
 
     private func loadPickedItems(_ items: [PhotosPickerItem]) {
-        loadingCount += items.count
-        for item in items {
-            Task {
-                let raw = try? await item.loadTransferable(type: Data.self)
-                var prepared: PendingImageAttachment? = nil
-                if let raw {
-                    prepared = await Task.detached(priority: .userInitiated) {
+        let batch = Array(items.prefix(remainingSlots))
+        guard !batch.isEmpty else { return }
+        loadingCount += batch.count
+        Task { @MainActor in
+            var prepared: [PendingImageAttachment] = []
+            for item in batch {
+                if let raw = try? await item.loadTransferable(type: Data.self) {
+                    let ready = await Task.detached(priority: .userInitiated) {
                         PendingImageAttachment.prepare(from: raw)
                     }.value
-                }
-                await MainActor.run {
-                    loadingCount = max(0, loadingCount - 1)
-                    if let prepared, attachments.count < maxCount {
-                        attachments.append(prepared)
+                    if let ready {
+                        prepared.append(ready)
                     }
+                }
+            }
+            loadingCount = max(0, loadingCount - batch.count)
+            let slots = max(0, maxCount - attachments.count)
+            guard slots > 0, !prepared.isEmpty else { return }
+            attachments.append(contentsOf: prepared.prefix(slots))
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard remainingSlots > 0 else { return }
+        let payload = PendingImageAttachment.clipboardImagesAndProviders()
+        if !payload.images.isEmpty {
+            PendingImageAttachment.appendImages(
+                payload.images,
+                to: $attachments,
+                loadingCount: $loadingCount,
+                maxCount: maxCount
+            )
+        } else if !payload.providers.isEmpty {
+            PendingImageAttachment.appendImageProviders(
+                payload.providers,
+                to: $attachments,
+                loadingCount: $loadingCount,
+                maxCount: maxCount
+            )
+        }
+    }
+}
+
+/// Multi-line composer text input backed by `UITextView` that natively accepts
+/// pasting single or multiple images directly from the iOS edit menu, `⌘V`,
+/// three-finger paste, or Universal Clipboard — alongside normal text paste.
+struct ComposerTextInput: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    @Binding var attachments: [PendingImageAttachment]
+    @Binding var loadingCount: Int
+    var maxImages: Int = PendingImageAttachment.maxPerMessage
+    var imagesDisabled: Bool = false
+    var minLines: Int = 1
+    var maxLines: Int? = 5
+    var contentInsets: UIEdgeInsets = UIEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
+    var returnKeyType: UIReturnKeyType = .default
+    var onSubmit: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> PasteableTextView {
+        let view = PasteableTextView(frame: .zero, textContainer: nil)
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = UIFont.preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = .label
+        view.autocapitalizationType = .sentences
+        view.autocorrectionType = .default
+        view.isScrollEnabled = true
+        view.alwaysBounceVertical = false
+        view.textContainer.lineFragmentPadding = 0
+        view.textContainerInset = contentInsets
+        view.returnKeyType = returnKeyType
+        view.enablesReturnKeyAutomatically = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.placeholder = placeholder
+        view.clampsScrollOffsetWhenFitting = maxLines != nil
+        view.text = text
+        configureCallbacks(view, coordinator: context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ uiView: PasteableTextView, context: Context) {
+        context.coordinator.parent = self
+        configureCallbacks(uiView, coordinator: context.coordinator)
+
+        if uiView.placeholder != placeholder {
+            uiView.placeholder = placeholder
+        }
+        if uiView.textContainerInset != contentInsets {
+            uiView.textContainerInset = contentInsets
+            uiView.setNeedsLayout()
+        }
+        if uiView.returnKeyType != returnKeyType {
+            uiView.returnKeyType = returnKeyType
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
+        uiView.clampsScrollOffsetWhenFitting = maxLines != nil
+
+        let canAccept = !imagesDisabled && attachments.count < maxImages
+        uiView.canAcceptImages = canAccept
+
+        // Never overwrite active IME/dictation composition.
+        if uiView.markedTextRange == nil && uiView.text != text {
+            uiView.text = text
+            uiView.invalidateIntrinsicContentSize()
+        }
+        uiView.accessibilityLabel = text.isEmpty ? placeholder : nil
+
+        if let pending = context.coordinator.pendingFocusFromUIKit {
+            if isFocused == pending {
+                context.coordinator.pendingFocusFromUIKit = nil
+            }
+        } else {
+            uiView.wantsFocus = isFocused
+            if isFocused && !uiView.isFirstResponder && uiView.window != nil {
+                DispatchQueue.main.async {
+                    guard uiView.wantsFocus, uiView.window != nil, !uiView.isFirstResponder else { return }
+                    uiView.becomeFirstResponder()
+                }
+            } else if !isFocused && uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    guard !uiView.wantsFocus, uiView.isFirstResponder else { return }
+                    uiView.resignFirstResponder()
                 }
             }
         }
     }
 
-    private func pasteFromClipboard() {
-        guard remainingSlots > 0, let image = UIPasteboard.general.image else { return }
-        loadingCount += 1
-        Task.detached(priority: .userInitiated) {
-            let prepared = PendingImageAttachment.prepare(from: image)
-            await MainActor.run {
-                loadingCount = max(0, loadingCount - 1)
-                if let prepared, attachments.count < maxCount {
-                    attachments.append(prepared)
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PasteableTextView, context: Context) -> CGSize? {
+        let font = uiView.font ?? UIFont.preferredFont(forTextStyle: .body)
+        let insets = uiView.textContainerInset
+        let verticalPadding = insets.top + insets.bottom
+        let minHeight = ceil(font.lineHeight * CGFloat(max(1, minLines)) + verticalPadding)
+        let width = proposal.width ?? uiView.bounds.width
+        guard width.isFinite, width > 0 else {
+            return CGSize(width: 200, height: minHeight)
+        }
+        let fitting = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        if let maxLines {
+            let maxHeight = ceil(font.lineHeight * CGFloat(max(minLines, maxLines)) + verticalPadding)
+            return CGSize(width: width, height: min(max(fitting, minHeight), maxHeight))
+        }
+        if let proposedHeight = proposal.height, proposedHeight.isFinite, proposedHeight > 0 {
+            return CGSize(width: width, height: max(minHeight, proposedHeight))
+        }
+        return CGSize(width: width, height: max(fitting, minHeight))
+    }
+
+    private func configureCallbacks(_ uiView: PasteableTextView, coordinator: Coordinator) {
+        uiView.onPasteImages = { [weak coordinator] images in
+            guard let coordinator else { return }
+            let parent = coordinator.parent
+            PendingImageAttachment.appendImages(
+                images,
+                to: parent.$attachments,
+                loadingCount: parent.$loadingCount,
+                maxCount: parent.maxImages
+            )
+        }
+        uiView.onPasteImageProviders = { [weak coordinator] providers in
+            guard let coordinator else { return }
+            let parent = coordinator.parent
+            PendingImageAttachment.appendImageProviders(
+                providers,
+                to: parent.$attachments,
+                loadingCount: parent.$loadingCount,
+                maxCount: parent.maxImages
+            )
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ComposerTextInput
+        var pendingFocusFromUIKit: Bool?
+
+        init(_ parent: ComposerTextInput) {
+            self.parent = parent
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if !parent.isFocused {
+                pendingFocusFromUIKit = true
+                DispatchQueue.main.async {
+                    self.parent.isFocused = true
                 }
             }
         }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.isFocused {
+                pendingFocusFromUIKit = false
+                DispatchQueue.main.async {
+                    self.parent.isFocused = false
+                }
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            let updated = textView.text ?? ""
+            if let pasteable = textView as? PasteableTextView {
+                pasteable.updatePlaceholderVisibility()
+            }
+            if parent.text != updated {
+                parent.text = updated
+            }
+            textView.invalidateIntrinsicContentSize()
+        }
+
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            if let onSubmit = parent.onSubmit, text == "\n", textView.markedTextRange == nil {
+                onSubmit()
+                return false
+            }
+            return true
+        }
+    }
+}
+
+final class PasteableTextView: UITextView {
+    private let placeholderLabel = UILabel()
+
+    var wantsFocus = false
+    var clampsScrollOffsetWhenFitting = true
+    var onPasteImages: (([UIImage]) -> Void)?
+    var onPasteImageProviders: (([NSItemProvider]) -> Void)?
+
+    var canAcceptImages = true {
+        didSet {
+            if oldValue != canAcceptImages {
+                updatePasteConfiguration()
+            }
+        }
+    }
+
+    var placeholder: String = "" {
+        didSet {
+            placeholderLabel.text = placeholder
+            updatePlaceholderVisibility()
+        }
+    }
+
+    override var text: String! {
+        didSet {
+            updatePlaceholderVisibility()
+        }
+    }
+
+    override var font: UIFont? {
+        didSet {
+            placeholderLabel.font = font
+        }
+    }
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        placeholderLabel.font = font ?? UIFont.preferredFont(forTextStyle: .body)
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        placeholderLabel.textColor = .placeholderText
+        placeholderLabel.numberOfLines = 1
+        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.isAccessibilityElement = false
+        addSubview(placeholderLabel)
+        updatePasteConfiguration()
+        updatePlaceholderVisibility()
+    }
+
+    private func updatePasteConfiguration() {
+        var types = [UTType.plainText.identifier]
+        if canAcceptImages {
+            types.insert(UTType.image.identifier, at: 0)
+        }
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: types)
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !(text ?? "").isEmpty
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if wantsFocus, window != nil, !isFirstResponder {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.wantsFocus, self.window != nil, !self.isFirstResponder else { return }
+                self.becomeFirstResponder()
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let inset = textContainerInset
+        let padding = textContainer.lineFragmentPadding
+        let x = inset.left + padding
+        let width = max(0, bounds.width - inset.left - inset.right - padding * 2)
+        let lineHeight = (placeholderLabel.font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
+        placeholderLabel.frame = CGRect(x: x, y: inset.top, width: width, height: ceil(lineHeight))
+        if clampsScrollOffsetWhenFitting, contentSize.height <= bounds.height + 1, contentOffset.y != 0 {
+            contentOffset = .zero
+        }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            if canAcceptImages && UIPasteboard.general.hasImages {
+                return true
+            }
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if canAcceptImages && UIPasteboard.general.hasImages {
+            let payload = PendingImageAttachment.clipboardImagesAndProviders()
+            if !payload.images.isEmpty {
+                onPasteImages?(payload.images)
+                return
+            }
+            if !payload.providers.isEmpty {
+                onPasteImageProviders?(payload.providers)
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+        if canAcceptImages && itemProviders.contains(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
+            $0.canLoadObject(ofClass: UIImage.self)
+        }) {
+            return true
+        }
+        return super.canPaste(itemProviders)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        if canAcceptImages {
+            let imageProviders = itemProviders.filter {
+                $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
+                $0.canLoadObject(ofClass: UIImage.self)
+            }
+            if !imageProviders.isEmpty {
+                onPasteImageProviders?(imageProviders)
+                return
+            }
+        }
+        super.paste(itemProviders: itemProviders)
     }
 }
 
