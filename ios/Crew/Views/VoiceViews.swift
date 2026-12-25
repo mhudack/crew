@@ -383,6 +383,7 @@ struct SupervisorChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
         }
+        .frame(maxWidth: .infinity)
         .background(.bar)
     }
 

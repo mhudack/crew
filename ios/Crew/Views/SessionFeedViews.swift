@@ -784,6 +784,7 @@ private struct SessionComposer: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
         }
+        .frame(maxWidth: .infinity)
         .background(.bar)
         .alert("Couldn't upload image", isPresented: Binding(
             get: { uploadError != nil },

@@ -328,7 +328,7 @@ struct ImageAttachButton: View {
 /// Multi-line composer text input backed by `UITextView` that natively accepts
 /// pasting single or multiple images directly from the iOS edit menu, `⌘V`,
 /// three-finger paste, or Universal Clipboard — alongside normal text paste.
-struct ComposerTextInput: UIViewRepresentable {
+struct ComposerTextInput: View {
     let placeholder: String
     @Binding var text: String
     @Binding var isFocused: Bool
@@ -341,6 +341,39 @@ struct ComposerTextInput: UIViewRepresentable {
     var contentInsets: UIEdgeInsets = UIEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
     var returnKeyType: UIReturnKeyType = .default
     var onSubmit: (() -> Void)? = nil
+
+    var body: some View {
+        ComposerTextViewRepresentable(
+            placeholder: placeholder,
+            text: $text,
+            isFocused: $isFocused,
+            attachments: $attachments,
+            loadingCount: $loadingCount,
+            maxImages: maxImages,
+            imagesDisabled: imagesDisabled,
+            minLines: minLines,
+            maxLines: maxLines,
+            contentInsets: contentInsets,
+            returnKeyType: returnKeyType,
+            onSubmit: onSubmit
+        )
+        .frame(maxWidth: .infinity, maxHeight: maxLines == nil ? CGFloat.infinity : nil)
+    }
+}
+
+private struct ComposerTextViewRepresentable: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    @Binding var attachments: [PendingImageAttachment]
+    @Binding var loadingCount: Int
+    var maxImages: Int
+    var imagesDisabled: Bool
+    var minLines: Int
+    var maxLines: Int?
+    var contentInsets: UIEdgeInsets
+    var returnKeyType: UIReturnKeyType
+    var onSubmit: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -424,19 +457,34 @@ struct ComposerTextInput: UIViewRepresentable {
         let insets = uiView.textContainerInset
         let verticalPadding = insets.top + insets.bottom
         let minHeight = ceil(font.lineHeight * CGFloat(max(1, minLines)) + verticalPadding)
-        let width = proposal.width ?? uiView.bounds.width
-        guard width.isFinite, width > 0 else {
-            return CGSize(width: 200, height: minHeight)
+
+        func measuredHeight(for width: CGFloat) -> CGFloat {
+            let fitting = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+            if let maxLines {
+                let maxHeight = ceil(font.lineHeight * CGFloat(max(minLines, maxLines)) + verticalPadding)
+                return min(max(fitting, minHeight), maxHeight)
+            }
+            if let proposedHeight = proposal.height, proposedHeight.isFinite, proposedHeight > 0 {
+                return max(minHeight, proposedHeight)
+            }
+            return max(fitting, minHeight)
         }
-        let fitting = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
-        if let maxLines {
-            let maxHeight = ceil(font.lineHeight * CGFloat(max(minLines, maxLines)) + verticalPadding)
-            return CGSize(width: width, height: min(max(fitting, minHeight), maxHeight))
+
+        if let proposedWidth = proposal.width {
+            if proposedWidth <= 0 {
+                return CGSize(width: 0, height: minHeight)
+            }
+            if proposedWidth.isFinite {
+                return CGSize(width: proposedWidth, height: measuredHeight(for: proposedWidth))
+            }
+            // SwiftUI's outer `.frame(maxWidth: .infinity)` handles infinite
+            // width flexibility; keep the UIView measurement finite.
+            let fallbackWidth = uiView.bounds.width > 0 ? uiView.bounds.width : 200
+            return CGSize(width: fallbackWidth, height: measuredHeight(for: fallbackWidth))
         }
-        if let proposedHeight = proposal.height, proposedHeight.isFinite, proposedHeight > 0 {
-            return CGSize(width: width, height: max(minHeight, proposedHeight))
-        }
-        return CGSize(width: width, height: max(fitting, minHeight))
+
+        let idealWidth = uiView.bounds.width > 0 ? uiView.bounds.width : 200
+        return CGSize(width: idealWidth, height: measuredHeight(for: idealWidth))
     }
 
     private func configureCallbacks(_ uiView: PasteableTextView, coordinator: Coordinator) {
@@ -463,10 +511,10 @@ struct ComposerTextInput: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
-        var parent: ComposerTextInput
+        var parent: ComposerTextViewRepresentable
         var pendingFocusFromUIKit: Bool?
 
-        init(_ parent: ComposerTextInput) {
+        init(_ parent: ComposerTextViewRepresentable) {
             self.parent = parent
         }
 
