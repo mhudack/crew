@@ -63,11 +63,14 @@ targets:
       path: Crew/Crew.entitlements
       properties:
         aps-environment: production
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.hudack.crew
     dependencies:
       - package: CrewKit
         product: CrewKit
       - package: CrewKit
         product: CrewSSH
+      - target: CrewShare
     settings:
       base:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -90,3 +93,47 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: YES
+
+  CrewShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: CrewShare
+    info:
+      path: CrewShare/Info.plist
+      properties:
+        CFBundleDisplayName: Crew
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 8
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+    entitlements:
+      path: CrewShare/CrewShare.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)com.hudack.crew
+    dependencies:
+      - package: CrewKit
+        product: CrewKit
+      - package: CrewKit
+        product: CrewSSH
+    settings:
+      base:
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.hudack.crew.share
+        PRODUCT_NAME: CrewShare
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Crew
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Crew connects to your computers over ssh to send shared items to your agents."
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES

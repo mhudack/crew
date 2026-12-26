@@ -59,6 +59,10 @@ jobs:
           test -f "$app/prompt.md"
           test -f "$app/crewd-bundle.tar.gz"
           test -f "$app/JetBrainsMono-Regular.ttf"
+          test -d "$app/PlugIns/CrewShare.appex"
+          ext_plist="$app/PlugIns/CrewShare.appex/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ext_plist")" = 4242
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$ext_plist" | grep -qx com.apple.share-services
 
       - name: Keep the generated project
         if: always()
@@ -68,3 +72,4 @@ jobs:
           path: |
             ios/Crew.xcodeproj/project.pbxproj
             ios/Crew/Info.plist
+            ios/CrewShare/Info.plist

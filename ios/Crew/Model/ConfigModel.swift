@@ -14,6 +14,7 @@ final class ConfigModel {
 
     @ObservationIgnored private let store: FlatConfigStore
     @ObservationIgnored weak var sync: SyncModel?
+    @ObservationIgnored var onSupervisorConfigChanged: (() -> Void)?
 
     init(directory: URL? = nil) {
         let dir = directory ?? Self.defaultDirectory()
@@ -132,6 +133,9 @@ final class ConfigModel {
             iosConfig = updatedIos
             store.write(target: "ios", doc: updatedIos)
             pushTarget("ios", doc: updatedIos)
+            if key.hasPrefix("supervisor.") {
+                onSupervisorConfigChanged?()
+            }
         }
         return outcome.response
     }
@@ -172,6 +176,7 @@ final class ConfigModel {
             if merged != iosConfig {
                 iosConfig = merged
                 store.write(target: "ios", doc: merged)
+                onSupervisorConfigChanged?()
             }
         }
     }

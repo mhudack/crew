@@ -44,6 +44,10 @@ final class AppModel {
     @ObservationIgnored private var fleetTracked: [String: JSON] = [:]
     /// Sync model that mirrors local directory edits to the hub when signed in.
     @ObservationIgnored weak var sync: SyncModel?
+    /// Config model for Supervisor primary/agent metadata in the Share Extension snapshot.
+    @ObservationIgnored weak var config: ConfigModel?
+    @ObservationIgnored private var shareSnapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPublishedShareSnapshot: ShareSnapshot?
 
     init() {
         do {
@@ -69,6 +73,7 @@ final class AppModel {
             self?.onAgentsChanged?()
             self?.onFleetChanged?()
             self?.publishFleetDiff()
+            self?.scheduleShareSnapshotPublish()
         }
         host.onMessages = { [weak self] in
             self?.onFleetChanged?()
@@ -112,6 +117,7 @@ final class AppModel {
         makeHost(computer)
         hosts[computer.id]?.setInstallWhenMissing(true)
         hosts[computer.id]?.connect()
+        scheduleShareSnapshotPublish()
         let entry = DirectoryComputer(id: computer.id, name: computer.name, address: computer.address)
         sync?.enqueueMutation { list in
             guard !list.contains(where: { $0.id == entry.id }) else { return list }
@@ -131,6 +137,7 @@ final class AppModel {
         path.removeAll { $0.agentRef?.computer == id }
         pruneSessionOrder(removedComputers: [id])
         ComputerStore.save(computers)
+        scheduleShareSnapshotPublish()
         sync?.enqueueMutation { list in
             list.filter { $0.id != id }
         }
@@ -144,6 +151,7 @@ final class AppModel {
         ComputerStore.save(computers)
         hosts[id]?.update(computers[index])
         publishFleetDiff()
+        scheduleShareSnapshotPublish()
         sync?.enqueueMutation { list in
             list.map { item in
                 guard item.id == id else { return item }
@@ -161,6 +169,7 @@ final class AppModel {
         let target = destination - moving.filter { $0 < destination }.count
         computers.insert(contentsOf: moved, at: max(0, min(target, computers.count)))
         ComputerStore.save(computers)
+        scheduleShareSnapshotPublish()
         let orderedIDs = computers.map(\.id)
         sync?.enqueueMutation { list in
             let byID = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
@@ -240,6 +249,7 @@ final class AppModel {
         if hostsChanged {
             onAgentsChanged?()
             publishFleetDiff()
+            scheduleShareSnapshotPublish()
         }
     }
 
@@ -249,6 +259,7 @@ final class AppModel {
         ComputerStore.save(computers)
         hosts[id]?.update(computers[index])
         publishFleetDiff()
+        scheduleShareSnapshotPublish()
     }
 
     // MARK: Connecting
@@ -343,6 +354,103 @@ final class AppModel {
         }
         sessionOrder = visibleKeys + preservedOffline
         UserDefaults.standard.set(sessionOrder, forKey: Self.sessionOrderKey)
+        scheduleShareSnapshotPublish()
+    }
+
+    // MARK: Share Extension Snapshot
+
+    /// Debounced publish of computers, ordered agents, and Supervisor config to
+    /// the shared Keychain so the iOS Share Extension opens instantly.
+    func scheduleShareSnapshotPublish() {
+        shareSnapshotTask?.cancel()
+        shareSnapshotTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.publishShareSnapshotNow()
+        }
+    }
+
+    /// Immediately writes the latest snapshot to the shared Keychain, preserving
+    /// previously cached agents for computers that are currently offline.
+    func publishShareSnapshotNow() {
+        shareSnapshotTask?.cancel()
+        shareSnapshotTask = nil
+
+        let previous = lastPublishedShareSnapshot ?? ShareKeychainStore.loadSnapshot()
+        let shareComputers = computers.map {
+            ShareComputer(id: $0.id, name: $0.name, address: $0.address, hostKey: $0.hostKey)
+        }
+        let validComputerIDs = Set(computers.map(\.id))
+
+        var combinedAgents: [ShareAgent] = []
+        var preservedComputerIDs: Set<String> = []
+        for host in orderedHosts {
+            if host.state != .connected && host.agents.isEmpty {
+                preservedComputerIDs.insert(host.computer.id)
+                continue
+            }
+            for agent in host.agents {
+                combinedAgents.append(
+                    ShareAgent(
+                        computerID: host.computer.id,
+                        computerName: host.name,
+                        agent: agent,
+                        displayPath: host.displayPath(agent.directory)
+                    )
+                )
+            }
+        }
+        if let previous, !preservedComputerIDs.isEmpty {
+            let computerNames = Dictionary(uniqueKeysWithValues: computers.map { ($0.id, $0.name) })
+            for oldAgent in previous.agents where preservedComputerIDs.contains(oldAgent.computerID) && validComputerIDs.contains(oldAgent.computerID) {
+                var refreshed = oldAgent
+                if let name = computerNames[oldAgent.computerID] {
+                    refreshed.computerName = name
+                }
+                combinedAgents.append(refreshed)
+            }
+        }
+
+        let orderedAgents = ShareSnapshot.orderAgents(
+            combinedAgents,
+            computers: shareComputers,
+            sessionOrder: sessionOrder
+        )
+
+        let defaults = UserDefaults.standard
+        let device: String
+        if let existing = defaults.string(forKey: "supervisorDevice"), !existing.isEmpty {
+            device = existing
+        } else {
+            let generated = String(UUID().uuidString.prefix(8)).lowercased()
+            defaults.set(generated, forKey: "supervisorDevice")
+            device = generated
+        }
+
+        let snapshot = ShareSnapshot(
+            computers: shareComputers,
+            agents: orderedAgents,
+            sessionOrder: sessionOrder,
+            supervisorPrimaryID: config?.supervisorPrimary ?? "",
+            supervisorAgent: config?.supervisorAgent ?? "claude",
+            supervisorDevice: device,
+            updatedAt: Date().timeIntervalSince1970
+        )
+
+        // Skip redundant Keychain writes when nothing material changed.
+        if let previous,
+           previous.computers == snapshot.computers,
+           previous.agents == snapshot.agents,
+           previous.sessionOrder == snapshot.sessionOrder,
+           previous.supervisorPrimaryID == snapshot.supervisorPrimaryID,
+           previous.supervisorAgent == snapshot.supervisorAgent,
+           previous.supervisorDevice == snapshot.supervisorDevice {
+            lastPublishedShareSnapshot = previous
+            return
+        }
+
+        lastPublishedShareSnapshot = snapshot
+        ShareKeychainStore.saveSnapshot(snapshot)
     }
 
     private func pruneSessionOrder(removedComputers: Set<String>) {

@@ -45,9 +45,16 @@ public struct PhoneKey {
 
     /// The key: made the first time, then read from the keychain.
     public static func load() throws -> PhoneKey {
-        if let stored = try read(), let key = try? decode(stored) { return key }
+        if let existing = try loadExisting() { return existing }
         let (key, stored) = try make()
         try write(stored)
+        return key
+    }
+
+    /// Reads an existing phone key from the keychain without creating a new one.
+    /// Used by the Share Extension so it never mints an unauthorized key.
+    public static func loadExisting() throws -> PhoneKey? {
+        guard let stored = try read(), let key = try? decode(stored) else { return nil }
         return key
     }
 

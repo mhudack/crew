@@ -14,8 +14,13 @@ struct CrewApp: App {
         let config = ConfigModel()
         let sync = SyncModel(app: model)
         model.sync = sync
+        model.config = config
         sync.config = config
         config.sync = sync
+        config.onSupervisorConfigChanged = { [weak model] in
+            model?.scheduleShareSnapshotPublish()
+        }
+        model.publishShareSnapshotNow()
         model.onConfigRequest = { [weak config] req in
             config?.handleRequest(req) ?? ["ok": false, "error": "config isn't available"]
         }
@@ -76,6 +81,7 @@ struct CrewApp: App {
                 sync.becameActive()
                 PushModel.shared.syncRegistrationIfReady()
             case .background:
+                model.publishShareSnapshotNow()
                 sync.wentToBackground()
                 if !voice.voiceOn { model.disconnectAll() }
             default: break
