@@ -157,6 +157,7 @@ final class AppModel {
 
     func remove(_ id: String) {
         hosts[id]?.disconnect()
+        hosts[id]?.clearCachedSessions()
         hosts[id] = nil
         fleetWatchers.remove(id)
         if fleetWatchers.isEmpty { fleetTracked.removeAll() }
@@ -237,6 +238,7 @@ final class AppModel {
         let removedIDs = Set(hosts.keys).subtracting(seenIDs)
         for id in removedIDs {
             hosts[id]?.disconnect()
+            hosts[id]?.clearCachedSessions()
             hosts[id] = nil
         }
         if !removedIDs.isEmpty {
@@ -491,9 +493,9 @@ final class AppModel {
         UserDefaults.standard.set(sessionOrder, forKey: Self.sessionOrderKey)
     }
 
-    /// Agents that want you, on every computer.
+    /// Agents that want you, on every connected computer.
     var waiting: [Entry] {
-        orderedEntries.filter { $0.agent.attention || $0.agent.needsYou }
+        orderedEntries.filter { $0.host.isLive && ($0.agent.attention || $0.agent.needsYou) }
     }
 
     var connectedHosts: [HostModel] { orderedHosts.filter { $0.state == .connected } }

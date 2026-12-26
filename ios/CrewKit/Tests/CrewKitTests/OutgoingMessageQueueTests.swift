@@ -151,4 +151,41 @@ final class OutgoingMessageQueueTests: XCTestCase {
         let decoded = try JSONDecoder().decode([PersistedOutgoingMessage].self, from: data)
         XCTAssertEqual(decoded, [record])
     }
+
+    func testCachedHostSessionsRoundTripsAndClearsTransientAlerts() throws {
+        let blocked = Agent([
+            "id": "a1",
+            "agent": "claude",
+            "dir": "/home/dev/Code/crew",
+            "name": "crew",
+            "title": "Fix launch jump",
+            "skip": true,
+            "started": true,
+            "running": true,
+            "busy": true,
+            "attention": true,
+            "activity": "blocked",
+            "msg": "Allow bash?",
+            "failed": true,
+        ])
+        let snapshot = CachedHostSessions(
+            home: "/home/dev",
+            liveAgents: [blocked],
+            recent: ["/home/dev/Code/crew"]
+        )
+        let data = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(CachedHostSessions.self, from: data)
+        XCTAssertEqual(decoded, snapshot)
+        XCTAssertEqual(decoded.displayPath("/home/dev/Code/crew"), "~/Code/crew")
+
+        let restored = try XCTUnwrap(decoded.agents.first?.toPlaceholderAgent())
+        XCTAssertEqual(restored.id, "a1")
+        XCTAssertEqual(restored.name, "crew")
+        XCTAssertEqual(restored.title, "Fix launch jump")
+        XCTAssertTrue(restored.skipPermissions)
+        XCTAssertFalse(restored.needsYou)
+        XCTAssertFalse(restored.busy)
+        XCTAssertFalse(restored.attention)
+        XCTAssertFalse(restored.failed)
+    }
 }

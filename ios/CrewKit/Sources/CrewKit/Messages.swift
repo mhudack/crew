@@ -131,6 +131,46 @@ public struct Agent: Identifiable, Equatable, Sendable {
         failed = meta["failed"].bool
     }
 
+    public init(
+        id: String,
+        agent: String,
+        directory: String,
+        name: String,
+        title: String = "",
+        skipPermissions: Bool = false,
+        started: Bool = true,
+        running: Bool = true,
+        exitCode: Int = 0,
+        problem: Problem = .none,
+        detail: String = "",
+        busy: Bool = false,
+        attention: Bool = false,
+        activity: String = "idle",
+        observation: JSON = .null,
+        kind: String = "",
+        message: String = "",
+        failed: Bool = false
+    ) {
+        self.id = id
+        self.agent = agent
+        self.directory = directory
+        self.name = name
+        self.title = title
+        self.skipPermissions = skipPermissions
+        self.started = started
+        self.running = running
+        self.exitCode = exitCode
+        self.problem = problem
+        self.detail = detail
+        self.busy = busy
+        self.attention = attention
+        self.activity = activity
+        self.observation = observation
+        self.kind = kind
+        self.message = message
+        self.failed = failed
+    }
+
     static func oneLine(_ text: String) -> String {
         let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
         let line = words.joined(separator: " ")

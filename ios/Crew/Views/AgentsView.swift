@@ -168,7 +168,9 @@ struct AgentsView: View {
 
     @ViewBuilder
     private func row(_ entry: AppModel.Entry) -> some View {
-        let rowTint: Color = entry.agent.needsYou ? Color.orange.opacity(0.08)
+        let isLive = entry.host.isLive
+        let rowTint: Color = !isLive ? .clear
+            : entry.agent.needsYou ? Color.orange.opacity(0.08)
             : entry.agent.phase == .failed ? Color.red.opacity(0.07)
             : .clear
         NavigationLink(value: AppRoute.agent(entry.id)) {
@@ -202,14 +204,21 @@ struct AgentRow: View {
 
     var body: some View {
         let agent = entry.agent
+        let isLive = entry.host.isLive
+        let isConnecting = entry.host.isConnectingInPlace
         let voiceActive = voice.isVoiceActive(for: .agent(entry.id))
         VStack(alignment: .leading, spacing: 3) {
             // Tier 1: Status dot + Name + explicit status label.
             HStack(spacing: 6) {
-                StatusDot(status: agent.status)
+                if isLive {
+                    StatusDot(status: agent.status)
+                } else {
+                    StatusDot(status: .notStarted)
+                        .opacity(0.45)
+                }
                 Text(agent.name)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isLive ? .primary : .secondary)
                     .lineLimit(1)
                 if voiceActive {
                     Image(systemName: "waveform")
@@ -218,8 +227,16 @@ struct AgentRow: View {
                         .symbolEffect(.variableColor.iterative, isActive: !voice.muted)
                 }
                 Spacer(minLength: 6)
-                if let badge = stateBadge {
-                    if agent.needsYou {
+                if isConnecting {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Connecting")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let badge = stateBadge {
+                    if isLive && agent.needsYou {
                         Text(badge.label)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
@@ -237,9 +254,9 @@ struct AgentRow: View {
             // Tier 2: Full-width live activity — prompt question, error, or active task.
             if let activity = activityText {
                 Text(activity)
-                    .font(.footnote.weight(agent.needsYou ? .medium : .regular))
+                    .font(.footnote.weight(isLive && agent.needsYou ? .medium : .regular))
                     .foregroundStyle(activityColor)
-                    .lineLimit(agent.needsYou ? 2 : 1)
+                    .lineLimit(isLive && agent.needsYou ? 2 : 1)
             }
 
             // Tier 3: Compact metadata rail — computer · folder (middle-truncated) · CLI · auto.
@@ -264,7 +281,7 @@ struct AgentRow: View {
                 if agent.skipPermissions {
                     Text("auto")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(isLive ? .orange : .secondary)
                         .accessibilityLabel("Runs without permission prompts")
                 }
             }
@@ -276,9 +293,11 @@ struct AgentRow: View {
                 .frame(width: 2.5)
                 .padding(.vertical, 2)
         }
+        .animation(.easeInOut(duration: 0.2), value: isLive)
     }
 
     private var railColor: Color {
+        guard entry.host.isLive else { return .clear }
         switch entry.agent.phase {
         case .blocked: return .orange
         case .failed: return .red
@@ -290,7 +309,7 @@ struct AgentRow: View {
 
     private var stateBadge: (label: String, color: Color)? {
         let agent = entry.agent
-        if entry.host.state != .connected { return ("Offline", .secondary) }
+        if !entry.host.isLive { return ("Offline", .secondary) }
         switch agent.phase {
         case .blocked: return ("Waiting", .orange)
         case .failed: return ("Failed", .red)
@@ -304,6 +323,9 @@ struct AgentRow: View {
 
     private var activityText: String? {
         let agent = entry.agent
+        if !entry.host.isLive {
+            return agent.title.isEmpty ? nil : agent.title
+        }
         if !agent.error.isEmpty { return agent.error }
         if agent.needsYou {
             if !agent.message.isEmpty { return agent.message }
@@ -321,6 +343,7 @@ struct AgentRow: View {
     }
 
     private var activityColor: Color {
+        guard entry.host.isLive else { return .secondary }
         let agent = entry.agent
         if !agent.error.isEmpty { return .red }
         if agent.needsYou { return .orange }
@@ -406,9 +429,19 @@ private struct SupervisorHomeRow: View {
                             .background(.orange, in: Capsule())
                     }
                     Spacer(minLength: 6)
-                    Text(isVoiceActive ? "voice" : config.supervisorAgent)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(isVoiceActive ? Color.crewAccent : Color.secondary)
+                    if voice.stream.primary?.isConnectingInPlace == true && !isVoiceActive {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Connecting")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(isVoiceActive ? "voice" : config.supervisorAgent)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(isVoiceActive ? Color.crewAccent : Color.secondary)
+                    }
                 }
                 Text(subtitle)
                     .font(.footnote)

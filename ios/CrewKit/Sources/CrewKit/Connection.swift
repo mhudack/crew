@@ -25,6 +25,8 @@ public final class Connection {
     public private(set) var lastActivityAt: Date?
     /// Every agent, in the order the user put them in.
     public private(set) var agents: [Agent] = []
+    /// True once at least one `sessions` frame has arrived from crewd.
+    public private(set) var hasReceivedSessions = false
     /// Folders agents were last started in, newest first.
     public private(set) var recent: [String] = []
     /// The terminals attached, by agent id.
@@ -108,6 +110,7 @@ public final class Connection {
         generation += 1
         let current = generation
         decoder = FrameDecoder()
+        hasReceivedSessions = false
         setState(.connecting)
         let transport = makeTransport()
         self.transport = transport
@@ -252,6 +255,7 @@ public final class Connection {
             dropTransport()
         case "sessions":
             agents = message["list"].array.map(Agent.init)
+            hasReceivedSessions = true
             recent = message["recent"].array.map(\.string)
             let ids = Set(agents.map(\.id))
             for id in screens.keys where !ids.contains(id) {

@@ -49,6 +49,10 @@ final class HostModel {
     private(set) var transcripts: [String: TranscriptState] = [:]
     /// Optimistic, queued, and turn-matched outgoing messages sent from this phone, by agent id.
     private(set) var outgoingMessages: [String: [SentAgentMessage]] = [:]
+    /// True once this connection has received a live `sessions` frame since its latest connect.
+    private(set) var hasReceivedSessionsSinceConnect = false
+    /// Cached remote home directory so `~` paths render identically before connect finishes.
+    private(set) var cachedHome: String = ""
     /// Live crewd auto-install progress text, when installing on this computer.
     private(set) var installProgress: String?
     private(set) var installError: String?
@@ -96,7 +100,7 @@ final class HostModel {
     @ObservationIgnored private var activeDeliveries: Set<String> = []
     @ObservationIgnored private var awaitingTurnStart: [String: Date] = [:]
     @ObservationIgnored private var turnStartTimers: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var hasReceivedSessionsSinceConnect = false
+    @ObservationIgnored private var lastSavedSessionCache: CachedHostSessions?
 
     init(computer: Computer, key: PhoneKey) {
         self.computer = computer
@@ -194,10 +198,19 @@ final class HostModel {
                 self?.onNotification?(notification)
             }
         }
+        loadCachedSessions()
         loadPersistedOutbox()
     }
 
     var name: String { computer.name }
+
+    /// True once connected AND live session state has arrived on this connection.
+    var isLive: Bool { state == .connected && hasReceivedSessionsSinceConnect }
+
+    /// True while connecting or awaiting the initial `sessions` frame right after `welcome`.
+    var isConnectingInPlace: Bool {
+        state == .connecting || (state == .connected && !hasReceivedSessionsSinceConnect)
+    }
 
     func agent(_ id: String) -> Agent? { agents.first { $0.id == id } }
 
@@ -210,7 +223,12 @@ final class HostModel {
     /// Calls `watcher` whenever agent `id`'s screen changes; nil stops.
     func watchScreen(_ id: String, _ watcher: (() -> Void)?) { screenWatchers[id] = watcher }
 
-    func displayPath(_ path: String) -> String { connection.displayPath(path) }
+    func displayPath(_ path: String) -> String {
+        if let home = connection.welcome?.home, !home.isEmpty {
+            return connection.displayPath(path)
+        }
+        return CachedHostSessions(home: cachedHome).displayPath(path)
+    }
 
     // MARK: Connecting
 
@@ -391,15 +409,16 @@ final class HostModel {
     }
 
     private func changed() {
-        let prevState = state
         state = connection.state
-        agents = connection.agents
-        recent = connection.recent
         if case .connected = state {
-            if prevState != .connected {
-                hasReceivedSessionsSinceConnect = !agents.isEmpty
-            } else if !agents.isEmpty {
+            if connection.hasReceivedSessions {
                 hasReceivedSessionsSinceConnect = true
+                agents = connection.agents
+                recent = connection.recent
+                if let home = connection.welcome?.home, !home.isEmpty {
+                    cachedHome = home
+                }
+                saveCachedSessions()
             }
             failures = 0
             installError = nil
@@ -1094,6 +1113,38 @@ final class HostModel {
             outgoingMessages[agentID] = list
             savePersistedOutbox()
         }
+    }
+
+    // MARK: Session List Cache (Prevents Launch Layout Jumping)
+
+    private var cachedSessionsURL: URL {
+        URL.applicationSupportDirectory
+            .appending(path: "crew/cached-sessions/\(computer.id).json")
+    }
+
+    private func loadCachedSessions() {
+        guard let data = try? Data(contentsOf: cachedSessionsURL),
+              let cached = try? JSONDecoder().decode(CachedHostSessions.self, from: data) else {
+            return
+        }
+        lastSavedSessionCache = cached
+        cachedHome = cached.home
+        agents = cached.agents.map { $0.toPlaceholderAgent() }
+        recent = cached.recent
+    }
+
+    private func saveCachedSessions() {
+        let snapshot = CachedHostSessions(home: cachedHome, liveAgents: agents, recent: recent)
+        guard snapshot != lastSavedSessionCache else { return }
+        lastSavedSessionCache = snapshot
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? FileManager.default.createDirectory(at: cachedSessionsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: cachedSessionsURL, options: [.atomic, .completeFileProtection])
+    }
+
+    func clearCachedSessions() {
+        lastSavedSessionCache = nil
+        try? FileManager.default.removeItem(at: cachedSessionsURL)
     }
 
     // MARK: Outbox Disk Persistence
