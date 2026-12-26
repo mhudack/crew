@@ -154,7 +154,9 @@ struct SessionFeedContainer: View {
                 pinnedToBottom: $pinnedToBottom,
                 trigger: scrollTrigger,
                 forceScrollNonce: scrollToBottomNonce,
-                spacing: 16
+                spacing: 22,
+                horizontalPadding: 16,
+                verticalPadding: 14
             ) {
                 ForEach(turns) { turn in
                     let resolved = host.resolvedTurnImages(for: id, turn: turn)
@@ -204,13 +206,15 @@ private struct ChatTurnView: View {
         userExpandedOverride ?? turn.isActive
     }
 
+    @ScaledMetric(relativeTo: .body) private var promptSize: CGFloat = 16
+
     var body: some View {
         let hasPrompt = !(turn.userPrompt ?? "").isEmpty
         let hasImages = !imagePaths.isEmpty || !directImages.isEmpty
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             if hasPrompt || hasImages {
                 HStack {
-                    Spacer(minLength: 44)
+                    Spacer(minLength: 48)
                     VStack(alignment: .trailing, spacing: 6) {
                         if hasImages {
                             SentImageStrip(
@@ -221,12 +225,13 @@ private struct ChatTurnView: View {
                         }
                         if let prompt = turn.userPrompt, !prompt.isEmpty {
                             Text(prompt)
-                                .font(.body)
+                                .font(.system(size: promptSize))
+                                .lineSpacing(3)
                                 .foregroundStyle(.white)
                                 .textSelection(.enabled)
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .padding(.vertical, 9.5)
+                                .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
                     }
                 }
@@ -282,7 +287,7 @@ private struct ChatTurnView: View {
 
             if let reply = turn.finalResponse, !reply.isEmpty {
                 MarkdownView(text: reply)
-                    .padding(.top, 2)
+                    .padding(.top, 1)
             }
         }
         .onChange(of: turn.isActive) { wasActive, nowActive in
@@ -851,10 +856,11 @@ private struct SessionComposer: View {
 
 private struct PendingUserTurnView: View {
     let sent: SentAgentMessage
+    @ScaledMetric(relativeTo: .body) private var promptSize: CGFloat = 16
 
     var body: some View {
         HStack {
-            Spacer(minLength: 44)
+            Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 6) {
                 SentImageStrip(
                     paths: sent.remotePaths,
@@ -864,12 +870,13 @@ private struct PendingUserTurnView: View {
                 )
                 if !sent.text.isEmpty {
                     Text(sent.text)
-                        .font(.body)
+                        .font(.system(size: promptSize))
+                        .lineSpacing(3)
                         .foregroundStyle(.white)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.vertical, 9.5)
+                        .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .opacity(sent.isUploading ? 0.75 : 1)
                 }
             }
@@ -913,9 +920,9 @@ struct AutoScrollFeed<Trigger: Equatable, Content: View>: View {
     @Binding var pinnedToBottom: Bool
     let trigger: Trigger
     let forceScrollNonce: Int
-    var spacing: CGFloat = 12
-    var horizontalPadding: CGFloat = 12
-    var verticalPadding: CGFloat = 8
+    var spacing: CGFloat = 14
+    var horizontalPadding: CGFloat = 16
+    var verticalPadding: CGFloat = 12
     @ViewBuilder let content: () -> Content
 
     @State private var userScrolling = false

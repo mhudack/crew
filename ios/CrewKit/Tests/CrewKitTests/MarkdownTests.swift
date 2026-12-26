@@ -99,4 +99,28 @@ final class MarkdownTests: XCTestCase {
         XCTAssertEqual(blocks.count, 2)
         XCTAssertEqual(blocks[1], .code(language: "swift", code: "let x = 1"))
     }
+
+    func testTaskListCheckboxes() {
+        let md = """
+        - [x] Shipped build
+          - [ ] Verify on phone
+        - [X] Uppercase X
+        - [not a box] Keep literal
+        """
+        let blocks = MarkdownParser.parseBlocks(md)
+        XCTAssertEqual(blocks.count, 1)
+        if case .list(let items) = blocks[0] {
+            XCTAssertEqual(items.count, 4)
+            XCTAssertEqual(items[0].checked, true)
+            XCTAssertEqual(items[0].inlines, [.text("Shipped build")])
+            XCTAssertEqual(items[1].indent, 1)
+            XCTAssertEqual(items[1].checked, false)
+            XCTAssertEqual(items[1].inlines, [.text("Verify on phone")])
+            XCTAssertEqual(items[2].checked, true)
+            XCTAssertNil(items[3].checked)
+            XCTAssertEqual(items[3].inlines, [.text("[not a box] Keep literal")])
+        } else {
+            XCTFail("Expected list block")
+        }
+    }
 }

@@ -17,12 +17,20 @@ public struct MarkdownListItem: Equatable, Sendable {
     public let indent: Int
     public let ordered: Bool
     public let marker: String
+    public let checked: Bool?
     public let inlines: [MarkdownInline]
 
-    public init(indent: Int, ordered: Bool, marker: String, inlines: [MarkdownInline]) {
+    public init(
+        indent: Int,
+        ordered: Bool,
+        marker: String,
+        checked: Bool? = nil,
+        inlines: [MarkdownInline]
+    ) {
         self.indent = indent
         self.ordered = ordered
         self.marker = marker
+        self.checked = checked
         self.inlines = inlines
     }
 }
@@ -139,7 +147,7 @@ public enum MarkdownParser {
 
             // 6. Nested unordered / ordered list.
             if matchListItem(line) != nil {
-                var rawItems: [(spaces: Int, ordered: Bool, marker: String, text: String)] = []
+                var rawItems: [(spaces: Int, ordered: Bool, marker: String, checked: Bool?, text: String)] = []
                 while i < lines.count {
                     if lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
                         if i + 1 < lines.count, matchListItem(lines[i + 1]) != nil {
@@ -149,7 +157,7 @@ public enum MarkdownParser {
                         break
                     }
                     if let lm = matchListItem(lines[i]) {
-                        rawItems.append((lm.spaces, lm.ordered, lm.marker, lm.content))
+                        rawItems.append((lm.spaces, lm.ordered, lm.marker, lm.checked, lm.content))
                         i += 1
                     } else if let last = rawItems.last,
                               leadingSpaces(lines[i]) >= last.spaces + 2,
@@ -174,6 +182,7 @@ public enum MarkdownParser {
                         indent: depth,
                         ordered: item.ordered,
                         marker: marker,
+                        checked: item.checked,
                         inlines: parseInline(item.text)
                     )
                 }
@@ -496,14 +505,16 @@ public enum MarkdownParser {
         return (min(hashes, 4), content)
     }
 
-    private static func matchListItem(_ line: String) -> (spaces: Int, ordered: Bool, marker: String, content: String)? {
+    private static func matchListItem(_ line: String) -> (spaces: Int, ordered: Bool, marker: String, checked: Bool?, content: String)? {
         if isHorizontalRule(line) { return nil }
         let spaces = leadingSpaces(line)
         let rest = String(line.drop(while: { $0 == " " || $0 == "\t" }))
         guard rest.count >= 2 else { return nil }
         let chars = Array(rest)
         if (chars[0] == "-" || chars[0] == "*" || chars[0] == "+") && (chars[1] == " " || chars[1] == "\t") {
-            return (spaces, false, "", String(chars.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+            let rawContent = String(chars.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            let (checked, content) = parseTaskPrefix(rawContent)
+            return (spaces, false, "", checked, content)
         }
         var digits = 0
         while digits < chars.count && digits < 4 && chars[digits].isWholeNumber { digits += 1 }
@@ -512,9 +523,19 @@ public enum MarkdownParser {
            (chars[digits + 1] == " " || chars[digits + 1] == "\t") {
             let marker = String(chars[0..<digits]) + "."
             let content = String(chars[(digits + 2)...]).trimmingCharacters(in: .whitespaces)
-            return (spaces, true, marker, content)
+            return (spaces, true, marker, nil, content)
         }
         return nil
+    }
+
+    private static func parseTaskPrefix(_ content: String) -> (Bool?, String) {
+        if content.hasPrefix("[ ] ") {
+            return (false, String(content.dropFirst(4)).trimmingCharacters(in: .whitespaces))
+        }
+        if content.hasPrefix("[x] ") || content.hasPrefix("[X] ") {
+            return (true, String(content.dropFirst(4)).trimmingCharacters(in: .whitespaces))
+        }
+        return (nil, content)
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {

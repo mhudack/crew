@@ -190,7 +190,9 @@ struct SupervisorChatView: View {
                         pinnedToBottom: $pinnedToBottom,
                         trigger: trigger,
                         forceScrollNonce: scrollToBottomNonce,
-                        spacing: 12
+                        spacing: 16,
+                        horizontalPadding: 16,
+                        verticalPadding: 14
                     ) {
                         if voice.stream.place != .connected {
                             Text(voice.stream.place == .old
@@ -239,13 +241,13 @@ struct SupervisorChatView: View {
                                     isUploading: true
                                 )
                                 if !uploading.text.isEmpty {
-                                    MarkdownView(text: uploading.text, font: .body)
+                                    MarkdownView(text: uploading.text)
                                 }
                             }
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 10)
-                            .background(Color.crewAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.24)))
+                            .background(Color.crewAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.20), lineWidth: 0.75))
                             .id("supervisor-uploading")
                         }
                         if showThinking {
@@ -507,7 +509,7 @@ private struct TranscriptRow: View {
     var body: some View {
         switch line.role {
         case .you:
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("You")
                         .font(.caption.weight(.semibold))
@@ -519,16 +521,16 @@ private struct TranscriptRow: View {
                 }
                 SentImageStrip(paths: line.images)
                 if !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    MarkdownView(text: line.text, font: .body)
+                    MarkdownView(text: line.text)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color.crewAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.24)))
+            .background(Color.crewAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.20), lineWidth: 0.75))
 
         case .supervisor:
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Supervisor")
                         .font(.caption.weight(.semibold))
@@ -538,7 +540,7 @@ private struct TranscriptRow: View {
                         Text(clock(line.at)).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                MarkdownView(text: line.text, font: .body)
+                MarkdownView(text: line.text)
             }
             .padding(.vertical, 2)
 
