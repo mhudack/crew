@@ -373,7 +373,9 @@ struct SupervisorChatView: View {
                 )
 
                 ComposerTextInput(
-                    placeholder: "Message the Supervisor, @ for an agent",
+                    placeholder: voice.stream.place != .connected
+                        ? "Offline — message will queue…"
+                        : "Message the Supervisor, @ for an agent",
                     text: $draft,
                     isFocused: $inputFocused,
                     attachments: $attachments,
@@ -504,18 +506,34 @@ private struct TagBadge: View {
 }
 
 private struct TranscriptRow: View {
+    @Environment(VoiceModel.self) private var voice
     let line: VoiceLine
 
     var body: some View {
         switch line.role {
         case .you:
+            let pendingOutbox = voice.stream.isPendingConfirmation(key: line.key)
+            let offline = voice.stream.place != .connected
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("You")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.crewAccent)
                     Spacer()
-                    if line.at > 0 {
+                    if pendingOutbox {
+                        if offline {
+                            Label("Waiting for connection", systemImage: "wifi.slash")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.orange)
+                        } else {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("Sending…")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else if line.at > 0 {
                         Text(clock(line.at)).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -527,7 +545,13 @@ private struct TranscriptRow: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .background(Color.crewAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.20), lineWidth: 0.75))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        pendingOutbox && offline ? Color.orange.opacity(0.45) : Color.crewAccent.opacity(0.20),
+                        lineWidth: 0.75
+                    )
+            )
 
         case .supervisor:
             VStack(alignment: .leading, spacing: 6) {

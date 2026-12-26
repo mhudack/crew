@@ -293,15 +293,15 @@ final class HostKeyValidator: NIOSSHClientServerAuthenticationDelegate {
     }
 }
 
-/// Sends a keepalive every 15 seconds, as the window's ssh does
-/// (ServerAliveInterval=15), so a dead network is noticed.
+/// Sends a keepalive every 10 seconds and closes the socket if no reply comes
+/// back within 12 seconds, so dead cellular/Wi-Fi links are noticed quickly.
 private final class Keepalive: ChannelInboundHandler {
     typealias InboundIn = Any
     private var task: RepeatedTask?
 
     func channelActive(context: ChannelHandlerContext) {
         let handler = NIOLoopBound(context, eventLoop: context.eventLoop)
-        task = context.eventLoop.scheduleRepeatedTask(initialDelay: .seconds(15), delay: .seconds(15)) { _ in
+        task = context.eventLoop.scheduleRepeatedTask(initialDelay: .seconds(10), delay: .seconds(10)) { _ in
             let context = handler.value
             context.channel.pipeline.handler(type: NIOSSHHandler.self).whenSuccess { ssh in
                 // Cancelling a forward that was never asked for: the
@@ -310,7 +310,7 @@ private final class Keepalive: ChannelInboundHandler {
                 // send OpenSSH's keepalive@openssh.com.)
                 let promise = context.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
                 ssh.sendTCPForwardingRequest(.cancel(host: "localhost", port: 1), promise: promise)
-                let timeout = context.eventLoop.scheduleTask(in: .seconds(45)) { context.close(promise: nil) }
+                let timeout = context.eventLoop.scheduleTask(in: .seconds(12)) { context.close(promise: nil) }
                 promise.futureResult.whenComplete { _ in timeout.cancel() }
             }
         }

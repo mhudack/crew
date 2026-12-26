@@ -88,13 +88,14 @@ struct SessionFeedContainer: View {
 
     @ViewBuilder
     private func mainContent(agent: Agent?, transcript: TranscriptState, turns: [TranscriptTurn]) -> some View {
-        if host.state == .connected && !host.supportsTranscript {
+        let pendingOutgoing = host.pendingOutgoingMessages(for: id)
+        if host.state == .connected && !host.supportsTranscript && pendingOutgoing.isEmpty {
             fallbackState(
                 title: "Update crewd on \(host.name)",
                 message: "This computer’s crewd doesn’t stream structured transcripts yet. Switch to Terminal for now.",
                 systemImage: "arrow.triangle.2.circlepath"
             )
-        } else if let agent, agent.phase == .notStarted {
+        } else if let agent, agent.phase == .notStarted && turns.isEmpty && pendingOutgoing.isEmpty {
             VStack(spacing: 14) {
                 Spacer()
                 Image(systemName: "play.circle")
@@ -116,7 +117,7 @@ struct SessionFeedContainer: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if !transcript.loaded && host.state == .connected {
+        } else if !transcript.loaded && host.state == .connected && turns.isEmpty && pendingOutgoing.isEmpty {
             VStack(spacing: 10) {
                 Spacer()
                 ProgressView()
@@ -126,7 +127,7 @@ struct SessionFeedContainer: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if turns.isEmpty && host.pendingSentImages(for: id).isEmpty {
+        } else if turns.isEmpty && pendingOutgoing.isEmpty {
             fallbackState(
                 title: transcript.available ? "No messages yet" : "Waiting for transcript",
                 message: transcript.available
@@ -135,9 +136,9 @@ struct SessionFeedContainer: View {
                 systemImage: "bubble.left.and.bubble.right"
             )
         } else {
-            let pendingSent = host.pendingSentImages(for: id)
             let lastItem = transcript.items.last
             let lastTurn = turns.last
+            let pendingSig = pendingOutgoing.map { "\($0.id.uuidString):\($0.status)" }.joined(separator: "|")
             let scrollTrigger = SessionScrollTrigger(
                 itemCount: transcript.items.count,
                 lastItemID: lastItem?.id ?? "",
@@ -145,7 +146,8 @@ struct SessionFeedContainer: View {
                 turnCount: turns.count,
                 lastStepCount: lastTurn?.steps.count ?? 0,
                 lastReplyLength: lastTurn?.finalResponse?.count ?? 0,
-                pendingSentCount: pendingSent.count,
+                pendingSentCount: pendingOutgoing.count,
+                pendingSentSignature: pendingSig,
                 isWorking: agent?.phase == .working,
                 needsYou: agent?.needsYou ?? false,
                 composerFocused: composerFocused
@@ -162,11 +164,17 @@ struct SessionFeedContainer: View {
                     let resolved = host.resolvedTurnImages(for: id, turn: turn)
                     ChatTurnView(turn: turn, imagePaths: resolved.paths, directImages: resolved.directImages)
                 }
-                ForEach(pendingSent) { sent in
-                    PendingUserTurnView(sent: sent)
-                }
                 if let agent, agent.phase == .working, turns.last?.isActive != true {
                     WorkingPulseRow(label: "Working…")
+                }
+                ForEach(pendingOutgoing) { sent in
+                    PendingUserTurnView(
+                        sent: sent,
+                        agentNeedsYou: agent?.needsYou == true,
+                        onSendNow: { host.sendQueuedNow(sent.id, forAgent: id) },
+                        onRetry: { host.retryOutgoingMessage(sent.id, forAgent: id) },
+                        onCancel: { host.cancelOutgoingMessage(sent.id, forAgent: id, restoreDraft: true) }
+                    )
                 }
             }
         }
@@ -739,8 +747,6 @@ private struct SessionComposer: View {
 
     @State private var attachments: [PendingImageAttachment] = []
     @State private var loadingImageCount = 0
-    @State private var isUploading = false
-    @State private var uploadError: String?
 
     var body: some View {
         let draft = Binding(
@@ -749,44 +755,49 @@ private struct SessionComposer: View {
         )
         let trimmed = draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let connected = host.state == .connected
-        let isWorking = agent?.phase == .working
+        let isWorking = agent?.phase == .working || agent?.busy == true
         let hasPayload = !trimmed.isEmpty || !attachments.isEmpty
+        let placeholder: String = {
+            if !connected {
+                return "Offline — message will queue…"
+            }
+            if isWorking {
+                return "Queue message for \(agent?.name ?? "agent")…"
+            }
+            return "Message \(agent?.name ?? "agent")…"
+        }()
 
         VStack(spacing: 0) {
-            AttachmentPreviewStrip(attachments: $attachments, isUploading: isUploading)
+            AttachmentPreviewStrip(attachments: $attachments, isUploading: false)
 
             HStack(alignment: .bottom, spacing: 8) {
                 ImageAttachButton(
                     attachments: $attachments,
                     loadingCount: $loadingImageCount,
-                    disabled: !connected || isUploading
+                    disabled: false
                 )
 
                 ComposerTextInput(
-                    placeholder: "Message \(agent?.name ?? "agent")…",
+                    placeholder: placeholder,
                     text: draft,
                     isFocused: $focused,
                     attachments: $attachments,
                     loadingCount: $loadingImageCount,
-                    imagesDisabled: !connected || isUploading,
+                    imagesDisabled: false,
                     minLines: 1,
                     maxLines: 5
                 )
                 .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                if isUploading {
-                    ProgressView()
-                        .frame(width: 28, height: 28)
-                } else if hasPayload {
+                if hasPayload {
                     Button {
                         send(message: draft.wrappedValue)
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 28))
-                            .foregroundStyle(connected ? Color.crewAccent : Color.secondary)
+                            .foregroundStyle(Color.crewAccent)
                     }
-                    .disabled(!connected)
-                    .accessibilityLabel("Send message")
+                    .accessibilityLabel(connected ? (isWorking ? "Queue message" : "Send message") : "Queue message while offline")
                 } else if isWorking {
                     Button {
                         host.interrupt(id)
@@ -812,43 +823,14 @@ private struct SessionComposer: View {
         }
         .frame(maxWidth: .infinity)
         .background(.bar)
-        .alert("Couldn't upload image", isPresented: Binding(
-            get: { uploadError != nil },
-            set: { if !$0 { uploadError = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(uploadError ?? "")
-        }
     }
 
     private func send(message: String) {
         let pending = attachments
-        if pending.isEmpty {
-            host.startIfNeeded(id)
-            host.say(id, message)
-            host.drafts[id] = nil
-            onSend()
-            return
-        }
-        isUploading = true
         host.drafts[id] = nil
         attachments = []
+        host.enqueueMessage(id, text: message, images: pending)
         onSend()
-        Task {
-            do {
-                try await host.sendWithImages(id, text: message, images: pending)
-                isUploading = false
-                onSend()
-            } catch {
-                isUploading = false
-                if (host.drafts[id] ?? "").isEmpty {
-                    host.drafts[id] = message
-                }
-                attachments.insert(contentsOf: pending, at: 0)
-                uploadError = error.localizedDescription
-            }
-        }
     }
 }
 
@@ -856,18 +838,35 @@ private struct SessionComposer: View {
 
 private struct PendingUserTurnView: View {
     let sent: SentAgentMessage
+    let agentNeedsYou: Bool
+    let onSendNow: () -> Void
+    let onRetry: () -> Void
+    let onCancel: () -> Void
+
     @ScaledMetric(relativeTo: .body) private var promptSize: CGFloat = 16
+
+    private var bubbleOpacity: Double {
+        switch sent.status {
+        case .delivered: return 1.0
+        case .sending: return 0.86
+        case .queuedWhileBusy: return 0.78
+        case .waitingForConnection: return 0.72
+        case .failed: return 0.82
+        }
+    }
 
     var body: some View {
         HStack {
             Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 6) {
-                SentImageStrip(
-                    paths: sent.remotePaths,
-                    directImages: sent.thumbnails,
-                    alignment: .trailing,
-                    isUploading: sent.isUploading
-                )
+                if !sent.remotePaths.isEmpty || !sent.thumbnails.isEmpty {
+                    SentImageStrip(
+                        paths: sent.remotePaths,
+                        directImages: sent.thumbnails,
+                        alignment: .trailing,
+                        isUploading: sent.isUploading
+                    )
+                }
                 if !sent.text.isEmpty {
                     Text(sent.text)
                         .font(.system(size: promptSize))
@@ -876,8 +875,104 @@ private struct PendingUserTurnView: View {
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9.5)
-                        .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .opacity(sent.isUploading ? 0.75 : 1)
+                        .background(
+                            Color.crewAccent.opacity(bubbleOpacity),
+                            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        )
+                        .overlay {
+                            if case .failed = sent.status {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(Color.orange.opacity(0.85), lineWidth: 1.25)
+                            }
+                        }
+                }
+                statusFooter
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        switch sent.status {
+        case .waitingForConnection:
+            HStack(spacing: 8) {
+                Label("Waiting for connection…", systemImage: "wifi.slash")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                Button("Cancel", action: onCancel)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+            }
+
+        case .queuedWhileBusy:
+            HStack(spacing: 8) {
+                Label(
+                    agentNeedsYou ? "Queued · waiting for approval" : "Queued · sends when done",
+                    systemImage: "clock"
+                )
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+
+                Button("Send now", action: onSendNow)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.crewAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.crewAccent.opacity(0.12), in: Capsule())
+                    .buttonStyle(.plain)
+
+                Button(action: onCancel) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel queued message")
+            }
+
+        case .sending(let detail):
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(detail)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+        case .delivered:
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9, weight: .semibold))
+                Text("Sent")
+                    .font(.caption2.weight(.medium))
+            }
+            .foregroundStyle(.secondary)
+
+        case .failed(let reason, let uncertain):
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(uncertain ? .orange : .red)
+                    Text(uncertain ? "Delivery unconfirmed" : reason)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(uncertain ? .orange : .red)
+                        .multilineTextAlignment(.trailing)
+                }
+                HStack(spacing: 8) {
+                    Button("Retry", action: onRetry)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.crewAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.crewAccent.opacity(0.12), in: Capsule())
+                        .buttonStyle(.plain)
+
+                    Button("Dismiss", action: onCancel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
                 }
             }
         }
@@ -892,6 +987,7 @@ private struct SessionScrollTrigger: Equatable {
     let lastStepCount: Int
     let lastReplyLength: Int
     let pendingSentCount: Int
+    let pendingSentSignature: String
     let isWorking: Bool
     let needsYou: Bool
     let composerFocused: Bool

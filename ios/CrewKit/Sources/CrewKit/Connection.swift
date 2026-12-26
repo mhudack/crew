@@ -21,6 +21,8 @@ public final class Connection {
     public let queue: DispatchQueue
     public private(set) var state: State = .disconnected
     public private(set) var welcome: Welcome?
+    /// When the last inbound frame arrived on the current connection.
+    public private(set) var lastActivityAt: Date?
     /// Every agent, in the order the user put them in.
     public private(set) var agents: [Agent] = []
     /// Folders agents were last started in, newest first.
@@ -139,6 +141,7 @@ public final class Connection {
     public func disconnect() {
         dropTransport()
         generation += 1
+        lastActivityAt = nil
         failReplies()
         if isFleetWatchActive {
             isFleetWatchActive = false
@@ -167,6 +170,7 @@ public final class Connection {
         // Nothing more from this transport counts.
         self.generation += 1
         transport = nil
+        lastActivityAt = nil
         failReplies()
         if isFleetWatchActive {
             isFleetWatchActive = false
@@ -207,6 +211,7 @@ public final class Connection {
 
     private func received(_ bytes: [UInt8], generation: Int) {
         guard generation == self.generation else { return }
+        lastActivityAt = Date()
         let messages: [CBOR]
         do {
             messages = try decoder.push(bytes)

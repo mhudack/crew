@@ -20,6 +20,13 @@ final class StreamModel {
     private(set) var stream = SupervisorStream()
     var entries: [JSON] { stream.entries }
 
+    /// True while a message posted from this phone is still in the local outbox
+    /// waiting for the primary computer's `crewd` to confirm receipt.
+    func isPendingConfirmation(key: String?) -> Bool {
+        guard let key, !key.isEmpty else { return false }
+        return stream.outbox.contains { $0["key"].string == key }
+    }
+
     /// The conversation changed: for the Supervisor to carry on from.
     @ObservationIgnored var onChange: (() -> Void)?
 
@@ -138,7 +145,22 @@ final class StreamModel {
         checkPrimary()
         guard let posted = stream.post(entry, device: device) else { return }
         changed()
-        if place == .connected { primary?.connection.postToStream([posted]) }
+        if place == .connected {
+            primary?.connection.postToStream([posted])
+            scheduleOutboxVerification(key: posted["key"].string ?? "")
+        }
+    }
+
+    /// If an outbox post isn't confirmed by the primary computer within 6 seconds
+    /// while we think we're connected, probe/reconnect the primary host so a
+    /// half-open cellular socket recovers and flushes the outbox automatically.
+    private func scheduleOutboxVerification(key: String) {
+        guard !key.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, self.isPendingConfirmation(key: key) else { return }
+            self.primary?.handleNetworkAvailable()
+        }
     }
 
     /// A line of the conversation, said here.
@@ -174,7 +196,10 @@ final class StreamModel {
             }
         }
         changed()
-        if place == .connected { primary?.connection.postToStream([posted]) }
+        if place == .connected {
+            primary?.connection.postToStream([posted])
+            scheduleOutboxVerification(key: posted["key"].string ?? "")
+        }
     }
 
     private func arrived(from computer: String, _ entries: [JSON], reset: Bool, seen: [String]) {

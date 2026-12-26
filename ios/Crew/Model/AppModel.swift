@@ -1,6 +1,7 @@
 import CrewKit
 import CrewSSH
 import Foundation
+import Network
 import Observation
 
 /// Everything the app shows: the computers, a connection to each, and
@@ -48,6 +49,9 @@ final class AppModel {
     @ObservationIgnored weak var config: ConfigModel?
     @ObservationIgnored private var shareSnapshotTask: Task<Void, Never>?
     @ObservationIgnored private var lastPublishedShareSnapshot: ShareSnapshot?
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathQueue = DispatchQueue(label: "com.hudack.crew.netpath")
+    @ObservationIgnored private var lastNetworkSignature: String?
 
     init() {
         do {
@@ -63,6 +67,31 @@ final class AppModel {
                 hosts[computer.id]?.setInstallWhenMissing(true)
             }
         }
+        startNetworkMonitor()
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else {
+                Task { @MainActor [weak self] in self?.lastNetworkSignature = "unsatisfied" }
+                return
+            }
+            let interfaces = path.availableInterfaces.map { "\($0.type)" }.sorted().joined(separator: ",")
+            let sig = "satisfied:\(interfaces):\(path.isExpensive):\(path.isConstrained)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let prev = self.lastNetworkSignature
+                self.lastNetworkSignature = sig
+                // Trigger immediate reconnect/liveness check on transitions back online
+                // or interface switches (Wi-Fi <-> Cellular).
+                if let prev, prev != sig {
+                    for host in self.hosts.values {
+                        host.handleNetworkAvailable()
+                    }
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
     }
 
     private func makeHost(_ computer: Computer) {

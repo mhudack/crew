@@ -4,23 +4,31 @@ import Foundation
 import Observation
 import UIKit
 
-/// Local record of an image-bearing message sent from this iPhone to an agent
-/// session so the image appears immediately in Chat and stays bound to its
-/// transcript turn even when the agent strips temp paths into inline blocks.
+/// Local record of an outgoing message (text and/or images) sent from this
+/// iPhone to an agent session so it appears immediately in Chat with live
+/// delivery status (waiting for connection, queued while busy, sending,
+/// delivered, or failed with retry) and stays bound to its transcript turn.
 struct SentAgentMessage: Identifiable, Equatable {
     let id: UUID
     let sentAt: Date
     let text: String
-    let thumbnails: [UIImage]
+    let rawText: String
+    var pendingImages: [PendingImageAttachment]
+    var thumbnails: [UIImage]
+    var imageFileNames: [String]
     var remotePaths: [String]
-    var isUploading: Bool
-    let baselineUserItemIDs: Set<String>
+    var status: OutgoingMessageStatus
+    var forceImmediate: Bool
+    var baselineUserItemIDs: Set<String>
     var matchedTurnID: String?
+
+    var isUploading: Bool { status.isSending }
 
     static func == (lhs: SentAgentMessage, rhs: SentAgentMessage) -> Bool {
         lhs.id == rhs.id &&
         lhs.remotePaths == rhs.remotePaths &&
-        lhs.isUploading == rhs.isUploading &&
+        lhs.status == rhs.status &&
+        lhs.forceImmediate == rhs.forceImmediate &&
         lhs.matchedTurnID == rhs.matchedTurnID
     }
 }
@@ -39,8 +47,8 @@ final class HostModel {
     private(set) var supervisorError: String = ""
     /// Live normalized transcripts, by agent id.
     private(set) var transcripts: [String: TranscriptState] = [:]
-    /// Optimistic and turn-matched image messages sent from this phone, by agent id.
-    private(set) var sentImageMessages: [String: [SentAgentMessage]] = [:]
+    /// Optimistic, queued, and turn-matched outgoing messages sent from this phone, by agent id.
+    private(set) var outgoingMessages: [String: [SentAgentMessage]] = [:]
     /// Live crewd auto-install progress text, when installing on this computer.
     private(set) var installProgress: String?
     private(set) var installError: String?
@@ -85,6 +93,10 @@ final class HostModel {
     /// reading: each is detached only when neither wants it.
     @ObservationIgnored private var viewAttached: Set<String> = []
     @ObservationIgnored private var voiceReading: [String: Int] = [:]
+    @ObservationIgnored private var activeDeliveries: Set<String> = []
+    @ObservationIgnored private var awaitingTurnStart: [String: Date] = [:]
+    @ObservationIgnored private var turnStartTimers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var hasReceivedSessionsSinceConnect = false
 
     init(computer: Computer, key: PhoneKey) {
         self.computer = computer
@@ -135,7 +147,7 @@ final class HostModel {
                 guard let self else { return }
                 if let state = self.connection.transcripts[id] {
                     self.transcripts[id] = state
-                    self.reconcileSentImages(for: id)
+                    self.reconcileOutgoingMessages(for: id)
                 }
             }
         }
@@ -182,6 +194,7 @@ final class HostModel {
                 self?.onNotification?(notification)
             }
         }
+        loadPersistedOutbox()
     }
 
     var name: String { computer.name }
@@ -229,7 +242,50 @@ final class HostModel {
         wantConnected = true
         installError = nil
         retry?.cancel()
+        hasReceivedSessionsSinceConnect = false
         connection.connect()
+    }
+
+    /// Tears down a potentially half-open socket and starts a fresh SSH connection immediately.
+    func forceReconnect() {
+        guard !isInstalling else { return }
+        wantConnected = true
+        failures = 0
+        installError = nil
+        retry?.cancel()
+        hasReceivedSessionsSinceConnect = false
+        connection.disconnect()
+        connection.connect()
+    }
+
+    /// Called when iOS reports the network path became available or changed
+    /// interfaces (e.g. Wi-Fi <-> Cellular): cancels backoff and probes stale links.
+    func handleNetworkAvailable() {
+        guard wantConnected, !isInstalling else { return }
+        switch state {
+        case .failed where !isLasting, .disconnected:
+            failures = 0
+            retry?.cancel()
+            hasReceivedSessionsSinceConnect = false
+            connection.connect()
+        case .connected:
+            let stale = connection.lastActivityAt.map { Date().timeIntervalSince($0) > 5.0 } ?? true
+            guard stale else {
+                drainAllQueues()
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.state == .connected else { return }
+                let alive = await self.probeConnection(agentID: self.agents.first?.id, timeoutSeconds: 4.0)
+                if !alive && self.state == .connected {
+                    self.forceReconnect()
+                } else {
+                    self.drainAllQueues()
+                }
+            }
+        default:
+            break
+        }
     }
 
     func disconnect() {
@@ -238,6 +294,7 @@ final class HostModel {
         activeInstaller?.cancel()
         activeInstaller = nil
         installProgress = nil
+        hasReceivedSessionsSinceConnect = false
         connection.disconnect()
     }
 
@@ -334,13 +391,29 @@ final class HostModel {
     }
 
     private func changed() {
+        let prevState = state
         state = connection.state
         agents = connection.agents
         recent = connection.recent
         if case .connected = state {
+            if prevState != .connected {
+                hasReceivedSessionsSinceConnect = !agents.isEmpty
+            } else if !agents.isEmpty {
+                hasReceivedSessionsSinceConnect = true
+            }
             failures = 0
             installError = nil
             installWhenMissing = false
+            for agent in agents {
+                if OutgoingMessagePolicy.isAgentBusy(agent) {
+                    clearAwaitingTurnStart(for: agent.id)
+                }
+            }
+            syncWaitingStatusesOnConnect()
+            drainAllQueues()
+        } else {
+            hasReceivedSessionsSinceConnect = false
+            markQueuedAsWaitingForConnection()
         }
         if case .failed(let reason) = state, wantConnected,
            crewdIsMissing(reason ?? ""), installWhenMissing, !isInstalling,
@@ -493,7 +566,105 @@ final class HostModel {
         }
     }
 
-    /// Sends text and/or images to an agent session, starting it first if needed.
+    // MARK: Reliable Outgoing Message Queue
+
+    /// Enqueues a text and/or image message for an agent in Chat mode.
+    /// - Immediately shows an optimistic bubble in Chat so nothing disappears.
+    /// - Queues safely while offline or while the agent is working/blocked.
+    /// - Verifies link liveness before pasting and awaits a FIFO server ACK.
+    func enqueueMessage(_ id: String, text: String, images: [PendingImageAttachment] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !images.isEmpty else { return }
+
+        let baselineIDs = Set(transcript(id).items.filter { $0.kind == .user }.map(\.id))
+        let recordID = UUID()
+        let imageFiles = persistPendingImages(images, messageID: recordID)
+
+        let existing = outgoingMessages[id] ?? []
+        let hasBlockingEarlier = existing.contains {
+            $0.matchedTurnID == nil && ($0.status.isWaitingToSend || $0.status.isSending)
+        }
+        let initial = OutgoingMessagePolicy.initialStatus(
+            connected: state == .connected,
+            agent: agent(id),
+            hasBlockingEarlierMessage: hasBlockingEarlier,
+            awaitingTurnStart: awaitingTurnStart[id] != nil
+        )
+        // Store initial state as queued/waiting; `drainQueue` immediately flips
+        // eligible messages into `.sending` so delivery runs through one path.
+        let storedInitial: OutgoingMessageStatus = (initial == .waitingForConnection) ? .waitingForConnection : .queuedWhileBusy
+
+        let record = SentAgentMessage(
+            id: recordID,
+            sentAt: Date(),
+            text: trimmed,
+            rawText: text,
+            pendingImages: images,
+            thumbnails: images.map(\.thumbnail),
+            imageFileNames: imageFiles,
+            remotePaths: [],
+            status: storedInitial,
+            forceImmediate: false,
+            baselineUserItemIDs: baselineIDs,
+            matchedTurnID: nil
+        )
+        outgoingMessages[id, default: []].append(record)
+        savePersistedOutbox()
+
+        if state != .connected && state != .connecting {
+            connect()
+        }
+        drainQueue(for: id)
+    }
+
+    /// Forces a queued message to send immediately even while the agent is busy
+    /// (for mid-turn steering). Still checks connection liveness and awaits ACK.
+    func sendQueuedNow(_ messageID: UUID, forAgent id: String) {
+        updateOutgoingRecord(id: messageID, forAgent: id) { record in
+            record.forceImmediate = true
+            if record.status.isActionableFailure {
+                record.status = state == .connected ? .queuedWhileBusy : .waitingForConnection
+            }
+        }
+        savePersistedOutbox()
+        if state != .connected && state != .connecting {
+            connect()
+        }
+        drainQueue(for: id)
+    }
+
+    /// Retries a failed or unconfirmed outgoing message.
+    func retryOutgoingMessage(_ messageID: UUID, forAgent id: String) {
+        updateOutgoingRecord(id: messageID, forAgent: id) { record in
+            record.status = state == .connected ? .queuedWhileBusy : .waitingForConnection
+        }
+        savePersistedOutbox()
+        if state != .connected && state != .connecting {
+            connect()
+        }
+        drainQueue(for: id)
+    }
+
+    /// Cancels a queued, offline, or failed message and optionally restores its
+    /// text to the composer draft if the draft box is empty.
+    func cancelOutgoingMessage(_ messageID: UUID, forAgent id: String, restoreDraft: Bool = true) {
+        guard var list = outgoingMessages[id],
+              let idx = list.firstIndex(where: { $0.id == messageID }),
+              !list[idx].status.isSending else { return }
+        let removed = list.remove(at: idx)
+        outgoingMessages[id] = list
+        deletePersistedImages(removed.imageFileNames)
+        if restoreDraft,
+           !removed.text.isEmpty,
+           (drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            drafts[id] = removed.rawText
+        }
+        savePersistedOutbox()
+        drainQueue(for: id)
+    }
+
+    /// Sends text and/or images immediately from Terminal's `MessageSheet`,
+    /// throwing on error while keeping thumbnails bound for Chat mode.
     func sendWithImages(_ id: String, text: String, images: [PendingImageAttachment]) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty else { return }
@@ -522,13 +693,17 @@ final class HostModel {
             id: recordID,
             sentAt: Date(),
             text: trimmed,
+            rawText: text,
+            pendingImages: images,
             thumbnails: images.map(\.thumbnail),
+            imageFileNames: [],
             remotePaths: [],
-            isUploading: true,
+            status: .sending(detail: "Uploading image…"),
+            forceImmediate: true,
             baselineUserItemIDs: baselineIDs,
             matchedTurnID: nil
         )
-        sentImageMessages[id, default: []].append(record)
+        outgoingMessages[id, default: []].append(record)
 
         var uploadedPaths: [String] = []
         do {
@@ -540,7 +715,7 @@ final class HostModel {
                 let path = try await pasteImage(id, data: img.data, ext: img.ext)
                 UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
                 uploadedPaths.append(path)
-                updateSentRecord(id: recordID, forAgent: id) { $0.remotePaths = uploadedPaths }
+                updateOutgoingRecord(id: recordID, forAgent: id) { $0.remotePaths = uploadedPaths }
                 try? await Task.sleep(for: .milliseconds(90))
             }
             if !trimmed.isEmpty {
@@ -548,12 +723,15 @@ final class HostModel {
                 try? await Task.sleep(for: .milliseconds(60))
             }
             connection.key(id, .enter)
-            updateSentRecord(id: recordID, forAgent: id) { $0.isUploading = false }
-            reconcileSentImages(for: id)
+            updateOutgoingRecord(id: recordID, forAgent: id) {
+                $0.pendingImages = []
+                $0.status = .delivered
+            }
+            reconcileOutgoingMessages(for: id)
         } catch {
-            if var list = sentImageMessages[id] {
+            if var list = outgoingMessages[id] {
                 list.removeAll { $0.id == recordID }
-                sentImageMessages[id] = list
+                outgoingMessages[id] = list
             }
             throw error
         }
@@ -563,16 +741,16 @@ final class HostModel {
         "\(computer.id):\(agentID):\(turnID)"
     }
 
-    /// Pending image messages that haven't yet appeared as a user turn in the
-    /// agent's transcript stream.
-    func pendingSentImages(for agentID: String) -> [SentAgentMessage] {
-        (sentImageMessages[agentID] ?? []).filter { $0.matchedTurnID == nil }
+    /// Pending, queued, failed, or recently delivered outgoing messages that
+    /// haven't yet appeared as a user turn in the agent's transcript stream.
+    func pendingOutgoingMessages(for agentID: String) -> [SentAgentMessage] {
+        (outgoingMessages[agentID] ?? []).filter { $0.matchedTurnID == nil }
     }
 
     /// Resolves image paths and/or in-memory thumbnails to display alongside a
     /// transcript turn's user prompt.
     func resolvedTurnImages(for agentID: String, turn: TranscriptTurn) -> (paths: [String], directImages: [UIImage]) {
-        if let matched = (sentImageMessages[agentID] ?? []).first(where: { $0.matchedTurnID == turn.id }) {
+        if let matched = (outgoingMessages[agentID] ?? []).first(where: { $0.matchedTurnID == turn.id }) {
             return (matched.remotePaths, matched.thumbnails)
         }
         let persisted = UploadedImageCache.shared.paths(forTurnKey: turnImageCacheKey(agentID: agentID, turnID: turn.id))
@@ -582,54 +760,319 @@ final class HostModel {
         return (turn.userImages, [])
     }
 
-    private func updateSentRecord(id recordID: UUID, forAgent agentID: String, mutate: (inout SentAgentMessage) -> Void) {
-        guard var list = sentImageMessages[agentID],
+    private func updateOutgoingRecord(id recordID: UUID, forAgent agentID: String, mutate: (inout SentAgentMessage) -> Void) {
+        guard var list = outgoingMessages[agentID],
               let idx = list.firstIndex(where: { $0.id == recordID }) else { return }
         mutate(&list[idx])
-        sentImageMessages[agentID] = list
+        outgoingMessages[agentID] = list
     }
 
-    private func reconcileSentImages(for agentID: String) {
-        guard var list = sentImageMessages[agentID], !list.isEmpty else { return }
+    private func markQueuedAsWaitingForConnection() {
+        var changed = false
+        for agentID in outgoingMessages.keys {
+            guard var list = outgoingMessages[agentID] else { continue }
+            for idx in list.indices where list[idx].matchedTurnID == nil && list[idx].status == .queuedWhileBusy {
+                list[idx].status = .waitingForConnection
+                changed = true
+            }
+            outgoingMessages[agentID] = list
+        }
+        if changed { savePersistedOutbox() }
+    }
+
+    private func syncWaitingStatusesOnConnect() {
+        var changed = false
+        for agentID in outgoingMessages.keys {
+            guard var list = outgoingMessages[agentID] else { continue }
+            let busy = OutgoingMessagePolicy.isAgentBusy(agent(agentID)) || awaitingTurnStart[agentID] != nil
+            for idx in list.indices where list[idx].matchedTurnID == nil && list[idx].status == .waitingForConnection {
+                if busy && !list[idx].forceImmediate {
+                    list[idx].status = .queuedWhileBusy
+                    changed = true
+                }
+            }
+            outgoingMessages[agentID] = list
+        }
+        if changed { savePersistedOutbox() }
+    }
+
+    private func clearAwaitingTurnStart(for agentID: String) {
+        awaitingTurnStart.removeValue(forKey: agentID)
+        turnStartTimers.removeValue(forKey: agentID)?.cancel()
+    }
+
+    private func markAwaitingTurnStart(for agentID: String) {
+        awaitingTurnStart[agentID] = Date()
+        turnStartTimers[agentID]?.cancel()
+        turnStartTimers[agentID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.0))
+            guard !Task.isCancelled, let self else { return }
+            self.awaitingTurnStart.removeValue(forKey: agentID)
+            self.turnStartTimers.removeValue(forKey: agentID)
+            self.drainQueue(for: agentID)
+        }
+    }
+
+    private func drainAllQueues() {
+        for agentID in Array(outgoingMessages.keys) {
+            drainQueue(for: agentID)
+        }
+    }
+
+    private func drainQueue(for agentID: String) {
+        guard state == .connected, !activeDeliveries.contains(agentID) else { return }
+        guard let list = outgoingMessages[agentID] else { return }
+
+        // Wait briefly for the initial `sessions` frame after reconnect so we
+        // know whether the agent is currently busy before sending.
+        if !hasReceivedSessionsSinceConnect && agents.isEmpty {
+            return
+        }
+
+        let liveAgent = agent(agentID)
+        let isAnotherSending = list.contains { $0.matchedTurnID == nil && $0.status.isSending }
+        let awaitingTurn = awaitingTurnStart[agentID] != nil
+
+        // Prefer a user-forced "Send now" item if any; otherwise preserve strict FIFO order.
+        let candidate: SentAgentMessage?
+        if let forced = list.first(where: {
+            $0.matchedTurnID == nil && $0.forceImmediate && $0.status.isWaitingToSend
+        }) {
+            candidate = forced
+        } else if let firstWaiting = list.first(where: {
+            $0.matchedTurnID == nil && $0.status.isWaitingToSend
+        }), OutgoingMessagePolicy.canStartDelivery(
+            status: firstWaiting.status,
+            forceImmediate: firstWaiting.forceImmediate,
+            connected: true,
+            agent: liveAgent,
+            isAnotherMessageSending: isAnotherSending,
+            awaitingTurnStart: awaitingTurn
+        ) {
+            candidate = firstWaiting
+        } else {
+            candidate = nil
+        }
+
+        guard let message = candidate else { return }
+        activeDeliveries.insert(agentID)
+        Task { @MainActor [weak self] in
+            await self?.deliver(messageID: message.id, forAgent: agentID)
+        }
+    }
+
+    private func deliver(messageID: UUID, forAgent agentID: String) async {
+        defer {
+            activeDeliveries.remove(agentID)
+            drainQueue(for: agentID)
+        }
+
+        guard let record = outgoingMessages[agentID]?.first(where: { $0.id == messageID }) else { return }
+        guard state == .connected else {
+            updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .waitingForConnection }
+            savePersistedOutbox()
+            return
+        }
+
+        // Pre-flight liveness check if the link has been silent for > 3s so a
+        // zombie half-open cellular socket is caught BEFORE writing to the PTY.
+        let isStale = connection.lastActivityAt.map { Date().timeIntervalSince($0) > 3.0 } ?? true
+        if isStale {
+            updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: "Checking connection…") }
+            let alive = await probeConnection(agentID: agentID, timeoutSeconds: 5.0)
+            guard alive, state == .connected else {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .waitingForConnection }
+                savePersistedOutbox()
+                forceReconnect()
+                return
+            }
+            // Re-check busy state in case agent became busy while probing (unless forced).
+            if let fresh = outgoingMessages[agentID]?.first(where: { $0.id == messageID }),
+               !fresh.forceImmediate,
+               OutgoingMessagePolicy.isAgentBusy(agent(agentID)) {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .queuedWhileBusy }
+                savePersistedOutbox()
+                return
+            }
+        }
+
+        // Ensure agent process is running before sending.
+        if agent(agentID)?.running != true {
+            updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: "Starting session…") }
+            startIfNeeded(agentID)
+            for _ in 0..<45 {
+                if agent(agentID)?.running == true || state != .connected { break }
+                try? await Task.sleep(for: .milliseconds(75))
+            }
+            guard state == .connected else {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .waitingForConnection }
+                savePersistedOutbox()
+                return
+            }
+            guard agent(agentID)?.running == true else {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                    $0.status = .failed(reason: "The agent isn't running yet.", uncertain: false)
+                }
+                savePersistedOutbox()
+                return
+            }
+        }
+
+        // Refresh baseline user IDs right before injection so any turns that
+        // arrived while queued don't falsely claim this message.
+        let freshBaseline = Set(transcript(agentID).items.filter { $0.kind == .user }.map(\.id))
+        updateOutgoingRecord(id: messageID, forAgent: agentID) {
+            $0.baselineUserItemIDs.formUnion(freshBaseline)
+        }
+
+        // Reload pending images from disk if this message survived an app restart.
+        var pendingImages = record.pendingImages
+        if pendingImages.isEmpty && !record.imageFileNames.isEmpty {
+            pendingImages = loadPersistedImages(record.imageFileNames)
+        }
+
+        var uploadedPaths = record.remotePaths
+        if !pendingImages.isEmpty {
+            guard supportsPasteImage else {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                    $0.status = .failed(reason: "Update crewd on \(name) to upload images.", uncertain: false)
+                }
+                savePersistedOutbox()
+                return
+            }
+
+            for (index, img) in pendingImages.enumerated() {
+                let label = pendingImages.count > 1
+                    ? "Uploading image \(index + 1) of \(pendingImages.count)…"
+                    : "Uploading image…"
+                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: label) }
+                do {
+                    if index > 0 {
+                        connection.paste(agentID, " ")
+                        try? await Task.sleep(for: .milliseconds(40))
+                    }
+                    let path = try await pasteImage(agentID, data: img.data, ext: img.ext)
+                    UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
+                    uploadedPaths.append(path)
+                    updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.remotePaths = uploadedPaths }
+                    try? await Task.sleep(for: .milliseconds(90))
+                } catch {
+                    if state != .connected && index == 0 {
+                        updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .waitingForConnection }
+                    } else {
+                        updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                            $0.status = .failed(reason: error.localizedDescription, uncertain: index > 0)
+                        }
+                    }
+                    savePersistedOutbox()
+                    return
+                }
+            }
+
+            updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: "Sending…") }
+            if !record.text.isEmpty {
+                connection.paste(agentID, " " + record.rawText)
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            connection.key(agentID, .enter)
+        } else {
+            updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: "Sending…") }
+            connection.say(agentID, record.rawText)
+        }
+
+        // Post-send FIFO ACK: confirms crewd processed the preceding input frames
+        // on the same ordered SSH stream before marking the message delivered.
+        let confirmed = await probeConnection(agentID: agentID, timeoutSeconds: 8.0)
+        if confirmed {
+            let filesToDelete = outgoingMessages[agentID]?.first(where: { $0.id == messageID })?.imageFileNames ?? []
+            deletePersistedImages(filesToDelete)
+            updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                $0.pendingImages = []
+                $0.imageFileNames = []
+                $0.status = .delivered
+            }
+            markAwaitingTurnStart(for: agentID)
+            savePersistedOutbox()
+            reconcileOutgoingMessages(for: agentID)
+        } else {
+            updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                $0.status = .failed(reason: "Connection dropped before delivery could be confirmed.", uncertain: true)
+            }
+            savePersistedOutbox()
+            if state == .connected {
+                forceReconnect()
+            }
+        }
+    }
+
+    /// Lightweight FIFO RPC round-trip to verify the SSH connection to crewd is
+    /// alive and has processed all preceding frames on this stream.
+    private func probeConnection(agentID: String?, timeoutSeconds: Double) async -> Bool {
+        guard state == .connected else { return false }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            var finished = false
+            let complete: @MainActor (Bool) -> Void = { ok in
+                guard !finished else { return }
+                finished = true
+                continuation.resume(returning: ok)
+            }
+            if let agentID, connection.welcome?.supportsPeek == true {
+                connection.peek(agentID, lines: 1) { lines in
+                    MainActor.assumeIsolated {
+                        complete(lines != nil)
+                    }
+                }
+            } else {
+                connection.complete("") { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        complete(self?.state == .connected)
+                    }
+                }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                complete(false)
+            }
+        }
+    }
+
+    private func reconcileOutgoingMessages(for agentID: String) {
+        guard var list = outgoingMessages[agentID], !list.isEmpty else { return }
         let items = transcripts[agentID]?.items ?? []
         let turns = TranscriptTurn.group(items: items, agentIsWorking: false)
         var claimed = Set(list.compactMap(\.matchedTurnID))
         var changed = false
 
         for idx in list.indices where list[idx].matchedTurnID == nil {
+            // Only delivered or uncertain-failed messages could have landed in the transcript.
+            let status = list[idx].status
+            let canMatch: Bool
+            switch status {
+            case .delivered:
+                canMatch = true
+            case .failed(_, let uncertain):
+                canMatch = uncertain
+            default:
+                canMatch = false
+            }
+            guard canMatch else { continue }
+
             let record = list[idx]
-            let recordBasenames = Set(record.remotePaths.map { URL(fileURLWithPath: $0).lastPathComponent })
-            var matched: TranscriptTurn?
-
-            // 1. Exact path match against parsed turn.userImages.
-            if !recordBasenames.isEmpty {
-                matched = turns.first { turn in
-                    guard !claimed.contains(turn.id) else { return false }
-                    return turn.userImages.contains { recordBasenames.contains(URL(fileURLWithPath: $0).lastPathComponent) }
-                }
-            }
-
-            // 2. New user turn that arrived after this send (handles agents/older
-            //    crewd builds whose transcript strips the temporary paste path).
-            if matched == nil {
-                let candidates = turns.filter { !claimed.contains($0.id) && !record.baselineUserItemIDs.contains($0.id) }
-                if !record.text.isEmpty {
-                    let expected = Self.normalizePrompt(record.text)
-                    matched = candidates.first { turn in
-                        guard let prompt = turn.userPrompt else { return false }
-                        let norm = Self.normalizePrompt(prompt)
-                        return norm == expected || norm.contains(expected)
-                    }
-                } else {
-                    matched = candidates.first { turn in
-                        let promptEmpty = (turn.userPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        return promptEmpty || !turn.userImages.isEmpty
-                    }
-                }
-            }
-
-            if let turn = matched {
+            if let turn = OutgoingMessagePolicy.matchTurn(
+                text: record.text,
+                remotePaths: record.remotePaths,
+                hasImages: !record.thumbnails.isEmpty || !record.remotePaths.isEmpty,
+                baselineUserItemIDs: record.baselineUserItemIDs,
+                turns: turns,
+                claimedTurnIDs: claimed
+            ) {
                 list[idx].matchedTurnID = turn.id
+                if case .failed = list[idx].status {
+                    deletePersistedImages(list[idx].imageFileNames)
+                    list[idx].imageFileNames = []
+                    list[idx].pendingImages = []
+                    list[idx].status = .delivered
+                }
                 claimed.insert(turn.id)
                 changed = true
                 if !record.remotePaths.isEmpty {
@@ -638,7 +1081,6 @@ final class HostModel {
                         toTurnKey: turnImageCacheKey(agentID: agentID, turnID: turn.id)
                     )
                 }
-                // Also index thumbnails under any agent-rewritten image paths (e.g. Agy `.user_uploaded/...`).
                 for (i, path) in turn.userImages.enumerated() where i < record.thumbnails.count && path != "image" {
                     UploadedImageCache.shared.store(record.thumbnails[i], forRemotePath: path)
                 }
@@ -646,14 +1088,138 @@ final class HostModel {
         }
 
         if changed {
-            sentImageMessages[agentID] = list
+            // Drop matched text-only records to keep memory bounded; keep image
+            // records so thumbnails stay instantly bound to their turns.
+            list.removeAll { $0.matchedTurnID != nil && $0.thumbnails.isEmpty && $0.remotePaths.isEmpty }
+            outgoingMessages[agentID] = list
+            savePersistedOutbox()
         }
     }
 
-    private static func normalizePrompt(_ text: String) -> String {
-        text.components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+    // MARK: Outbox Disk Persistence
+
+    private var outboxURL: URL {
+        URL.applicationSupportDirectory
+            .appending(path: "crew/agent-outbox/\(computer.id).json")
+    }
+
+    private var outboxImagesDir: URL {
+        URL.cachesDirectory.appending(path: "crew-outbox-images")
+    }
+
+    private func persistPendingImages(_ images: [PendingImageAttachment], messageID: UUID) -> [String] {
+        guard !images.isEmpty else { return [] }
+        try? FileManager.default.createDirectory(at: outboxImagesDir, withIntermediateDirectories: true)
+        var names: [String] = []
+        for (idx, img) in images.enumerated() {
+            let fileName = "\(messageID.uuidString.lowercased())-\(idx).\(img.ext)"
+            let url = outboxImagesDir.appending(path: fileName)
+            if (try? img.data.write(to: url, options: [.atomic, .completeFileProtection])) != nil {
+                names.append(fileName)
+            }
+        }
+        return names
+    }
+
+    private func loadPersistedImages(_ fileNames: [String]) -> [PendingImageAttachment] {
+        fileNames.compactMap { name in
+            let url = outboxImagesDir.appending(path: name)
+            guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
+            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
+            let mime = ext == "png" ? "image/png" : "image/jpeg"
+            return PendingImageAttachment(data: data, ext: ext, mime: mime, thumbnail: image)
+        }
+    }
+
+    private func deletePersistedImages(_ fileNames: [String]) {
+        for name in fileNames where !name.isEmpty {
+            try? FileManager.default.removeItem(at: outboxImagesDir.appending(path: name))
+        }
+    }
+
+    private func savePersistedOutbox() {
+        var entries: [PersistedOutgoingMessage] = []
+        for (agentID, list) in outgoingMessages {
+            for msg in list where msg.matchedTurnID == nil {
+                switch msg.status {
+                case .waitingForConnection, .queuedWhileBusy:
+                    entries.append(PersistedOutgoingMessage(
+                        id: msg.id,
+                        agentID: agentID,
+                        createdAt: msg.sentAt,
+                        text: msg.rawText,
+                        imageFileNames: msg.imageFileNames,
+                        forceImmediate: msg.forceImmediate,
+                        failedReason: nil,
+                        uncertainDelivery: false
+                    ))
+                case .sending:
+                    entries.append(PersistedOutgoingMessage(
+                        id: msg.id,
+                        agentID: agentID,
+                        createdAt: msg.sentAt,
+                        text: msg.rawText,
+                        imageFileNames: msg.imageFileNames,
+                        forceImmediate: msg.forceImmediate,
+                        failedReason: "Interrupted before delivery could be confirmed.",
+                        uncertainDelivery: true
+                    ))
+                case .failed(let reason, let uncertain):
+                    entries.append(PersistedOutgoingMessage(
+                        id: msg.id,
+                        agentID: agentID,
+                        createdAt: msg.sentAt,
+                        text: msg.rawText,
+                        imageFileNames: msg.imageFileNames,
+                        forceImmediate: msg.forceImmediate,
+                        failedReason: reason,
+                        uncertainDelivery: uncertain
+                    ))
+                case .delivered:
+                    break
+                }
+            }
+        }
+        if entries.isEmpty {
+            try? FileManager.default.removeItem(at: outboxURL)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        try? FileManager.default.createDirectory(at: outboxURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: outboxURL, options: [.atomic, .completeFileProtection])
+    }
+
+    private func loadPersistedOutbox() {
+        guard let data = try? Data(contentsOf: outboxURL),
+              let entries = try? JSONDecoder().decode([PersistedOutgoingMessage].self, from: data) else {
+            return
+        }
+        for entry in entries {
+            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pendingImgs = loadPersistedImages(entry.imageFileNames)
+            guard !trimmed.isEmpty || !pendingImgs.isEmpty else { continue }
+            let status: OutgoingMessageStatus
+            if let reason = entry.failedReason {
+                status = .failed(reason: reason, uncertain: entry.uncertainDelivery)
+            } else {
+                status = .waitingForConnection
+            }
+            let record = SentAgentMessage(
+                id: entry.id,
+                sentAt: entry.createdAt,
+                text: trimmed,
+                rawText: entry.text,
+                pendingImages: pendingImgs,
+                thumbnails: pendingImgs.map(\.thumbnail),
+                imageFileNames: entry.imageFileNames,
+                remotePaths: [],
+                status: status,
+                forceImmediate: entry.forceImmediate,
+                baselineUserItemIDs: [],
+                matchedTurnID: nil
+            )
+            outgoingMessages[entry.agentID, default: []].append(record)
+        }
     }
 
     /// A message: the text as a paste (crewd brackets it when the terminal
