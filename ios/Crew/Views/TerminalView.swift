@@ -227,7 +227,8 @@ struct TerminalView: View {
                     host.paste(id, " ")
                     try? await Task.sleep(for: .milliseconds(40))
                 }
-                _ = try await host.pasteImage(id, data: item.data, ext: item.ext)
+                let path = try await host.pasteImage(id, data: item.data, ext: item.ext)
+                UploadedImageCache.shared.store(item.thumbnail, forRemotePath: path)
                 if index + 1 < prepared.count {
                     try? await Task.sleep(for: .milliseconds(90))
                 }

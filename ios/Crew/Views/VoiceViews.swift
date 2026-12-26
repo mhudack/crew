@@ -106,6 +106,7 @@ private struct SupervisorScrollTrigger: Equatable {
     let lastRowID: String
     let lastTextLength: Int
     let showThinking: Bool
+    let isUploading: Bool
     let waitingCount: Int
     let inputFocused: Bool
 }
@@ -119,6 +120,7 @@ struct SupervisorChatView: View {
     @State private var attachments: [PendingImageAttachment] = []
     @State private var loadingImageCount = 0
     @State private var isUploading = false
+    @State private var uploadingPreview: (text: String, thumbnails: [UIImage])?
     @State private var uploadError: String?
     @State private var confirmingClear = false
     @State private var pinnedToBottom = true
@@ -172,6 +174,7 @@ struct SupervisorChatView: View {
             lastRowID: currentRows.last?.id ?? "",
             lastTextLength: voice.transcript.last?.text.count ?? 0,
             showThinking: showThinking,
+            isUploading: uploadingPreview != nil,
             waitingCount: waiting,
             inputFocused: inputFocused
         )
@@ -204,7 +207,7 @@ struct SupervisorChatView: View {
                                 .font(.callout.weight(.semibold))
                                 .foregroundStyle(.orange)
                         }
-                        if currentRows.isEmpty {
+                        if currentRows.isEmpty && uploadingPreview == nil {
                             Text("Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to mention an agent, or switch to Voice to talk. Agents finishing, needing you or failing show up here too.")
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 8)
@@ -218,6 +221,32 @@ struct SupervisorChatView: View {
                                 }
                             }
                             .id(row.id)
+                        }
+                        if let uploading = uploadingPreview {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("You")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.crewAccent)
+                                    Spacer()
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                SentImageStrip(
+                                    paths: [],
+                                    directImages: uploading.thumbnails,
+                                    alignment: .leading,
+                                    isUploading: true
+                                )
+                                if !uploading.text.isEmpty {
+                                    MarkdownView(text: uploading.text, font: .body)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color.crewAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.crewAccent.opacity(0.24)))
+                            .id("supervisor-uploading")
                         }
                         if showThinking {
                             HStack(spacing: 8) {
@@ -440,12 +469,15 @@ struct SupervisorChatView: View {
             return
         }
         isUploading = true
+        uploadingPreview = (text: text, thumbnails: pending.map(\.thumbnail))
         Task {
             do {
                 try await voice.send(text, images: pending)
                 isUploading = false
+                uploadingPreview = nil
             } catch {
                 isUploading = false
+                uploadingPreview = nil
                 if draft.isEmpty { draft = text }
                 attachments.insert(contentsOf: pending, at: 0)
                 uploadError = error.localizedDescription

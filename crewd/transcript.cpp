@@ -297,6 +297,88 @@ bool isCodexBoilerplateUserText(const std::string &text) {
         || startsWith(t, "# AGENTS.md instructions");
 }
 
+bool isImageExtension(const std::string &path) {
+    const std::string lo = lowercase(path);
+    return endsWith(lo, ".jpg") || endsWith(lo, ".jpeg") || endsWith(lo, ".png")
+        || endsWith(lo, ".webp") || endsWith(lo, ".gif") || endsWith(lo, ".heic");
+}
+
+bool isPastedImagePathToken(const std::string &rawToken, std::string *cleanOut) {
+    std::string tok = rawToken;
+    while (!tok.empty() && (tok.back() == ',' || tok.back() == ';'))
+        tok.pop_back();
+    if (tok.size() >= 2 && ((tok.front() == '\'' && tok.back() == '\'') || (tok.front() == '"' && tok.back() == '"')))
+        tok = tok.substr(1, tok.size() - 2);
+    if (tok.empty() || tok.front() != '/' || tok.find("/crew-paste-") == std::string::npos)
+        return false;
+    if (!isImageExtension(tok))
+        return false;
+    *cleanOut = tok;
+    return true;
+}
+
+void extractPastedImagePaths(std::string *text, std::vector<std::string> *images) {
+    if (!text || text->empty())
+        return;
+    std::string rebuilt;
+    size_t pos = 0;
+    bool foundAny = false;
+    while (pos <= text->size()) {
+        size_t nl = text->find('\n', pos);
+        const bool hasNl = nl != std::string::npos;
+        if (!hasNl)
+            nl = text->size();
+        const std::string line = text->substr(pos, nl - pos);
+        std::string cleanLine;
+        size_t i = 0;
+        bool lineHadPath = false;
+        while (i < line.size()) {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+                ++i;
+            if (i >= line.size())
+                break;
+            size_t j = i;
+            while (j < line.size() && line[j] != ' ' && line[j] != '\t')
+                ++j;
+            const std::string tok = line.substr(i, j - i);
+            std::string path;
+            if (isPastedImagePathToken(tok, &path)) {
+                foundAny = true;
+                lineHadPath = true;
+                if (std::find(images->begin(), images->end(), path) == images->end())
+                    images->push_back(path);
+            } else {
+                if (!cleanLine.empty())
+                    cleanLine += ' ';
+                cleanLine += tok;
+            }
+            i = j;
+        }
+        if (lineHadPath) {
+            if (!cleanLine.empty()) {
+                if (!rebuilt.empty())
+                    rebuilt += '\n';
+                rebuilt += cleanLine;
+            }
+        } else {
+            if (!rebuilt.empty() || !line.empty()) {
+                if (!rebuilt.empty())
+                    rebuilt += '\n';
+                rebuilt += line;
+            }
+        }
+        if (!hasNl)
+            break;
+        pos = nl + 1;
+    }
+    if (foundAny)
+        *text = trimmed(rebuilt);
+}
+
+std::string userDedupKey(const std::string &text, const std::vector<std::string> &images) {
+    return text + "\x1f" + std::to_string(images.size());
+}
+
 std::string extractAgyUserText(const std::string &raw) {
     const std::string open = "<USER_REQUEST>";
     const std::string close = "</USER_REQUEST>";
@@ -602,10 +684,15 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
 
     if (type == "user") {
         if (content.isString()) {
-            const std::string text = cleanClaudeUserText(content.toString());
-            if (!text.empty()) {
-                m_lastUserText = text;
-                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            std::string text = cleanClaudeUserText(content.toString());
+            std::vector<std::string> images;
+            extractPastedImagePaths(&text, &images);
+            if (!text.empty() || !images.empty()) {
+                m_lastUserText = userDedupKey(text, images);
+                Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}});
+                if (!images.empty())
+                    item.insert("images", Value::strings(images));
+                appendItem(std::move(item), out);
             }
             return;
         }
@@ -638,16 +725,16 @@ void TranscriptStream::parseClaude(const Value &obj, Value::List *out) {
                 }
             }
             std::string clean = cleanClaudeUserText(userText);
-            if (imageCount > 0) {
-                const std::string tag = imageCount == 1 ? "[Image]" : "[" + std::to_string(imageCount) + " images]";
-                if (clean.empty())
-                    clean = tag;
-                else
-                    clean = tag + "\n" + clean;
-            }
-            if (!clean.empty()) {
-                m_lastUserText = clean;
-                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(clean, kMaxTextBytes)}}), out);
+            std::vector<std::string> images;
+            extractPastedImagePaths(&clean, &images);
+            while (int(images.size()) < imageCount)
+                images.push_back("image");
+            if (!clean.empty() || !images.empty()) {
+                m_lastUserText = userDedupKey(clean, images);
+                Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(clean, kMaxTextBytes)}});
+                if (!images.empty())
+                    item.insert("images", Value::strings(images));
+                appendItem(std::move(item), out);
             }
         }
         return;
@@ -706,24 +793,48 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
             const Value &it = payload["item"];
             if (it.isMap() && it["type"].toString() == "UserMessage") {
                 std::string text;
+                std::vector<std::string> images;
                 for (const Value &c : it["content"].list()) {
-                    if (c.isMap() && c["text"].isString()) {
+                    if (!c.isMap())
+                        continue;
+                    const std::string ct = lowercase(c["type"].toString());
+                    if (c["text"].isString()) {
                         if (!text.empty())
                             text += "\n";
                         text += c["text"].toString();
+                    } else if (ct == "local_image" || ct == "localimage" || ct == "image" || ct == "input_image") {
+                        const std::string p = trimmed(c["path"].toString());
+                        const std::string u = trimmed(c["image_url"].toString());
+                        if (!p.empty())
+                            images.push_back(p);
+                        else if (!u.empty() && u.front() == '/')
+                            images.push_back(u);
+                        else
+                            images.push_back("image");
                     }
                 }
                 text = trimmed(text);
-                if (!text.empty() && text != m_lastUserText) {
-                    m_lastUserText = text;
-                    appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+                extractPastedImagePaths(&text, &images);
+                const std::string key = userDedupKey(text, images);
+                if ((!text.empty() || !images.empty()) && key != m_lastUserText) {
+                    m_lastUserText = key;
+                    Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}});
+                    if (!images.empty())
+                        item.insert("images", Value::strings(images));
+                    appendItem(std::move(item), out);
                 }
             }
         } else if (pt == "user_message") {
-            const std::string text = trimmed(payload["message"].toString());
-            if (!text.empty() && text != m_lastUserText) {
-                m_lastUserText = text;
-                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            std::string text = trimmed(payload["message"].toString());
+            std::vector<std::string> images;
+            extractPastedImagePaths(&text, &images);
+            const std::string key = userDedupKey(text, images);
+            if ((!text.empty() || !images.empty()) && key != m_lastUserText) {
+                m_lastUserText = key;
+                Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}});
+                if (!images.empty())
+                    item.insert("images", Value::strings(images));
+                appendItem(std::move(item), out);
             }
         } else if (pt == "agent_reasoning") {
             const std::string text = trimmed(payload["text"].toString());
@@ -767,20 +878,36 @@ void TranscriptStream::parseCodex(const Value &obj, Value::List *out) {
                 appendItem(Value::map({{"kind", "assistant"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
         } else if (role == "user") {
             std::string text;
+            std::vector<std::string> images;
             for (const Value &c : payload["content"].list()) {
                 if (!c.isMap())
                     continue;
-                const std::string &ct = c["type"].toString();
+                const std::string ct = lowercase(c["type"].toString());
                 if ((ct == "input_text" || ct == "text") && c["text"].isString()) {
                     if (!text.empty())
                         text += "\n";
                     text += c["text"].toString();
+                } else if (ct == "input_image" || ct == "local_image" || ct == "localimage" || ct == "image") {
+                    const std::string p = trimmed(c["path"].toString());
+                    const std::string u = trimmed(c["image_url"].toString());
+                    if (!p.empty())
+                        images.push_back(p);
+                    else if (!u.empty() && u.front() == '/')
+                        images.push_back(u);
+                    else
+                        images.push_back("image");
                 }
             }
             text = trimmed(text);
-            if (!isCodexBoilerplateUserText(text) && text != m_lastUserText) {
-                m_lastUserText = text;
-                appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            extractPastedImagePaths(&text, &images);
+            const std::string key = userDedupKey(text, images);
+            const bool hasContent = !images.empty() || !isCodexBoilerplateUserText(text);
+            if (hasContent && key != m_lastUserText) {
+                m_lastUserText = key;
+                Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}});
+                if (!images.empty())
+                    item.insert("images", Value::strings(images));
+                appendItem(std::move(item), out);
             }
         }
     } else if (pt == "reasoning") {
@@ -857,11 +984,26 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
     const int64_t stepIdx = obj["step_index"].toInt(0);
 
     if (type == "USER_INPUT") {
-        const std::string text = extractAgyUserText(obj["content"].toString());
-        if (!text.empty()) {
+        std::string text = extractAgyUserText(obj["content"].toString());
+        std::vector<std::string> images;
+        if (obj["media"].isArray()) {
+            for (const Value &m : obj["media"].list()) {
+                if (!m.isMap())
+                    continue;
+                const std::string mime = lowercase(m["mime_type"].toString());
+                const std::string uri = trimmed(m["uri"].toString());
+                if (startsWith(mime, "image/") || (mime.empty() && isImageExtension(uri)))
+                    images.push_back(uri.empty() ? "image" : uri);
+            }
+        }
+        extractPastedImagePaths(&text, &images);
+        if (!text.empty() || !images.empty()) {
             m_pendingAgyTools.clear();
-            m_lastUserText = text;
-            appendItem(Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}}), out);
+            m_lastUserText = userDedupKey(text, images);
+            Value item = Value::map({{"kind", "user"}, {"ts", ts}, {"text", truncateUtf8(text, kMaxTextBytes)}});
+            if (!images.empty())
+                item.insert("images", Value::strings(images));
+            appendItem(std::move(item), out);
         }
         return;
     }

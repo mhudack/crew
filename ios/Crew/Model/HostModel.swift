@@ -2,6 +2,28 @@ import CrewKit
 import CrewSSH
 import Foundation
 import Observation
+import UIKit
+
+/// Local record of an image-bearing message sent from this iPhone to an agent
+/// session so the image appears immediately in Chat and stays bound to its
+/// transcript turn even when the agent strips temp paths into inline blocks.
+struct SentAgentMessage: Identifiable, Equatable {
+    let id: UUID
+    let sentAt: Date
+    let text: String
+    let thumbnails: [UIImage]
+    var remotePaths: [String]
+    var isUploading: Bool
+    let baselineUserItemIDs: Set<String>
+    var matchedTurnID: String?
+
+    static func == (lhs: SentAgentMessage, rhs: SentAgentMessage) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.remotePaths == rhs.remotePaths &&
+        lhs.isUploading == rhs.isUploading &&
+        lhs.matchedTurnID == rhs.matchedTurnID
+    }
+}
 
 /// One computer's crewd, for SwiftUI: a CrewKit Connection over ssh, with
 /// what views read copied into observable properties.
@@ -17,6 +39,8 @@ final class HostModel {
     private(set) var supervisorError: String = ""
     /// Live normalized transcripts, by agent id.
     private(set) var transcripts: [String: TranscriptState] = [:]
+    /// Optimistic and turn-matched image messages sent from this phone, by agent id.
+    private(set) var sentImageMessages: [String: [SentAgentMessage]] = [:]
     /// Live crewd auto-install progress text, when installing on this computer.
     private(set) var installProgress: String?
     private(set) var installError: String?
@@ -111,6 +135,7 @@ final class HostModel {
                 guard let self else { return }
                 if let state = self.connection.transcripts[id] {
                     self.transcripts[id] = state
+                    self.reconcileSentImages(for: id)
                 }
             }
         }
@@ -490,19 +515,145 @@ final class HostModel {
         guard agent(id)?.running == true else {
             throw ImageUploadError(message: "The agent isn't running yet. Try again in a moment.")
         }
-        for (index, img) in images.enumerated() {
-            if index > 0 {
-                connection.paste(id, " ")
-                try? await Task.sleep(for: .milliseconds(40))
+
+        let baselineIDs = Set(transcript(id).items.filter { $0.kind == .user }.map(\.id))
+        let recordID = UUID()
+        let record = SentAgentMessage(
+            id: recordID,
+            sentAt: Date(),
+            text: trimmed,
+            thumbnails: images.map(\.thumbnail),
+            remotePaths: [],
+            isUploading: true,
+            baselineUserItemIDs: baselineIDs,
+            matchedTurnID: nil
+        )
+        sentImageMessages[id, default: []].append(record)
+
+        var uploadedPaths: [String] = []
+        do {
+            for (index, img) in images.enumerated() {
+                if index > 0 {
+                    connection.paste(id, " ")
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+                let path = try await pasteImage(id, data: img.data, ext: img.ext)
+                UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
+                uploadedPaths.append(path)
+                updateSentRecord(id: recordID, forAgent: id) { $0.remotePaths = uploadedPaths }
+                try? await Task.sleep(for: .milliseconds(90))
             }
-            _ = try await pasteImage(id, data: img.data, ext: img.ext)
-            try? await Task.sleep(for: .milliseconds(90))
+            if !trimmed.isEmpty {
+                connection.paste(id, " " + text)
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            connection.key(id, .enter)
+            updateSentRecord(id: recordID, forAgent: id) { $0.isUploading = false }
+            reconcileSentImages(for: id)
+        } catch {
+            if var list = sentImageMessages[id] {
+                list.removeAll { $0.id == recordID }
+                sentImageMessages[id] = list
+            }
+            throw error
         }
-        if !trimmed.isEmpty {
-            connection.paste(id, " " + text)
-            try? await Task.sleep(for: .milliseconds(60))
+    }
+
+    func turnImageCacheKey(agentID: String, turnID: String) -> String {
+        "\(computer.id):\(agentID):\(turnID)"
+    }
+
+    /// Pending image messages that haven't yet appeared as a user turn in the
+    /// agent's transcript stream.
+    func pendingSentImages(for agentID: String) -> [SentAgentMessage] {
+        (sentImageMessages[agentID] ?? []).filter { $0.matchedTurnID == nil }
+    }
+
+    /// Resolves image paths and/or in-memory thumbnails to display alongside a
+    /// transcript turn's user prompt.
+    func resolvedTurnImages(for agentID: String, turn: TranscriptTurn) -> (paths: [String], directImages: [UIImage]) {
+        if let matched = (sentImageMessages[agentID] ?? []).first(where: { $0.matchedTurnID == turn.id }) {
+            return (matched.remotePaths, matched.thumbnails)
         }
-        connection.key(id, .enter)
+        let persisted = UploadedImageCache.shared.paths(forTurnKey: turnImageCacheKey(agentID: agentID, turnID: turn.id))
+        if !persisted.isEmpty {
+            return (persisted, [])
+        }
+        return (turn.userImages, [])
+    }
+
+    private func updateSentRecord(id recordID: UUID, forAgent agentID: String, mutate: (inout SentAgentMessage) -> Void) {
+        guard var list = sentImageMessages[agentID],
+              let idx = list.firstIndex(where: { $0.id == recordID }) else { return }
+        mutate(&list[idx])
+        sentImageMessages[agentID] = list
+    }
+
+    private func reconcileSentImages(for agentID: String) {
+        guard var list = sentImageMessages[agentID], !list.isEmpty else { return }
+        let items = transcripts[agentID]?.items ?? []
+        let turns = TranscriptTurn.group(items: items, agentIsWorking: false)
+        var claimed = Set(list.compactMap(\.matchedTurnID))
+        var changed = false
+
+        for idx in list.indices where list[idx].matchedTurnID == nil {
+            let record = list[idx]
+            let recordBasenames = Set(record.remotePaths.map { URL(fileURLWithPath: $0).lastPathComponent })
+            var matched: TranscriptTurn?
+
+            // 1. Exact path match against parsed turn.userImages.
+            if !recordBasenames.isEmpty {
+                matched = turns.first { turn in
+                    guard !claimed.contains(turn.id) else { return false }
+                    return turn.userImages.contains { recordBasenames.contains(URL(fileURLWithPath: $0).lastPathComponent) }
+                }
+            }
+
+            // 2. New user turn that arrived after this send (handles agents/older
+            //    crewd builds whose transcript strips the temporary paste path).
+            if matched == nil {
+                let candidates = turns.filter { !claimed.contains($0.id) && !record.baselineUserItemIDs.contains($0.id) }
+                if !record.text.isEmpty {
+                    let expected = Self.normalizePrompt(record.text)
+                    matched = candidates.first { turn in
+                        guard let prompt = turn.userPrompt else { return false }
+                        let norm = Self.normalizePrompt(prompt)
+                        return norm == expected || norm.contains(expected)
+                    }
+                } else {
+                    matched = candidates.first { turn in
+                        let promptEmpty = (turn.userPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        return promptEmpty || !turn.userImages.isEmpty
+                    }
+                }
+            }
+
+            if let turn = matched {
+                list[idx].matchedTurnID = turn.id
+                claimed.insert(turn.id)
+                changed = true
+                if !record.remotePaths.isEmpty {
+                    UploadedImageCache.shared.bindPaths(
+                        record.remotePaths,
+                        toTurnKey: turnImageCacheKey(agentID: agentID, turnID: turn.id)
+                    )
+                }
+                // Also index thumbnails under any agent-rewritten image paths (e.g. Agy `.user_uploaded/...`).
+                for (i, path) in turn.userImages.enumerated() where i < record.thumbnails.count && path != "image" {
+                    UploadedImageCache.shared.store(record.thumbnails[i], forRemotePath: path)
+                }
+            }
+        }
+
+        if changed {
+            sentImageMessages[agentID] = list
+        }
+    }
+
+    private static func normalizePrompt(_ text: String) -> String {
+        text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     /// A message: the text as a paste (crewd brackets it when the terminal

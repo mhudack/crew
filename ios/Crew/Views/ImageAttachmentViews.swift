@@ -148,7 +148,7 @@ struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
 
 /// Lightweight local thumbnail cache keyed by the remote path returned by
 /// `crewd` (`/tmp/crew-paste-<uuid>.jpg`), so sent images render immediately in
-/// the Supervisor stream without bloating `supervisor-stream.json`.
+/// both Agent Chat and Supervisor Chat without bloating JSON streams.
 @MainActor
 final class UploadedImageCache {
     static let shared = UploadedImageCache()
@@ -156,6 +156,11 @@ final class UploadedImageCache {
     private var memory: [String: UIImage] = [:]
     private var order: [String] = []
     private let maxMemoryCount = 80
+
+    private var turnPaths: [String: [String]] = [:]
+    private var turnOrder: [String] = []
+    private var turnMapLoaded = false
+    private let maxTurnMapCount = 200
 
     private init() {}
 
@@ -177,7 +182,7 @@ final class UploadedImageCache {
 
     func image(forRemotePath path: String) -> UIImage? {
         let key = cacheKey(for: path)
-        guard !key.isEmpty else { return nil }
+        guard !key.isEmpty, key != "image" else { return nil }
         if let hit = memory[key] { return hit }
         if let url = fileURL(forKey: key), let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
             memory[key] = img
@@ -185,6 +190,56 @@ final class UploadedImageCache {
             return img
         }
         return nil
+    }
+
+    /// Persists the mapping from an agent transcript turn key to the remote image
+    /// paths uploaded from this phone so thumbnails survive app restarts even
+    /// when the agent's JSONL transcript replaces paths with inline image blocks.
+    func bindPaths(_ paths: [String], toTurnKey key: String) {
+        let cleaned = paths.filter { !$0.isEmpty }
+        guard !key.isEmpty, !cleaned.isEmpty else { return }
+        loadTurnMapIfNeeded()
+        turnPaths[key] = cleaned
+        turnOrder.removeAll { $0 == key }
+        turnOrder.append(key)
+        while turnOrder.count > maxTurnMapCount, let oldest = turnOrder.first {
+            turnOrder.removeFirst()
+            turnPaths.removeValue(forKey: oldest)
+        }
+        saveTurnMap()
+    }
+
+    func paths(forTurnKey key: String) -> [String] {
+        guard !key.isEmpty else { return [] }
+        loadTurnMapIfNeeded()
+        return turnPaths[key] ?? []
+    }
+
+    private func loadTurnMapIfNeeded() {
+        guard !turnMapLoaded else { return }
+        turnMapLoaded = true
+        guard let data = try? Data(contentsOf: turnMapURL),
+              let decoded = try? JSONDecoder().decode(PersistedTurnMap.self, from: data) else {
+            return
+        }
+        turnPaths = decoded.paths
+        turnOrder = decoded.order
+    }
+
+    private func saveTurnMap() {
+        let payload = PersistedTurnMap(paths: turnPaths, order: turnOrder)
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        try? FileManager.default.createDirectory(at: turnMapURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: turnMapURL, options: .atomic)
+    }
+
+    private struct PersistedTurnMap: Codable {
+        let paths: [String: [String]]
+        let order: [String]
+    }
+
+    private var turnMapURL: URL {
+        URL.cachesDirectory.appending(path: "crew-uploaded-images/turn-map.json")
     }
 
     private func cacheKey(for path: String) -> String {
@@ -745,45 +800,45 @@ struct AttachmentPreviewStrip: View {
     }
 }
 
-/// Renders images attached to a sent Supervisor stream message (cached thumbnail
-/// when sent from this iPhone, or a compact photo badge on other devices).
+/// Renders images attached to a sent chat message (Agent Chat or Supervisor),
+/// showing cached/direct thumbnails when sent from this iPhone or a compact
+/// photo badge when sent from another device.
 struct SentImageStrip: View {
     let paths: [String]
+    var directImages: [UIImage] = []
+    var alignment: HorizontalAlignment = .leading
+    var isUploading: Bool = false
+
     @State private var previewImage: UIImage?
 
+    private enum DisplayItem {
+        case thumbnail(UIImage)
+        case badge
+    }
+
+    private var items: [DisplayItem] {
+        if !directImages.isEmpty {
+            return directImages.map { .thumbnail($0) }
+        }
+        return paths.map { path in
+            if let cached = UploadedImageCache.shared.image(forRemotePath: path) {
+                return .thumbnail(cached)
+            }
+            return .badge
+        }
+    }
+
     var body: some View {
-        if !paths.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(paths, id: \.self) { path in
-                        if let image = UploadedImageCache.shared.image(forRemotePath: path) {
-                            Button {
-                                previewImage = image
-                            } label: {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 112, height: 84)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.75)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            HStack(spacing: 5) {
-                                Image(systemName: "photo")
-                                    .font(.caption)
-                                Text("Image")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                        }
+        let resolved = items
+        if !resolved.isEmpty {
+            Group {
+                if resolved.count <= 2 {
+                    stripRow(resolved)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        stripRow(resolved)
                     }
+                    .defaultScrollAnchor(alignment == .trailing ? UnitPoint.trailing : UnitPoint.leading)
                 }
             }
             .sheet(isPresented: Binding(
@@ -804,6 +859,50 @@ struct SentImageStrip: View {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private func stripRow(_ resolved: [DisplayItem]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(Array(resolved.enumerated()), id: \.offset) { _, item in
+                switch item {
+                case .thumbnail(let image):
+                    Button {
+                        previewImage = image
+                    } label: {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 112, height: 84)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.75)
+                            )
+                            .opacity(isUploading ? 0.7 : 1)
+                            .overlay {
+                                if isUploading {
+                                    ProgressView()
+                                        .tint(.white)
+                                        .padding(6)
+                                        .background(Color.black.opacity(0.45), in: Circle())
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                case .badge:
+                    HStack(spacing: 5) {
+                        Image(systemName: "photo")
+                            .font(.caption)
+                        Text("Image")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
                 }
             }
         }

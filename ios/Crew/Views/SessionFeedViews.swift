@@ -126,7 +126,7 @@ struct SessionFeedContainer: View {
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if turns.isEmpty {
+        } else if turns.isEmpty && host.pendingSentImages(for: id).isEmpty {
             fallbackState(
                 title: transcript.available ? "No messages yet" : "Waiting for transcript",
                 message: transcript.available
@@ -135,6 +135,7 @@ struct SessionFeedContainer: View {
                 systemImage: "bubble.left.and.bubble.right"
             )
         } else {
+            let pendingSent = host.pendingSentImages(for: id)
             let lastItem = transcript.items.last
             let lastTurn = turns.last
             let scrollTrigger = SessionScrollTrigger(
@@ -144,6 +145,7 @@ struct SessionFeedContainer: View {
                 turnCount: turns.count,
                 lastStepCount: lastTurn?.steps.count ?? 0,
                 lastReplyLength: lastTurn?.finalResponse?.count ?? 0,
+                pendingSentCount: pendingSent.count,
                 isWorking: agent?.phase == .working,
                 needsYou: agent?.needsYou ?? false,
                 composerFocused: composerFocused
@@ -155,7 +157,11 @@ struct SessionFeedContainer: View {
                 spacing: 16
             ) {
                 ForEach(turns) { turn in
-                    ChatTurnView(turn: turn)
+                    let resolved = host.resolvedTurnImages(for: id, turn: turn)
+                    ChatTurnView(turn: turn, imagePaths: resolved.paths, directImages: resolved.directImages)
+                }
+                ForEach(pendingSent) { sent in
+                    PendingUserTurnView(sent: sent)
                 }
                 if let agent, agent.phase == .working, turns.last?.isActive != true {
                     WorkingPulseRow(label: "Working…")
@@ -190,6 +196,8 @@ struct SessionFeedContainer: View {
 
 private struct ChatTurnView: View {
     let turn: TranscriptTurn
+    let imagePaths: [String]
+    let directImages: [UIImage]
     @State private var userExpandedOverride: Bool?
 
     private var stepsExpanded: Bool {
@@ -197,17 +205,30 @@ private struct ChatTurnView: View {
     }
 
     var body: some View {
+        let hasPrompt = !(turn.userPrompt ?? "").isEmpty
+        let hasImages = !imagePaths.isEmpty || !directImages.isEmpty
         VStack(alignment: .leading, spacing: 10) {
-            if let prompt = turn.userPrompt, !prompt.isEmpty {
+            if hasPrompt || hasImages {
                 HStack {
                     Spacer(minLength: 44)
-                    Text(prompt)
-                        .font(.body)
-                        .foregroundStyle(.white)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if hasImages {
+                            SentImageStrip(
+                                paths: imagePaths,
+                                directImages: directImages,
+                                alignment: .trailing
+                            )
+                        }
+                        if let prompt = turn.userPrompt, !prompt.isEmpty {
+                            Text(prompt)
+                                .font(.body)
+                                .foregroundStyle(.white)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                    }
                 }
             }
 
@@ -808,6 +829,7 @@ private struct SessionComposer: View {
         isUploading = true
         host.drafts[id] = nil
         attachments = []
+        onSend()
         Task {
             do {
                 try await host.sendWithImages(id, text: message, images: pending)
@@ -827,6 +849,34 @@ private struct SessionComposer: View {
 
 // MARK: - Auto-Following Bottom Scroll Container (shared by Chat and Supervisor)
 
+private struct PendingUserTurnView: View {
+    let sent: SentAgentMessage
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 44)
+            VStack(alignment: .trailing, spacing: 6) {
+                SentImageStrip(
+                    paths: sent.remotePaths,
+                    directImages: sent.thumbnails,
+                    alignment: .trailing,
+                    isUploading: sent.isUploading
+                )
+                if !sent.text.isEmpty {
+                    Text(sent.text)
+                        .font(.body)
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.crewAccent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .opacity(sent.isUploading ? 0.75 : 1)
+                }
+            }
+        }
+    }
+}
+
 private struct SessionScrollTrigger: Equatable {
     let itemCount: Int
     let lastItemID: String
@@ -834,6 +884,7 @@ private struct SessionScrollTrigger: Equatable {
     let turnCount: Int
     let lastStepCount: Int
     let lastReplyLength: Int
+    let pendingSentCount: Int
     let isWorking: Bool
     let needsYou: Bool
     let composerFocused: Bool

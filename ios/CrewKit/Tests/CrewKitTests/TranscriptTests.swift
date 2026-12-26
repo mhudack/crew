@@ -112,6 +112,52 @@ final class TranscriptModelTests: XCTestCase {
         ])
         XCTAssertEqual(state.items.map(\.id), ["claude-1", "claude-2"])
     }
+
+    func testExtractsUserImagesFromCBORPathsAndLegacyTags() {
+        var state = TranscriptState()
+        state.applySnapshot([
+            "available": true,
+            "source": "agy",
+            "items": [
+                [
+                    "id": "agy-1",
+                    "kind": "user",
+                    "text": "Check this screenshot",
+                    "images": ["/home/dev/.gemini/antigravity-cli/brain/1/uploaded_media_1.jpg"],
+                ],
+                [
+                    "id": "agy-2",
+                    "kind": "user",
+                    "text": "/tmp/crew-paste-aaa.jpg /tmp/crew-paste-bbb.png compare these two",
+                ],
+                [
+                    "id": "claude-3",
+                    "kind": "user",
+                    "text": "[2 images]\nLook at these",
+                ],
+                [
+                    "id": "claude-4",
+                    "kind": "user",
+                    "text": "[Image]",
+                ],
+            ],
+        ])
+
+        let turns = TranscriptTurn.group(items: state.items, agentIsWorking: false)
+        XCTAssertEqual(turns.count, 4)
+
+        XCTAssertEqual(turns[0].userPrompt, "Check this screenshot")
+        XCTAssertEqual(turns[0].userImages, ["/home/dev/.gemini/antigravity-cli/brain/1/uploaded_media_1.jpg"])
+
+        XCTAssertEqual(turns[1].userPrompt, "compare these two")
+        XCTAssertEqual(turns[1].userImages, ["/tmp/crew-paste-aaa.jpg", "/tmp/crew-paste-bbb.png"])
+
+        XCTAssertEqual(turns[2].userPrompt, "Look at these")
+        XCTAssertEqual(turns[2].userImages, ["image", "image"])
+
+        XCTAssertNil(turns[3].userPrompt)
+        XCTAssertEqual(turns[3].userImages, ["image"])
+    }
 }
 
 #if os(macOS) || os(Linux)
@@ -258,7 +304,8 @@ final class CrewdTranscriptIntegrationTests: XCTestCase {
         let rollout = codexDir.appendingPathComponent("rollout-2026-12-16T00-00-00-\(codexConv).jsonl")
         let codexLines = [
             #"{"type":"session_meta","timestamp":"\#(nowIso)","payload":{"id":"\#(codexConv)","timestamp":"\#(nowIso)","cwd":"\#(projectReal)"}}"#,
-            #"{"type":"event_msg","timestamp":"\#(nowIso)","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Patch the daemon"}]}}}"#,
+            #"{"type":"event_msg","timestamp":"\#(nowIso)","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"local_image","path":"/tmp/crew-paste-codex1.jpg"},{"type":"text","text":"Patch the daemon"}]}}}"#,
+            #"{"type":"response_item","timestamp":"\#(nowIso)","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"},{"type":"input_text","text":"Patch the daemon"}]}}"#,
             #"{"type":"response_item","timestamp":"\#(nowIso)","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Checking crewd/daemon.cpp"}]}}"#,
             #"{"type":"response_item","timestamp":"\#(nowIso)","payload":{"type":"custom_tool_call","call_id":"call_p1","name":"apply_patch","input":"*** Begin Patch\n*** Update File: crewd/daemon.cpp\n*** End Patch"}}"#,
             #"{"type":"response_item","timestamp":"\#(nowIso)","payload":{"type":"custom_tool_call_output","call_id":"call_p1","output":"Success"}}"#,
@@ -272,6 +319,7 @@ final class CrewdTranscriptIntegrationTests: XCTestCase {
         let codexTurns = TranscriptTurn.group(items: on { connection.transcripts[codexId]!.items }, agentIsWorking: false)
         XCTAssertEqual(codexTurns.count, 1)
         XCTAssertEqual(codexTurns[0].userPrompt, "Patch the daemon")
+        XCTAssertEqual(codexTurns[0].userImages, ["/tmp/crew-paste-codex1.jpg"])
         XCTAssertEqual(codexTurns[0].editedFiles, ["daemon.cpp"])
         XCTAssertEqual(codexTurns[0].finalResponse, "Patched daemon.cpp cleanly.")
 
@@ -289,7 +337,7 @@ final class CrewdTranscriptIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: agyLogs, withIntermediateDirectories: true)
         let agyTranscript = agyLogs.appendingPathComponent("transcript.jsonl")
         let agyLines = [
-            #"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-16T10:00:00Z","content":"<USER_REQUEST>\nBuild the iOS feed\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}"#,
+            #"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-16T10:00:00Z","content":"<USER_REQUEST>\nBuild the iOS feed\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>","media":[{"mime_type":"image/jpeg","uri":"/tmp/uploaded_media_1.jpg"}]}"#,
             #"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-16T10:00:02Z","thinking":"Designing SwiftUI views","tool_calls":[{"name":"write_file","args":{"Path":"\"/repo/ios/Crew/Views/SessionFeedViews.swift\""}}]}"#,
             #"{"step_index":2,"type":"GENERIC","created_at":"2026-12-16T10:00:03Z","exit_code":0,"content":"Created At: 2026-12-16T10:00:03Z\nCompleted At: 2026-12-16T10:00:03Z\nCreated file."}"#,
             #"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-16T10:00:04Z","content":"Built both Chat and Turns views."}"#,
@@ -306,6 +354,7 @@ final class CrewdTranscriptIntegrationTests: XCTestCase {
         let agyTurns = TranscriptTurn.group(items: on { connection.transcripts[agyId]!.items }, agentIsWorking: false)
         XCTAssertEqual(agyTurns.count, 1)
         XCTAssertEqual(agyTurns[0].userPrompt, "Build the iOS feed")
+        XCTAssertEqual(agyTurns[0].userImages, ["/tmp/uploaded_media_1.jpg"])
         XCTAssertEqual(agyTurns[0].editedFiles, ["SessionFeedViews.swift"])
         XCTAssertEqual(agyTurns[0].finalResponse, "Built both Chat and Turns views.")
     }

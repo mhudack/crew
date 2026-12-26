@@ -30,6 +30,7 @@ public struct TranscriptItem: Identifiable, Equatable, Sendable {
     public var summary: String
     public var category: ToolCategory
     public var files: [String]
+    public var images: [String]
     public var input: String
     public var isError: Bool
 
@@ -43,6 +44,7 @@ public struct TranscriptItem: Identifiable, Equatable, Sendable {
         summary: String = "",
         category: ToolCategory = .other,
         files: [String] = [],
+        images: [String] = [],
         input: String = "",
         isError: Bool = false
     ) {
@@ -55,6 +57,7 @@ public struct TranscriptItem: Identifiable, Equatable, Sendable {
         self.summary = summary
         self.category = category
         self.files = files
+        self.images = images
         self.input = input
         self.isError = isError
     }
@@ -73,6 +76,7 @@ public struct TranscriptItem: Identifiable, Equatable, Sendable {
         self.summary = cbor["summary"].string
         self.category = ToolCategory(rawValue: cbor["category"].string) ?? .other
         self.files = cbor["files"].array.map(\.string).filter { !$0.isEmpty }
+        self.images = cbor["images"].array.map(\.string).filter { !$0.isEmpty }
         self.input = cbor["input"].string
         self.isError = cbor["is_error"].bool
     }
@@ -178,6 +182,7 @@ public enum TurnStep: Identifiable, Equatable, Sendable {
 public struct TranscriptTurn: Identifiable, Equatable, Sendable {
     public var id: String
     public var userPrompt: String?
+    public var userImages: [String]
     public var steps: [TurnStep]
     public var finalResponse: String?
     public var editedFiles: [String]
@@ -192,6 +197,7 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
     public init(
         id: String,
         userPrompt: String?,
+        userImages: [String] = [],
         steps: [TurnStep],
         finalResponse: String?,
         editedFiles: [String],
@@ -205,6 +211,7 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.userPrompt = userPrompt
+        self.userImages = userImages
         self.steps = steps
         self.finalResponse = finalResponse
         self.editedFiles = editedFiles
@@ -273,6 +280,7 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
         struct Draft {
             var id: String
             var userPrompt: String?
+            var userImages: [String] = []
             var steps: [TurnStep] = []
             var pendingAssistant: (id: String, text: String, ts: Date?)?
             var toolIndexByCallID: [String: Int] = [:]
@@ -316,7 +324,14 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
         for item in items {
             switch item.kind {
             case .user:
-                drafts.append(Draft(id: item.id, userPrompt: item.text, startedAt: item.timestamp, endedAt: item.timestamp))
+                let parsed = Self.extractUserPromptAndImages(text: item.text, images: item.images)
+                drafts.append(Draft(
+                    id: item.id,
+                    userPrompt: parsed.prompt,
+                    userImages: parsed.images,
+                    startedAt: item.timestamp,
+                    endedAt: item.timestamp
+                ))
 
             case .thinking:
                 let idx = ensureDraft(id: item.id, ts: item.timestamp)
@@ -437,6 +452,7 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
             return TranscriptTurn(
                 id: draft.id,
                 userPrompt: draft.userPrompt,
+                userImages: draft.userImages,
                 steps: steps,
                 finalResponse: draft.pendingAssistant?.text,
                 editedFiles: draft.editedFiles,
@@ -449,6 +465,82 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
                 isActive: active
             )
         }
+    }
+
+    /// Separates pasted image paths (`/tmp/crew-paste-…`) and legacy Claude
+    /// `[Image]` / `[N images]` prefixes from a user prompt so UIs can render
+    /// thumbnails alongside clean message text even when talking to an older `crewd`.
+    public static func extractUserPromptAndImages(text: String, images: [String]) -> (prompt: String?, images: [String]) {
+        var outImages = images
+        var foundPaths = false
+        var rebuiltLines: [String] = []
+
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let lineStr = String(line)
+            var keptTokens: [String] = []
+            var lineHadPath = false
+            for rawToken in lineStr.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+                let token = String(rawToken)
+                if let path = parsePastedImagePathToken(token) {
+                    foundPaths = true
+                    lineHadPath = true
+                    if !outImages.contains(path) {
+                        outImages.append(path)
+                    }
+                } else {
+                    keptTokens.append(token)
+                }
+            }
+            if lineHadPath {
+                if !keptTokens.isEmpty {
+                    rebuiltLines.append(keptTokens.joined(separator: " "))
+                }
+            } else {
+                rebuiltLines.append(lineStr)
+            }
+        }
+
+        var cleaned = (foundPaths ? rebuiltLines.joined(separator: "\n") : text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip legacy `[Image]` / `[N images]` prefix emitted by older crewd builds.
+        if cleaned == "[Image]" {
+            cleaned = ""
+            if outImages.isEmpty { outImages.append("image") }
+        } else if cleaned.hasPrefix("[Image]\n") {
+            cleaned = String(cleaned.dropFirst("[Image]\n".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if outImages.isEmpty { outImages.append("image") }
+        } else if cleaned.hasPrefix("["), let close = cleaned.firstIndex(of: "]") {
+            let inside = String(cleaned[cleaned.index(after: cleaned.startIndex)..<close])
+            if inside.hasSuffix(" images"),
+               let count = Int(inside.dropLast(" images".count)),
+               count > 0 && count <= 32 {
+                let rest = cleaned[cleaned.index(after: close)...]
+                if rest.isEmpty || rest.hasPrefix("\n") {
+                    cleaned = String(rest).trimmingCharacters(in: .whitespacesAndNewlines)
+                    while outImages.count < count {
+                        outImages.append("image")
+                    }
+                }
+            }
+        }
+
+        return (cleaned.isEmpty ? nil : cleaned, outImages)
+    }
+
+    private static func parsePastedImagePathToken(_ rawToken: String) -> String? {
+        var tok = rawToken
+        while tok.hasSuffix(",") || tok.hasSuffix(";") {
+            tok.removeLast()
+        }
+        if tok.count >= 2 && ((tok.hasPrefix("'") && tok.hasSuffix("'")) || (tok.hasPrefix("\"") && tok.hasSuffix("\""))) {
+            tok = String(tok.dropFirst().dropLast())
+        }
+        guard tok.hasPrefix("/"), tok.contains("/crew-paste-") else { return nil }
+        let lo = tok.lowercased()
+        let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"]
+        guard exts.contains(where: { lo.hasSuffix($0) }) else { return nil }
+        return tok
     }
 
     private static func shortFileName(_ path: String) -> String {
