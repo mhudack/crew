@@ -685,6 +685,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"pasteImage", true},
                                  {"uploadImage", true},
                                  {"uploadMedia", true},
+                                 {"ping", true},
                                  {"observer", true},
                                  {"config", true},
                                  {"events", true},
@@ -720,6 +721,14 @@ void Daemon::handle(Client *client, const Value &message) {
     }
     if (!client->greeted)
         return;
+
+    if (type == "ping") {
+        Value pong = Value::map({{"t", "pong"}});
+        if (!message["r"].isNull())
+            pong.insert("r", message["r"]);
+        send(client, pong);
+        return;
+    }
 
     if (type == "config_res") {
         const int64_t relayId = message["r"].toInt();

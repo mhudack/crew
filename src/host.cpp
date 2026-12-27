@@ -18,8 +18,10 @@
 
 namespace {
 
-// Tries again after half a second, then less often, up to every half minute.
-constexpr int retryLongest = 30 * 1000;
+// Tries again after half a second, then less often, up to every 10 seconds
+// so flaky mobile/tethered links recover quickly without waiting half a minute.
+constexpr int retryLongest = 10 * 1000;
+constexpr int stalledConnectAgeMs = 2000;
 
 } // namespace
 
@@ -28,6 +30,25 @@ Host::Host(const QString &key, const QStringList &command, const QStringList &in
       m_installCommand(installCommand) {
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, &Host::connectTo);
+
+    m_connectTimer.setSingleShot(true);
+    connect(&m_connectTimer, &QTimer::timeout, this, [this] {
+        if ((m_process || m_socket) && !connected())
+            lost(tr("Timed out connecting to %1.").arg(name()));
+    });
+
+    connect(&m_heartbeatTimer, &QTimer::timeout, this, [this] {
+        if (!connected() || !m_supportsPing || isLocal() || m_pongTimer.isActive())
+            return;
+        if (qAbs(QDateTime::currentMSecsSinceEpoch() - m_lastActivityMs) >= m_heartbeatIntervalMs)
+            sendPing();
+    });
+
+    m_pongTimer.setSingleShot(true);
+    connect(&m_pongTimer, &QTimer::timeout, this, [this] {
+        if (connected())
+            lost(tr("Connection to %1 timed out.").arg(name()));
+    });
 }
 
 Host *Host::overSocket(const QString &key, const QString &socketPath, QObject *parent) {
@@ -54,6 +75,27 @@ Host::~Host() {
 
 void Host::start() { connectTo(); }
 
+void Host::setConnectTimeoutMs(int ms) {
+    m_connectTimeoutMs = ms;
+    if (m_connectTimer.isActive()) {
+        if (ms > 0)
+            m_connectTimer.start(ms);
+        else
+            m_connectTimer.stop();
+    }
+}
+
+void Host::setHeartbeatMs(int intervalMs, int timeoutMs) {
+    m_heartbeatIntervalMs = intervalMs;
+    m_pongTimeoutMs = timeoutMs;
+    if (connected() && m_supportsPing && !isLocal() && intervalMs > 0 && timeoutMs > 0) {
+        m_heartbeatTimer.start(intervalMs);
+    } else {
+        m_heartbeatTimer.stop();
+        m_pongTimer.stop();
+    }
+}
+
 void Host::retry() {
     if (m_installer)
         return;
@@ -61,8 +103,42 @@ void Host::retry() {
     m_retryDelay = 500;
     m_incompatible = false;
     m_authFailed = false;
+    m_missing = false;
     m_retry.stop();
+    // Tear down any stuck or wedged transport so "Try again" always forces a
+    // clean reconnect instead of silently no-oping behind a hung ssh process.
+    if (m_process || m_socket)
+        teardownTransport();
+    setStatus(QStringLiteral("connecting"), {});
     connectTo();
+}
+
+void Host::nudge(bool networkChanged) {
+    if (m_installer || m_incompatible || m_authFailed || installable())
+        return;
+    if (!m_process && !m_socket && !connected()) {
+        m_retry.stop();
+        m_retryDelay = 500;
+        connectTo();
+        return;
+    }
+    if ((m_process || m_socket) && !connected()) {
+        if (networkChanged && m_connectStartedMs > 0
+            && QDateTime::currentMSecsSinceEpoch() - m_connectStartedMs >= stalledConnectAgeMs) {
+            retry();
+        }
+        return;
+    }
+    if (connected() && m_supportsPing && !isLocal() && !m_pongTimer.isActive())
+        sendPing();
+}
+
+void Host::sendPing() {
+    if (!m_channel || !connected() || !m_supportsPing)
+        return;
+    m_channel->send(QCborMap{{QStringLiteral("t"), QStringLiteral("ping")}});
+    if (m_pongTimeoutMs > 0)
+        m_pongTimer.start(m_pongTimeoutMs);
 }
 
 void Host::dismiss() {
@@ -230,8 +306,11 @@ void Host::setStatus(const QString &status, const QString &error) {
 void Host::connectTo() {
     if (m_process || m_socket)
         return;
+    m_connectStartedMs = QDateTime::currentMSecsSinceEpoch();
     setStatus(QStringLiteral("connecting"), m_error);
     m_stderr.clear();
+    if (m_connectTimeoutMs > 0)
+        m_connectTimer.start(m_connectTimeoutMs);
     if (!m_socketPath.isEmpty()) {
         m_socket = new QLocalSocket(this);
         connect(m_socket, &QLocalSocket::connected, this, [this] { attachDevice(m_socket); });
@@ -257,6 +336,49 @@ void Host::connectTo() {
     });
     connect(m_process, &QProcess::finished, this, [this] { lost({}); });
     m_process->start(m_command.value(0), m_command.mid(1));
+}
+
+void Host::teardownTransport() {
+    m_connectTimer.stop();
+    m_heartbeatTimer.stop();
+    m_pongTimer.stop();
+    m_connectStartedMs = 0;
+    m_supportsPing = false;
+
+    if (m_channel) {
+        m_channel->disconnect(this);
+        m_channel->deleteLater();
+        m_channel = nullptr;
+    }
+    if (m_process) {
+        QProcess *old = std::exchange(m_process, nullptr);
+        old->disconnect(this);
+        if (old->state() != QProcess::NotRunning) {
+            connect(old, &QProcess::finished, old, &QObject::deleteLater);
+            QTimer::singleShot(5000, old, &QObject::deleteLater);
+            old->kill();
+        } else {
+            old->deleteLater();
+        }
+    }
+    if (m_socket) {
+        m_socket->disconnect(this);
+        m_socket->abort();
+        m_socket->deleteLater();
+        m_socket = nullptr;
+    }
+    const auto requests = std::exchange(m_requests, {});
+    for (const auto &reply : requests)
+        reply({{"lost", true}});
+    if (m_fleetWatchActive) {
+        m_fleetWatchActive = false;
+        if (m_fleetWatchHandler)
+            m_fleetWatchHandler(false);
+    }
+    if (!m_messages.isEmpty()) {
+        m_messages = {};
+        emit messagesChanged();
+    }
 }
 
 void Host::attachDevice(QIODevice *device) {
@@ -310,35 +432,7 @@ void Host::lost(const QString &why) {
     if (m_incompatible)
         reason = m_error;
 
-    if (m_channel) {
-        m_channel->disconnect(this);
-        m_channel->deleteLater();
-        m_channel = nullptr;
-    }
-    if (m_process) {
-        m_process->disconnect(this);
-        m_process->kill();
-        m_process->deleteLater();
-        m_process = nullptr;
-    }
-    if (m_socket) {
-        m_socket->disconnect(this);
-        m_socket->abort();
-        m_socket->deleteLater();
-        m_socket = nullptr;
-    }
-    const auto requests = std::exchange(m_requests, {});
-    for (const auto &reply : requests)
-        reply({{"lost", true}});
-    if (m_fleetWatchActive) {
-        m_fleetWatchActive = false;
-        if (m_fleetWatchHandler)
-            m_fleetWatchHandler(false);
-    }
-    if (!m_messages.isEmpty()) {
-        m_messages = {};
-        emit messagesChanged();
-    }
+    teardownTransport();
     setStatus(QStringLiteral("offline"), reason);
 
     // A computer just added gets crewd without asking; otherwise the window
@@ -664,8 +758,15 @@ void Host::seed(const QCborArray &list) {
 }
 
 void Host::received(const QCborMap &message) {
+    m_lastActivityMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_pongTimer.isActive())
+        m_pongTimer.stop();
+
     const QString type = message.value("t").toString();
+    if (type == "pong")
+        return;
     if (type == "welcome") {
+        m_connectTimer.stop();
         m_hostName = message.value("host").toString();
         m_home = message.value("home").toString();
         m_supportsMessages = message.value("messages").toBool();
@@ -675,6 +776,7 @@ void Host::received(const QCborMap &message) {
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
         m_supportsUploadMedia = message.value("uploadMedia").toBool();
+        m_supportsPing = message.value("ping").toBool();
         const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;
@@ -685,6 +787,8 @@ void Host::received(const QCborMap &message) {
         }
         emit nameChanged();
         setStatus(QStringLiteral("connected"));
+        if (m_supportsPing && !isLocal() && m_heartbeatIntervalMs > 0 && m_pongTimeoutMs > 0)
+            m_heartbeatTimer.start(m_heartbeatIntervalMs);
         for (Session *session : std::as_const(m_sessions))
             session->reattach();
     } else if (type == "incompatible") {

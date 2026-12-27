@@ -330,7 +330,7 @@ Rectangle {
                 FlatButton {
                     objectName: "hostRetry"
                     primary: !page.authFailed || backend.hasSshKey
-                    enabled: !page.trying || page.host.installable
+                    enabled: !page.installing
                     label: !page.host ? ""
                         : !page.host.installable ? qsTr("Try again")
                         : page.host.incompatible ? qsTr("Update crewd") : qsTr("Install crewd")

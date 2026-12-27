@@ -66,6 +66,10 @@ public:
 
     void start();
     Q_INVOKABLE void retry();
+    // Called when network reachability changes or the window becomes active:
+    // wakes offline hosts out of retry backoff immediately, restarts stalled
+    // connection attempts on network changes, and probes connected remote hosts.
+    Q_INVOKABLE void nudge(bool networkChanged = false);
     // Puts the window's own crewd in ~/.local/bin there, and connects once
     // it's in: a ready-built one for that system when the window carries
     // one, else built there from source. It needs no root.
@@ -92,6 +96,10 @@ public:
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
     bool supportsUploadMedia() const { return m_supportsUploadMedia; }
+    bool supportsPing() const { return m_supportsPing; }
+    // Test hooks for tuning handshake and keepalive timeouts.
+    void setConnectTimeoutMs(int ms);
+    void setHeartbeatMs(int intervalMs, int timeoutMs);
     // Its crewd keeps messages between agents (`crewd --send`).
     bool supportsMessages() const { return m_supportsMessages; }
     // Messages for its agents waiting for approval or for their agent to be
@@ -173,6 +181,8 @@ signals:
 
 private:
     void connectTo();
+    void teardownTransport();
+    void sendPing();
     void attachDevice(QIODevice *device);
     void received(const QCborMap &message);
     void lost(const QString &why);
@@ -203,6 +213,7 @@ private:
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;
     bool m_supportsUploadMedia = false;
+    bool m_supportsPing = false;
     // ssh found no crewd there.
     bool m_missing = false;
     bool m_installWhenMissing = false;
@@ -223,4 +234,12 @@ private:
     qint64 m_nextRequest = 1;
     QTimer m_retry;
     int m_retryDelay = 500;
+    QTimer m_connectTimer;
+    QTimer m_heartbeatTimer;
+    QTimer m_pongTimer;
+    int m_connectTimeoutMs = 15 * 1000;
+    int m_heartbeatIntervalMs = 15 * 1000;
+    int m_pongTimeoutMs = 10 * 1000;
+    qint64 m_connectStartedMs = 0;
+    qint64 m_lastActivityMs = 0;
 };
