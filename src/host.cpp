@@ -13,6 +13,8 @@
 #include <QProcess>
 #include <QUuid>
 
+#include <memory>
+
 namespace {
 
 // Tries again after half a second, then less often, up to every half minute.
@@ -359,16 +361,36 @@ void Host::peek(const QString &id, int lines, std::function<void(const QStringLi
     });
 }
 
+namespace {
+
+QString sanitizeMediaExt(const QString &ext) {
+    QString safeExt = ext.trimmed().toLower();
+    if (safeExt == QLatin1String("jpeg"))
+        safeExt = QStringLiteral("jpg");
+    if (safeExt == QLatin1String("png") || safeExt == QLatin1String("jpg")
+        || safeExt == QLatin1String("webp") || safeExt == QLatin1String("gif")
+        || safeExt == QLatin1String("mp4") || safeExt == QLatin1String("mov")
+        || safeExt == QLatin1String("webm") || safeExt == QLatin1String("m4v")
+        || safeExt == QLatin1String("mkv")) {
+        return safeExt;
+    }
+    return QStringLiteral("png");
+}
+
+bool isVideoExt(const QString &ext) {
+    const QString e = ext.trimmed().toLower();
+    return e == QLatin1String("mp4") || e == QLatin1String("mov")
+        || e == QLatin1String("webm") || e == QLatin1String("m4v")
+        || e == QLatin1String("mkv");
+}
+
+} // namespace
+
 void Host::pasteImage(const QString &sessionId, const QByteArray &data, const QString &ext) {
     constexpr qsizetype kImageLimit = 32 * 1024 * 1024;
     if (data.isEmpty() || data.size() > kImageLimit || !connected())
         return;
-    QString safeExt = ext.trimmed().toLower();
-    if (safeExt == QLatin1String("jpeg"))
-        safeExt = QStringLiteral("jpg");
-    if (safeExt != QLatin1String("png") && safeExt != QLatin1String("jpg")
-        && safeExt != QLatin1String("webp") && safeExt != QLatin1String("gif"))
-        safeExt = QStringLiteral("png");
+    const QString safeExt = sanitizeMediaExt(ext);
 
     // Local computer: write straight to temp dir and bracketed-paste the path,
     // so screenshot paste works immediately even with an older running crewd.
@@ -435,6 +457,134 @@ void Host::pasteImage(const QString &sessionId, const QByteArray &data, const QS
         }
     });
     connect(proc, &QProcess::errorOccurred, this, [proc](QProcess::ProcessError) {
+        if (proc->state() == QProcess::NotRunning)
+            proc->deleteLater();
+    });
+    timer->start();
+    proc->start(m_installCommand.first(), args);
+}
+
+void Host::pasteMediaFile(const QString &sessionId, const QString &filePath) {
+    constexpr qint64 kMediaLimit = 256LL * 1024 * 1024;
+    constexpr qint64 kChunkBytes = 512 * 1024;
+    if (!connected() || filePath.isEmpty())
+        return;
+    const QFileInfo info(filePath);
+    if (!info.isFile() || info.size() <= 0 || info.size() > kMediaLimit)
+        return;
+    const QString safeExt = sanitizeMediaExt(info.suffix());
+
+    if (m_local) {
+        if (Session *s = session(sessionId); s && s->running())
+            s->paste(info.absoluteFilePath());
+        return;
+    }
+
+    // Remote computer with crewd chunked uploadMedia support: stream 512 KiB
+    // chunks sequentially over the existing CBOR pipe so large videos never
+    // spike RAM or exceed crewd's frame limit.
+    if (m_supportsUploadMedia) {
+        auto file = std::make_shared<QFile>(info.absoluteFilePath());
+        if (!file->open(QIODevice::ReadOnly))
+            return;
+        request({{"t", "uploadStart"}, {"id", sessionId}, {"ext", safeExt}},
+                [this, file, kChunkBytes](const QCborMap &reply) {
+                    const QString uploadId = reply.value("uploadId").toString();
+                    if (uploadId.isEmpty() || !reply.value("error").toString().isEmpty()) {
+                        file->close();
+                        return;
+                    }
+                    auto sendNext = std::make_shared<std::function<void()>>();
+                    *sendNext = [this, file, uploadId, kChunkBytes, sendNext]() {
+                        if (!connected()) {
+                            file->close();
+                            return;
+                        }
+                        const QByteArray chunk = file->read(kChunkBytes);
+                        if (chunk.isEmpty()) {
+                            file->close();
+                            request({{"t", "uploadFinish"}, {"uploadId", uploadId}},
+                                    [](const QCborMap &) {});
+                            return;
+                        }
+                        request({{"t", "uploadChunk"}, {"uploadId", uploadId}, {"data", chunk}},
+                                [this, file, uploadId, sendNext](const QCborMap &chunkReply) {
+                                    if (chunkReply.value("lost").toBool()
+                                        || !chunkReply.value("error").toString().isEmpty()) {
+                                        file->close();
+                                        if (connected())
+                                            send({{"t", "uploadCancel"}, {"uploadId", uploadId}});
+                                        return;
+                                    }
+                                    (*sendNext)();
+                                });
+                    };
+                    (*sendNext)();
+                });
+        return;
+    }
+
+    // Older remote crewd without uploadMedia: small images still use pasteImage.
+    if (!isVideoExt(safeExt) && info.size() <= 32 * 1024 * 1024 && m_supportsPasteImage) {
+        QFile file(info.absoluteFilePath());
+        if (file.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = file.readAll();
+            if (!bytes.isEmpty())
+                pasteImage(sessionId, bytes, safeExt);
+        }
+        return;
+    }
+
+    // Fallback for remote computers running an older crewd: stream via ssh.
+    if (m_installCommand.isEmpty())
+        return;
+    auto file = std::make_shared<QFile>(info.absoluteFilePath());
+    if (!file->open(QIODevice::ReadOnly))
+        return;
+    auto *proc = new QProcess(this);
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
+    timer->setInterval(120000);
+    connect(timer, &QTimer::timeout, proc, [proc] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
+    const QString script = QStringLiteral(
+        "sh -c 'd=\"${TMPDIR:-/tmp}\"; d=\"${d%/}\"; "
+        "f=$(mktemp \"$d/crew-paste-XXXXXX\") || exit 1; "
+        "dst=\"$f.%1\"; mv \"$f\" \"$dst\" && chmod 600 \"$dst\" && cat > \"$dst\" && printf \"%s\" \"$dst\"'")
+        .arg(safeExt);
+    QStringList args = m_installCommand.mid(1);
+    args << script;
+    auto pump = [proc, file, kChunkBytes]() {
+        if (!file->isOpen())
+            return;
+        while (proc->bytesToWrite() < kChunkBytes * 2) {
+            const QByteArray chunk = file->read(kChunkBytes);
+            if (chunk.isEmpty()) {
+                file->close();
+                proc->closeWriteChannel();
+                return;
+            }
+            if (proc->write(chunk) < 0) {
+                file->close();
+                return;
+            }
+        }
+    };
+    connect(proc, &QProcess::started, proc, pump);
+    connect(proc, &QProcess::bytesWritten, proc, [pump](qint64) { pump(); });
+    connect(proc, &QProcess::finished, this, [this, proc, file, sessionId](int code, QProcess::ExitStatus status) {
+        file->close();
+        const QString remotePath = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+        proc->deleteLater();
+        if (status == QProcess::NormalExit && code == 0 && !remotePath.isEmpty()) {
+            if (Session *s = session(sessionId); s && s->running())
+                s->paste(remotePath);
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [proc, file](QProcess::ProcessError) {
+        file->close();
         if (proc->state() == QProcess::NotRunning)
             proc->deleteLater();
     });
@@ -513,6 +663,7 @@ void Host::received(const QCborMap &message) {
         m_supportsSupervisor = message.value("supervisor").toBool();
         m_supportsPeek = message.value("peek").toBool();
         m_supportsPasteImage = message.value("pasteImage").toBool();
+        m_supportsUploadMedia = message.value("uploadMedia").toBool();
         const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;

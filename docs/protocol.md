@@ -82,6 +82,7 @@ A crewd of the same version answers with `welcome`, then the list of agents:
 | `actions` | `true` when this crewd supports fleet action relays (`fleet_action_req`) and `crewd --mcp`. Optional. |
 | `supervisor` | `true` when this crewd can run the headless Supervisor CLI agent on the primary computer. Optional. |
 | `transcript` | `true` when this crewd supports normalized non-terminal transcript streaming (`transcript_watch` / `transcript_unwatch`). Optional. |
+| `uploadMedia` | `true` when this crewd supports chunked media uploads (`uploadStart`, `uploadChunk`, `uploadFinish`, `uploadCancel`) up to 256 MiB for images and videos (`mp4`, `mov`, `webm`, `m4v`, `mkv`). Optional. |
 | `host` | The computer's hostname, to show. |
 | `home` | The user's home folder there, to show paths as `~/…`. |
 | `pid` | crewd's process id. Informational. |
@@ -395,10 +396,12 @@ crewd → client: {t: "supervisor_status", active: true, state: "idle", agent: "
 
 - Only the computer configured with `primary: true` starts the CLI when a
   user turn (`kind: "you"`) arrives on `supervisor-stream.json`. Entries may
-  include an optional `images` array (`[{path, mime}]`) referencing files
-  uploaded via `uploadImage` (`{t: "uploadImage", r, data: <bytes>, ext}` →
-  `{t: "reply", r, path}`). Claude receives them as inline `image` blocks plus
-  the file path, Codex via `-i <path>`, and Antigravity via the file path.
+  include an optional `images` array (`[{path, mime}]`) referencing image or
+  video files uploaded via `uploadImage` (`{t: "uploadImage", r, data: <bytes>, ext}` →
+  `{t: "reply", r, path}`) or chunked `uploadMedia` (`uploadStart` → `uploadChunk` →
+  `uploadFinish`). Claude receives images as inline `image` blocks plus the file
+  path (and videos as file paths), Codex receives images via `-i <path>` (and
+  videos as file paths), and Antigravity receives both via the file path.
 - Tool calls and replies are written back to `supervisor-stream.json` as
   `t/<turnKey>/<n>` (`kind: "action"`) and `r/<turnKey>` (`kind: "crew"`,
   `replyTo: "<turnKey>"`, `status: "streaming"|"done"|"error"`, with monotonic

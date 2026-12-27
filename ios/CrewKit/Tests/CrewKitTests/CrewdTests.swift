@@ -1186,5 +1186,173 @@ final class CrewdTests: XCTestCase {
         XCTAssertEqual(attemptContent, "2:cx-race-1",
                        "Retry should preserve the same Codex conversation/thread ID")
     }
+
+    func testChunkedVideoUploadToAgentAndSupervisor() throws {
+        // 1. Chunked video upload to a running agent: streams multiple chunks,
+        //    reports progress, writes 0600 .mp4 on disk, and pastes its path.
+        on { connection.connect() }
+        wait("welcome") { connection.isConnected }
+        XCTAssertEqual(on { connection.welcome?.supportsUploadMedia }, true)
+
+        guard case .success(let id)? = create("~/project") else { return XCTFail("create failed") }
+        on { connection.attach(id, rows: 12, columns: 120) }
+        wait("agent running") { connection.agent(id)?.running == true }
+
+        // Build a deterministic 48 KiB synthetic MP4 payload across 3 x 16 KiB chunks.
+        var payload = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        payload.append(Data(repeating: 0xAB, count: 48 * 1024 - payload.count))
+        let srcURL = folder.appendingPathComponent("clip.mp4")
+        try payload.write(to: srcURL)
+
+        var pastedPath: String?
+        var pasteErr: String?
+        var progressValues: [Double] = []
+        on {
+            connection.uploadMedia(
+                fileURL: srcURL,
+                ext: "mp4",
+                pasteToAgent: id,
+                chunkSize: 16 * 1024,
+                progress: { progressValues.append($0) }
+            ) { path, err in
+                pastedPath = path
+                pasteErr = err
+            }
+        }
+        wait("chunked agent upload reply") { pastedPath != nil || pasteErr != nil }
+        XCTAssertNil(pasteErr)
+        let remotePath = try XCTUnwrap(pastedPath)
+        defer { try? FileManager.default.removeItem(atPath: remotePath) }
+        XCTAssertTrue(remotePath.hasSuffix(".mp4"), "expected .mp4 path, got \(remotePath)")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: remotePath)), payload)
+        XCTAssertGreaterThanOrEqual(progressValues.count, 3)
+        XCTAssertEqual(progressValues.last ?? 0, 1.0, accuracy: 0.001)
+        let attrs = try FileManager.default.attributesOfItem(atPath: remotePath)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        on { connection.key(id, .enter) }
+        wait("agent received video path") {
+            connection.screens[id]?.text.contains("got: \(remotePath)") == true
+        }
+
+        // 2. Session-less chunked video upload + Supervisor: Claude receives the
+        //    video path in text (never as a broken base64 image block) and Codex
+        //    does NOT pass the video to `-i`.
+        let crewd = try XCTUnwrap(ProcessInfo.processInfo.environment["CREWD"])
+        let supBinDir = folder.appendingPathComponent("sup-vid-bin")
+        let supStateDir = folder.appendingPathComponent("sup-vid-state")
+        let claudeStdinLog = folder.appendingPathComponent("claude-vid-stdin.log").path
+        let codexArgsLog = folder.appendingPathComponent("codex-vid-args.log").path
+        try FileManager.default.createDirectory(at: supBinDir, withIntermediateDirectories: true)
+
+        let fakeClaude = supBinDir.appendingPathComponent("claude")
+        let claudeScript = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          printf '%s\\n' "$line" >> '\(claudeStdinLog)'
+          printf '{"type":"result","session_id":"cl-vid-1","result":"Got the video."}\\n'
+        done
+        """
+        try Data(claudeScript.utf8).write(to: fakeClaude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+
+        let fakeCodex = supBinDir.appendingPathComponent("codex")
+        let codexScript = """
+        #!/bin/sh
+        printf '%s\\n' "$@" > '\(codexArgsLog)'
+        printf '{"type":"thread.started","thread_id":"cx-vid-1"}\\n'
+        printf '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"Codex got the video."}}\\n'
+        printf '{"type":"turn.completed"}\\n'
+        """
+        try Data(codexScript.utf8).write(to: fakeCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodex.path)
+
+        var supEnv = environment
+        supEnv["PATH"] = supBinDir.path + ":" + (supEnv["PATH"] ?? "/usr/bin:/bin")
+        supEnv["CREW_SOCKET"] = folder.appendingPathComponent("sup-vid.sock").path
+        supEnv["CREW_STATE"] = supStateDir.path
+
+        let supQueue = DispatchQueue(label: "crewkit-sup-vid-test")
+        let supConn = Connection(queue: supQueue) { ProcessTransport(executable: crewd, environment: supEnv) }
+        defer {
+            supQueue.sync { supConn.shutdown() }
+            Thread.sleep(forTimeInterval: 0.2)
+            supQueue.sync { supConn.disconnect() }
+        }
+        var entries: [JSON] = []
+        var lastStatus: JSON?
+        supQueue.sync {
+            supConn.onStream = { batch, reset, _ in
+                if reset { entries = batch } else { entries.append(contentsOf: batch) }
+            }
+            supConn.onSupervisorStatus = { lastStatus = $0 }
+            supConn.connect()
+        }
+        func waitSup(_ what: String, until cond: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if supQueue.sync(execute: cond) { return }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            XCTFail("Timed out waiting for \(what)")
+        }
+        waitSup("sup welcome") { supConn.isConnected }
+
+        var supPath: String?
+        var supErr: String?
+        supQueue.sync {
+            supConn.uploadMedia(data: payload, ext: "mp4", pasteToAgent: nil, chunkSize: 16 * 1024) { path, err in
+                supPath = path
+                supErr = err
+            }
+        }
+        waitSup("sup uploadMedia reply") { supPath != nil || supErr != nil }
+        XCTAssertNil(supErr)
+        let supVideoPath = try XCTUnwrap(supPath)
+        defer { try? FileManager.default.removeItem(atPath: supVideoPath) }
+        XCTAssertTrue(supVideoPath.hasSuffix(".mp4"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: supVideoPath)), payload)
+
+        // Claude Supervisor: plain text content mentioning "Attached video:", NO base64 image block.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "claude", model: "") }
+        waitSup("claude idle") { lastStatus?["active"].bool == true && lastStatus?["agent"].string == "claude" }
+        supQueue.sync {
+            supConn.postToStream([[
+                "key": "u/vid-cl",
+                "kind": "you",
+                "text": "",
+                "images": [["path": .string(supVideoPath), "mime": "video/mp4"]],
+                "at": 10,
+            ]])
+        }
+        waitSup("claude video reply") {
+            entries.contains { $0["key"].string == "r/u/vid-cl" && $0["status"].string == "done" }
+        }
+        let claudeLine = try String(contentsOfFile: claudeStdinLog, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let claudeMsg = try JSON.parse(Data(claudeLine.utf8))
+        let contentStr = try XCTUnwrap(claudeMsg["message"]["content"].string,
+                                       "Video-only Claude turn should send text string, not base64 image blocks")
+        XCTAssertTrue(contentStr.contains("Attached video: \(supVideoPath)"))
+
+        // Codex Supervisor: does NOT pass `-i` for videos, includes path in prompt.
+        supQueue.sync { supConn.configureSupervisor(primary: true, agent: "codex", model: "") }
+        waitSup("codex idle") { lastStatus?["agent"].string == "codex" && lastStatus?["state"].string == "idle" }
+        supQueue.sync {
+            supConn.postToStream([[
+                "key": "u/vid-cx",
+                "kind": "you",
+                "text": "check this clip",
+                "images": [["path": .string(supVideoPath), "mime": "video/mp4"]],
+                "at": 20,
+            ]])
+        }
+        waitSup("codex video reply") {
+            entries.contains { $0["key"].string == "r/u/vid-cx" && $0["status"].string == "done" }
+        }
+        let codexArgs = try String(contentsOfFile: codexArgsLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertFalse(codexArgs.contains("-i"), "Codex must not receive -i for video attachments")
+        XCTAssertTrue(codexArgs.contains(where: { $0.contains("Attached video: \(supVideoPath)") }))
+    }
 }
 #endif

@@ -162,7 +162,13 @@ struct SessionFeedContainer: View {
             ) {
                 ForEach(turns) { turn in
                     let resolved = host.resolvedTurnImages(for: id, turn: turn)
-                    ChatTurnView(turn: turn, imagePaths: resolved.paths, directImages: resolved.directImages)
+                    ChatTurnView(
+                        turn: turn,
+                        imagePaths: resolved.paths,
+                        directImages: resolved.directImages,
+                        directVideoFlags: resolved.videoFlags,
+                        directVideoURLs: resolved.videoURLs
+                    )
                 }
                 if let agent, agent.phase == .working, turns.last?.isActive != true {
                     WorkingPulseRow(label: "Working…")
@@ -208,6 +214,8 @@ private struct ChatTurnView: View {
     let turn: TranscriptTurn
     let imagePaths: [String]
     let directImages: [UIImage]
+    let directVideoFlags: [Bool]
+    let directVideoURLs: [URL?]
     @State private var userExpandedOverride: Bool?
 
     private var stepsExpanded: Bool {
@@ -228,6 +236,8 @@ private struct ChatTurnView: View {
                             SentImageStrip(
                                 paths: imagePaths,
                                 directImages: directImages,
+                                directVideoFlags: directVideoFlags,
+                                directVideoURLs: directVideoURLs,
                                 alignment: .trailing
                             )
                         }
@@ -863,6 +873,8 @@ private struct PendingUserTurnView: View {
                     SentImageStrip(
                         paths: sent.remotePaths,
                         directImages: sent.thumbnails,
+                        directVideoFlags: sent.videoFlags,
+                        directVideoURLs: sent.localVideoURLs,
                         alignment: .trailing,
                         isUploading: sent.isUploading
                     )

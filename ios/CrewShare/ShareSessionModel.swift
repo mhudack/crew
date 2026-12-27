@@ -318,17 +318,29 @@ final class ShareSessionModel {
         guard conn.welcome?.supportsStream == true else {
             throw ShareSendError("Update crewd on \(primary.name) to message the Supervisor.")
         }
-        if !images.isEmpty && conn.welcome?.supportsUploadImage != true {
-            throw ShareSendError("Update crewd on \(primary.name) to send images to the Supervisor.")
+        if !images.isEmpty {
+            let hasVideos = images.contains(where: \.isVideo)
+            if hasVideos && conn.welcome?.supportsUploadMedia != true {
+                throw ShareSendError("Update crewd on \(primary.name) to send videos to the Supervisor.")
+            }
+            if !hasVideos && conn.welcome?.supportsUploadImage != true && conn.welcome?.supportsUploadMedia != true {
+                throw ShareSendError("Update crewd on \(primary.name) to send images to the Supervisor.")
+            }
         }
 
         var uploaded: [(path: String, mime: String)] = []
-        for (idx, img) in images.enumerated() {
-            sendStatus = images.count > 1
-                ? "Uploading image \(idx + 1) of \(images.count)…"
-                : "Uploading image…"
-            let path = try await uploadImage(on: conn, data: img.data, ext: img.ext)
-            uploaded.append((path: path, mime: img.mime))
+        for (idx, item) in images.enumerated() {
+            let noun = item.isVideo ? "video" : "image"
+            let base = images.count > 1
+                ? "Uploading \(noun) \(idx + 1) of \(images.count)"
+                : "Uploading \(noun)"
+            sendStatus = "\(base)…"
+            let path = try await uploadMedia(on: conn, item: item, pasteToAgent: nil) { [weak self] frac in
+                guard item.isVideo else { return }
+                let pct = Int((frac * 100).rounded())
+                self?.sendStatus = "\(base)… \(pct)%"
+            }
+            uploaded.append((path: path, mime: item.mime))
         }
 
         sendStatus = "Sending to Supervisor…"
@@ -360,8 +372,14 @@ final class ShareSessionModel {
             throw ShareSendError("That computer is no longer in your Crew list.")
         }
         let conn = try await ensureConnected(to: computer)
-        if !images.isEmpty && conn.welcome?.supportsPasteImage != true {
-            throw ShareSendError("Update crewd on \(computer.name) to upload images.")
+        if !images.isEmpty {
+            let hasVideos = images.contains(where: \.isVideo)
+            if hasVideos && conn.welcome?.supportsUploadMedia != true {
+                throw ShareSendError("Update crewd on \(computer.name) to upload videos.")
+            }
+            if !hasVideos && conn.welcome?.supportsPasteImage != true && conn.welcome?.supportsUploadMedia != true {
+                throw ShareSendError("Update crewd on \(computer.name) to upload images.")
+            }
         }
 
         // Wait briefly for the initial `sessions` frame after `welcome` so we
@@ -389,15 +407,21 @@ final class ShareSessionModel {
         }
 
         if !images.isEmpty {
-            for (idx, img) in images.enumerated() {
-                sendStatus = images.count > 1
-                    ? "Uploading image \(idx + 1) of \(images.count)…"
-                    : "Uploading image…"
+            for (idx, item) in images.enumerated() {
+                let noun = item.isVideo ? "video" : "image"
+                let base = images.count > 1
+                    ? "Uploading \(noun) \(idx + 1) of \(images.count)"
+                    : "Uploading \(noun)"
+                sendStatus = "\(base)…"
                 if idx > 0 {
                     conn.paste(agentID, " ")
                     try? await Task.sleep(for: .milliseconds(40))
                 }
-                _ = try await pasteImage(on: conn, agentID: agentID, data: img.data, ext: img.ext)
+                _ = try await uploadMedia(on: conn, item: item, pasteToAgent: agentID) { [weak self] frac in
+                    guard item.isVideo else { return }
+                    let pct = Int((frac * 100).rounded())
+                    self?.sendStatus = "\(base)… \(pct)%"
+                }
                 try? await Task.sleep(for: .milliseconds(90))
             }
             sendStatus = "Sending to \(liveAgent.name)…"
@@ -414,6 +438,47 @@ final class ShareSessionModel {
         // Deterministic FIFO flush: wait for a tiny RPC reply (or brief flush)
         // so crewd has processed the preceding input frames before we disconnect.
         await flushAgentFrames(on: conn, agentID: agentID)
+    }
+
+    private func uploadMedia(
+        on conn: Connection,
+        item: SharedImageItem,
+        pasteToAgent agentID: String?,
+        onProgress: (@MainActor (Double) -> Void)? = nil
+    ) async throws -> String {
+        let progressBridge: ((Double) -> Void)? = onProgress.map { callback in
+            { frac in
+                Task { @MainActor in
+                    callback(frac)
+                }
+            }
+        }
+        if item.isVideo {
+            if let fileURL = item.fileURL {
+                return try await withCheckedThrowingContinuation { continuation in
+                    conn.uploadMedia(fileURL: fileURL, ext: item.ext, pasteToAgent: agentID, progress: progressBridge) { path, error in
+                        if let path {
+                            continuation.resume(returning: path)
+                        } else {
+                            continuation.resume(throwing: ShareSendError(error ?? "Couldn't upload video."))
+                        }
+                    }
+                }
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                conn.uploadMedia(data: item.data, ext: item.ext, pasteToAgent: agentID, progress: progressBridge) { path, error in
+                    if let path {
+                        continuation.resume(returning: path)
+                    } else {
+                        continuation.resume(throwing: ShareSendError(error ?? "Couldn't upload video."))
+                    }
+                }
+            }
+        }
+        if let agentID {
+            return try await pasteImage(on: conn, agentID: agentID, data: item.data, ext: item.ext)
+        }
+        return try await uploadImage(on: conn, data: item.data, ext: item.ext)
     }
 
     private func pasteImage(on conn: Connection, agentID: String, data: Data, ext: String) async throws -> String {

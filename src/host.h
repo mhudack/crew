@@ -87,6 +87,7 @@ public:
     void answer(const QString &id, const QString &requestId, const QString &choice, std::function<void(bool)> done);
     bool supportsPeek() const { return m_supportsPeek; }
     bool supportsPasteImage() const { return m_supportsPasteImage; }
+    bool supportsUploadMedia() const { return m_supportsUploadMedia; }
     // Its crewd keeps messages between agents (`crewd --send`).
     bool supportsMessages() const { return m_supportsMessages; }
     // Messages for its agents waiting for approval or for their agent to be
@@ -108,6 +109,9 @@ public:
     // Saves a pasted screenshot on this computer (locally, via crewd pasteImage,
     // or via ssh fallback on older remote crewd) and pastes its path into the session.
     void pasteImage(const QString &sessionId, const QByteArray &data, const QString &ext = QStringLiteral("png"));
+    // Uploads a local image or video file (up to 256 MiB) to a remote computer
+    // in chunks and pastes its remote path into the session.
+    void pasteMediaFile(const QString &sessionId, const QString &filePath);
     bool isLocal() const { return m_local; }
     QString status() const { return m_status; }
     bool connected() const { return m_status == QLatin1String("connected"); }
@@ -191,6 +195,7 @@ private:
     QCborArray m_messages;
     bool m_supportsPeek = false;
     bool m_supportsPasteImage = false;
+    bool m_supportsUploadMedia = false;
     // ssh found no crewd there.
     bool m_missing = false;
     bool m_installWhenMissing = false;

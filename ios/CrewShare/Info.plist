@@ -28,6 +28,8 @@
 			<dict>
 				<key>NSExtensionActivationSupportsImageWithMaxCount</key>
 				<integer>8</integer>
+				<key>NSExtensionActivationSupportsMovieWithMaxCount</key>
+				<integer>8</integer>
 				<key>NSExtensionActivationSupportsText</key>
 				<true/>
 				<key>NSExtensionActivationSupportsWebURLWithMaxCount</key>

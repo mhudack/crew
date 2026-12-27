@@ -103,6 +103,12 @@ private:
         bool size = false;
         bool empty() const { return rows.empty() && lines.empty() && !resync && !cursor && !size; }
     };
+    struct ActiveUpload {
+        int fd = -1;
+        std::string path;
+        std::string terminalId;
+        size_t written = 0;
+    };
     struct Client {
         int fd = -1;
         Loop::Id watch = 0;
@@ -124,6 +130,7 @@ private:
         bool unresponsive = false;
         std::map<Terminal *, Watch> watching;
         std::map<Terminal *, int> transcriptWatches;
+        std::map<std::string, ActiveUpload> uploads;
         Terminal *viewing = nullptr;
     };
     // A message from one agent to another, waiting for the person to approve

@@ -1,22 +1,121 @@
+import AVFoundation
+import AVKit
+import CrewKit
 import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// An image picked from Photos, Camera, or the clipboard, already resized and
-/// compressed for fast upload over SSH to `crewd`.
+/// Disk-backed video transferable for `PhotosPickerItem` so large iPhone videos
+/// are copied directly to a temp file without loading the entire file into RAM.
+struct PickedVideoTransferable: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            let dir = PendingImageAttachment.pendingMediaDirectory
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension.lowercased()
+            let dest = dir.appending(path: "picked-\(UUID().uuidString.lowercased()).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return PickedVideoTransferable(url: dest)
+        }
+    }
+}
+
+/// An image or video picked from Photos, Camera, Files, or the clipboard,
+/// prepared for upload over SSH to `crewd`.
 struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
-    /// Matches `crewd/stream.cpp`'s 8-image cap per turn.
+    enum MediaKind: Sendable, Equatable {
+        case image
+        case video
+    }
+
+    /// Matches `crewd/stream.cpp`'s 8-attachment cap per turn.
     static let maxPerMessage = 8
+    /// Matches `crewd/daemon.cpp`'s 256 MiB chunked media upload cap.
+    static let maxVideoBytes: Int64 = 256 * 1024 * 1024
 
     let id = UUID()
+    let kind: MediaKind
     let data: Data
+    let fileURL: URL?
     let ext: String
     let mime: String
     let thumbnail: UIImage
+    let duration: TimeInterval?
+
+    var isVideo: Bool { kind == .video }
+
+    var formattedDuration: String? {
+        guard isVideo, let duration, duration.isFinite, duration >= 0 else { return nil }
+        let total = Int(duration.rounded())
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    init(
+        data: Data,
+        ext: String,
+        mime: String,
+        thumbnail: UIImage,
+        kind: MediaKind = .image,
+        fileURL: URL? = nil,
+        duration: TimeInterval? = nil
+    ) {
+        self.kind = kind
+        self.data = data
+        self.fileURL = fileURL
+        self.ext = ext
+        self.mime = mime
+        self.thumbnail = thumbnail
+        self.duration = duration
+    }
+
+    init(
+        videoURL: URL,
+        ext: String,
+        mime: String,
+        thumbnail: UIImage,
+        duration: TimeInterval?
+    ) {
+        self.kind = .video
+        self.data = Data()
+        self.fileURL = videoURL
+        self.ext = ext
+        self.mime = mime
+        self.thumbnail = thumbnail
+        self.duration = duration
+    }
 
     static func == (lhs: PendingImageAttachment, rhs: PendingImageAttachment) -> Bool {
         lhs.id == rhs.id
+    }
+
+    nonisolated static var pendingMediaDirectory: URL {
+        URL.cachesDirectory.appending(path: "crew-pending-media")
+    }
+
+    nonisolated static func pruneStalePendingMedia() {
+        let dir = pendingMediaDirectory
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for url in entries {
+            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let mtime = values.contentModificationDate,
+               mtime < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     /// Downscales large photos (max 2048px longest edge) and encodes as JPEG
@@ -36,18 +135,213 @@ struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
         return PendingImageAttachment(data: jpeg, ext: "jpg", mime: "image/jpeg", thumbnail: thumb)
     }
 
-    /// Reads all images currently on the general pasteboard, falling back to
-    /// image item providers for formats like WebP/HEIC that `.images` may skip.
+    /// Prepares a video from a local file URL: extracts poster thumbnail and
+    /// duration, and normalizes `.mov`/large videos into H.264 `.mp4` on disk
+    /// so agents and tools across macOS/Linux handle them cleanly.
+    nonisolated static func prepareVideo(from sourceURL: URL, deleteSourceWhenDone: Bool = false) async -> PendingImageAttachment? {
+        defer {
+            if deleteSourceWhenDone {
+                try? FileManager.default.removeItem(at: sourceURL)
+            }
+        }
+        pruneStalePendingMedia()
+        let dir = pendingMediaDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let asset = AVURLAsset(url: sourceURL)
+        var durationSeconds: TimeInterval?
+        if let cm = try? await asset.load(.duration) {
+            let sec = CMTimeGetSeconds(cm)
+            if sec.isFinite && sec >= 0 {
+                durationSeconds = sec
+            }
+        }
+
+        let thumb = await generateVideoThumbnail(for: asset) ?? fallbackVideoThumbnail()
+
+        let rawExt = sourceURL.pathExtension.lowercased()
+        let sourceSize = fileSize(of: sourceURL) ?? 0
+        let fastPathLimit: Int64 = 24 * 1024 * 1024
+
+        // Fast path: already a compact .mp4 under 24 MiB -> copy without re-encoding.
+        if rawExt == "mp4", sourceSize > 0, sourceSize <= fastPathLimit {
+            let dest = dir.appending(path: "ready-\(UUID().uuidString.lowercased()).mp4")
+            if (try? FileManager.default.copyItem(at: sourceURL, to: dest)) != nil {
+                return PendingImageAttachment(
+                    videoURL: dest,
+                    ext: "mp4",
+                    mime: "video/mp4",
+                    thumbnail: thumb,
+                    duration: durationSeconds
+                )
+            }
+        }
+
+        // Export/transcode to H.264 .mp4 for broad compatibility and smaller uploads.
+        let presets = [
+            AVAssetExportPreset1920x1080,
+            AVAssetExportPreset1280x720,
+            AVAssetExportPresetMediumQuality,
+            AVAssetExportPresetPassthrough,
+        ]
+        var exportedURL: URL?
+        for preset in presets {
+            let candidate = dir.appending(path: "ready-\(UUID().uuidString.lowercased()).mp4")
+            if await exportToMP4(asset: asset, preset: preset, outputURL: candidate) {
+                let outSize = fileSize(of: candidate) ?? 0
+                if outSize > 0 && outSize <= maxVideoBytes {
+                    // If a 1080p export is still huge (> 180 MiB), try medium quality.
+                    if outSize > 180 * 1024 * 1024 && preset != AVAssetExportPresetMediumQuality {
+                        let smaller = dir.appending(path: "ready-\(UUID().uuidString.lowercased()).mp4")
+                        if await exportToMP4(asset: asset, preset: AVAssetExportPresetMediumQuality, outputURL: smaller),
+                           let smallSize = fileSize(of: smaller), smallSize > 0, smallSize <= maxVideoBytes {
+                            try? FileManager.default.removeItem(at: candidate)
+                            exportedURL = smaller
+                            break
+                        }
+                        try? FileManager.default.removeItem(at: smaller)
+                    }
+                    exportedURL = candidate
+                    break
+                }
+                try? FileManager.default.removeItem(at: candidate)
+            }
+        }
+
+        if let exportedURL {
+            return PendingImageAttachment(
+                videoURL: exportedURL,
+                ext: "mp4",
+                mime: "video/mp4",
+                thumbnail: thumb,
+                duration: durationSeconds
+            )
+        }
+
+        // Fallback for container formats AVFoundation can't transcode (e.g. .webm/.mkv):
+        // upload the original file if supported by crewd and under the size limit.
+        let supportedRawExts: Set<String> = ["mp4", "mov", "webm", "m4v", "mkv"]
+        if supportedRawExts.contains(rawExt), sourceSize > 0, sourceSize <= maxVideoBytes {
+            let dest = dir.appending(path: "ready-\(UUID().uuidString.lowercased()).\(rawExt)")
+            if (try? FileManager.default.copyItem(at: sourceURL, to: dest)) != nil {
+                return PendingImageAttachment(
+                    videoURL: dest,
+                    ext: rawExt,
+                    mime: videoMime(forExtension: rawExt),
+                    thumbnail: thumb,
+                    duration: durationSeconds
+                )
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func videoMime(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "m4v": return "video/x-m4v"
+        case "mkv": return "video/x-matroska"
+        default: return "video/mp4"
+        }
+    }
+
+    nonisolated private static func fileSize(of url: URL) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let num = attrs[.size] as? NSNumber else { return nil }
+        return num.int64Value
+    }
+
+    nonisolated private static func exportToMP4(asset: AVURLAsset, preset: String, outputURL: URL) async -> Bool {
+        guard let session = AVAssetExportSession(asset: asset, presetName: preset) else { return false }
+        guard session.supportedFileTypes.contains(.mp4) else { return false }
+        session.outputURL = outputURL
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+        await withCheckedContinuation { continuation in
+            session.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+        if session.status == .completed {
+            return true
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        return false
+    }
+
+    nonisolated static func generateVideoThumbnail(for asset: AVURLAsset) async -> UIImage? {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 640, height: 640)
+        for time in [CMTime(seconds: 0.1, preferredTimescale: 600), .zero] {
+            if let result = try? await generator.image(at: time) {
+                return UIImage(cgImage: result.image)
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func fallbackVideoThumbnail() -> UIImage {
+        let size = CGSize(width: 320, height: 240)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            UIColor.secondarySystemFill.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
+    /// Loads either a photo or a video from a `PhotosPickerItem`.
+    static func loadPickedItem(_ item: PhotosPickerItem) async -> PendingImageAttachment? {
+        let isVideo = item.supportedContentTypes.contains {
+            $0.conforms(to: .movie) || $0.conforms(to: .video)
+        }
+        if isVideo {
+            if let movie = try? await item.loadTransferable(type: PickedVideoTransferable.self) {
+                return await prepareVideo(from: movie.url, deleteSourceWhenDone: true)
+            }
+        }
+        if let raw = try? await item.loadTransferable(type: Data.self) {
+            return await Task.detached(priority: .userInitiated) {
+                PendingImageAttachment.prepare(from: raw)
+            }.value
+        }
+        return nil
+    }
+
+    static func providerHasSupportedMedia(_ provider: NSItemProvider) -> Bool {
+        provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+            || provider.canLoadObject(ofClass: UIImage.self)
+            || provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.video.identifier)
+    }
+
+    /// Reads all images or videos currently on the general pasteboard, falling
+    /// back to item providers for videos and formats like WebP/HEIC.
     @MainActor
     static func clipboardImagesAndProviders() -> (images: [UIImage], providers: [NSItemProvider]) {
+        let videoProviders = UIPasteboard.general.itemProviders.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                || $0.hasItemConformingToTypeIdentifier(UTType.video.identifier)
+        }
+        if !videoProviders.isEmpty {
+            return ([], videoProviders)
+        }
         if let images = UIPasteboard.general.images, !images.isEmpty {
             return (images, [])
         }
         let providers = UIPasteboard.general.itemProviders.filter {
-            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
-            $0.canLoadObject(ofClass: UIImage.self)
+            providerHasSupportedMedia($0)
         }
         return ([], providers)
+    }
+
+    @MainActor
+    static var clipboardHasSupportedMedia: Bool {
+        if UIPasteboard.general.hasImages { return true }
+        return UIPasteboard.general.itemProviders.contains { providerHasSupportedMedia($0) }
     }
 
     /// Compresses one or more pasted `UIImage`s off the main thread in order and
@@ -102,6 +396,32 @@ struct PendingImageAttachment: Identifiable, Equatable, @unchecked Sendable {
     }
 
     static func loadPrepared(from provider: NSItemProvider) async -> PendingImageAttachment? {
+        if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.video.identifier) {
+            let typeId = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                ? UTType.movie.identifier
+                : UTType.video.identifier
+            let copiedURL: URL? = await withCheckedContinuation { continuation in
+                _ = provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
+                    guard let url else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let dir = pendingMediaDirectory
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension.lowercased()
+                    let dest = dir.appending(path: "pasted-\(UUID().uuidString.lowercased()).\(ext)")
+                    if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                        continuation.resume(returning: dest)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+            if let copiedURL {
+                return await prepareVideo(from: copiedURL, deleteSourceWhenDone: true)
+            }
+        }
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
             let data: Data? = await withCheckedContinuation { continuation in
                 _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
@@ -192,6 +512,45 @@ final class UploadedImageCache {
         return nil
     }
 
+    /// Best-effort local copy of recently uploaded videos so tapping a sent
+    /// video in Chat plays it back immediately on this iPhone.
+    func storeVideo(from localURL: URL, forRemotePath path: String) {
+        let key = cacheKey(for: path)
+        guard !key.isEmpty, let dest = videoFileURL(forKey: key) else { return }
+        let dir = dest.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.copyItem(at: localURL, to: dest)
+        pruneVideoCache(in: dir, keepMax: 10)
+    }
+
+    func videoURL(forRemotePath path: String) -> URL? {
+        let key = cacheKey(for: path)
+        guard !key.isEmpty, let url = videoFileURL(forKey: key) else { return nil }
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func videoFileURL(forKey key: String) -> URL? {
+        guard !key.isEmpty, !key.contains("/") else { return nil }
+        return URL.cachesDirectory.appending(path: "crew-uploaded-videos/\(key)")
+    }
+
+    private func pruneVideoCache(in dir: URL, keepMax: Int) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), files.count > keepMax else { return }
+        let sorted = files.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        for stale in sorted.dropFirst(keepMax) {
+            try? FileManager.default.removeItem(at: stale)
+        }
+    }
+
     /// Persists the mapping from an agent transcript turn key to the remote image
     /// paths uploaded from this phone so thumbnails survive app restarts even
     /// when the agent's JSONL transcript replaces paths with inline image blocks.
@@ -253,8 +612,8 @@ final class UploadedImageCache {
     }
 }
 
-/// Compact composer button that opens a menu for Photo Library, Camera, or
-/// Clipboard image paste.
+/// Compact composer button that opens a menu for Photo/Video Library, Camera,
+/// Files, or Clipboard paste.
 struct ImageAttachButton: View {
     @Binding var attachments: [PendingImageAttachment]
     @Binding var loadingCount: Int
@@ -263,6 +622,8 @@ struct ImageAttachButton: View {
 
     @State private var showingPhotos = false
     @State private var showingCamera = false
+    @State private var cameraMode: UIImagePickerController.CameraCaptureMode = .photo
+    @State private var showingFiles = false
     @State private var pickerItems: [PhotosPickerItem] = []
 
     private var remainingSlots: Int { max(0, maxCount - attachments.count) }
@@ -272,27 +633,40 @@ struct ImageAttachButton: View {
             Button {
                 showingPhotos = true
             } label: {
-                Label("Photo Library", systemImage: "photo.on.rectangle")
+                Label("Photos & Videos", systemImage: "photo.on.rectangle")
             }
             .disabled(remainingSlots == 0)
 
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
+                    cameraMode = .photo
                     showingCamera = true
                 } label: {
                     Label("Take Photo", systemImage: "camera")
                 }
                 .disabled(remainingSlots == 0)
+
+                Button {
+                    cameraMode = .video
+                    showingCamera = true
+                } label: {
+                    Label("Record Video", systemImage: "video")
+                }
+                .disabled(remainingSlots == 0)
             }
 
-            if UIPasteboard.general.hasImages {
+            Button {
+                showingFiles = true
+            } label: {
+                Label("Files", systemImage: "folder")
+            }
+            .disabled(remainingSlots == 0)
+
+            if PendingImageAttachment.clipboardHasSupportedMedia {
                 Button {
                     pasteFromClipboard()
                 } label: {
-                    Label(
-                        UIPasteboard.general.numberOfItems > 1 ? "Paste Images" : "Paste Image",
-                        systemImage: "doc.on.clipboard"
-                    )
+                    Label("Paste", systemImage: "doc.on.clipboard")
                 }
                 .disabled(remainingSlots == 0)
             }
@@ -310,12 +684,12 @@ struct ImageAttachButton: View {
             .frame(width: 28, height: 28)
         }
         .disabled(disabled || remainingSlots == 0)
-        .accessibilityLabel("Attach image")
+        .accessibilityLabel("Attach photo or video")
         .photosPicker(
             isPresented: $showingPhotos,
             selection: $pickerItems,
             maxSelectionCount: max(1, remainingSlots),
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
@@ -323,14 +697,24 @@ struct ImageAttachButton: View {
             pickerItems = []
             loadPickedItems(picked)
         }
+        .fileImporter(
+            isPresented: $showingFiles,
+            allowedContentTypes: [.image, .movie, .video],
+            allowsMultipleSelection: true
+        ) { result in
+            guard case .success(let urls) = result, !urls.isEmpty else { return }
+            loadPickedFiles(urls)
+        }
         .fullScreenCover(isPresented: $showingCamera) {
-            CameraImagePicker { image in
+            CameraImagePicker(initialMode: cameraMode) { image in
                 PendingImageAttachment.appendImages(
                     [image],
                     to: $attachments,
                     loadingCount: $loadingCount,
                     maxCount: maxCount
                 )
+            } onPickVideo: { videoURL in
+                loadCameraVideo(videoURL)
             }
             .ignoresSafeArea()
         }
@@ -343,9 +727,35 @@ struct ImageAttachButton: View {
         Task { @MainActor in
             var prepared: [PendingImageAttachment] = []
             for item in batch {
-                if let raw = try? await item.loadTransferable(type: Data.self) {
+                if let ready = await PendingImageAttachment.loadPickedItem(item) {
+                    prepared.append(ready)
+                }
+            }
+            loadingCount = max(0, loadingCount - batch.count)
+            let slots = max(0, maxCount - attachments.count)
+            guard slots > 0, !prepared.isEmpty else { return }
+            attachments.append(contentsOf: prepared.prefix(slots))
+        }
+    }
+
+    private func loadPickedFiles(_ urls: [URL]) {
+        let batch = Array(urls.prefix(remainingSlots))
+        guard !batch.isEmpty else { return }
+        loadingCount += batch.count
+        Task { @MainActor in
+            var prepared: [PendingImageAttachment] = []
+            for url in batch {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let type = UTType(filenameExtension: url.pathExtension)
+                if type?.conforms(to: .movie) == true || type?.conforms(to: .video) == true
+                    || TranscriptTurn.isVideoPath(url.path) {
+                    if let ready = await PendingImageAttachment.prepareVideo(from: url) {
+                        prepared.append(ready)
+                    }
+                } else if let data = try? Data(contentsOf: url) {
                     let ready = await Task.detached(priority: .userInitiated) {
-                        PendingImageAttachment.prepare(from: raw)
+                        PendingImageAttachment.prepare(from: data)
                     }.value
                     if let ready {
                         prepared.append(ready)
@@ -356,6 +766,20 @@ struct ImageAttachButton: View {
             let slots = max(0, maxCount - attachments.count)
             guard slots > 0, !prepared.isEmpty else { return }
             attachments.append(contentsOf: prepared.prefix(slots))
+        }
+    }
+
+    private func loadCameraVideo(_ url: URL) {
+        guard remainingSlots > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        loadingCount += 1
+        Task { @MainActor in
+            let ready = await PendingImageAttachment.prepareVideo(from: url, deleteSourceWhenDone: true)
+            loadingCount = max(0, loadingCount - 1)
+            guard let ready, remainingSlots > 0 else { return }
+            attachments.append(ready)
         }
     }
 
@@ -673,6 +1097,7 @@ final class PasteableTextView: UITextView {
     private func updatePasteConfiguration() {
         var types = [UTType.plainText.identifier]
         if canAcceptImages {
+            types.insert(UTType.movie.identifier, at: 0)
             types.insert(UTType.image.identifier, at: 0)
         }
         pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: types)
@@ -707,7 +1132,7 @@ final class PasteableTextView: UITextView {
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(UIResponderStandardEditActions.paste(_:)) {
-            if canAcceptImages && UIPasteboard.general.hasImages {
+            if canAcceptImages && PendingImageAttachment.clipboardHasSupportedMedia {
                 return true
             }
         }
@@ -715,7 +1140,7 @@ final class PasteableTextView: UITextView {
     }
 
     override func paste(_ sender: Any?) {
-        if canAcceptImages && UIPasteboard.general.hasImages {
+        if canAcceptImages && PendingImageAttachment.clipboardHasSupportedMedia {
             let payload = PendingImageAttachment.clipboardImagesAndProviders()
             if !payload.images.isEmpty {
                 onPasteImages?(payload.images)
@@ -731,8 +1156,7 @@ final class PasteableTextView: UITextView {
 
     override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
         if canAcceptImages && itemProviders.contains(where: {
-            $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
-            $0.canLoadObject(ofClass: UIImage.self)
+            PendingImageAttachment.providerHasSupportedMedia($0)
         }) {
             return true
         }
@@ -741,12 +1165,11 @@ final class PasteableTextView: UITextView {
 
     override func paste(itemProviders: [NSItemProvider]) {
         if canAcceptImages {
-            let imageProviders = itemProviders.filter {
-                $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) ||
-                $0.canLoadObject(ofClass: UIImage.self)
+            let mediaProviders = itemProviders.filter {
+                PendingImageAttachment.providerHasSupportedMedia($0)
             }
-            if !imageProviders.isEmpty {
-                onPasteImageProviders?(imageProviders)
+            if !mediaProviders.isEmpty {
+                onPasteImageProviders?(mediaProviders)
                 return
             }
         }
@@ -754,7 +1177,7 @@ final class PasteableTextView: UITextView {
     }
 }
 
-/// Horizontal preview strip of pending images above a chat composer.
+/// Horizontal preview strip of pending images/videos above a chat composer.
 struct AttachmentPreviewStrip: View {
     @Binding var attachments: [PendingImageAttachment]
     var isUploading: Bool = false
@@ -770,6 +1193,32 @@ struct AttachmentPreviewStrip: View {
                                 .scaledToFill()
                                 .frame(width: 58, height: 58)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay {
+                                    if item.isVideo {
+                                        ZStack {
+                                            Image(systemName: "play.fill")
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .padding(7)
+                                                .background(Color.black.opacity(0.55), in: Circle())
+                                            if let dur = item.formattedDuration {
+                                                VStack {
+                                                    Spacer()
+                                                    HStack {
+                                                        Spacer()
+                                                        Text(dur)
+                                                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                                            .foregroundStyle(.white)
+                                                            .padding(.horizontal, 4)
+                                                            .padding(.vertical, 1)
+                                                            .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                                    }
+                                                }
+                                                .padding(3)
+                                            }
+                                        }
+                                    }
+                                }
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.75)
@@ -786,7 +1235,7 @@ struct AttachmentPreviewStrip: View {
                                         .foregroundStyle(.white, Color.black.opacity(0.72))
                                 }
                                 .offset(x: 5, y: -5)
-                                .accessibilityLabel("Remove attached image")
+                                .accessibilityLabel(item.isVideo ? "Remove attached video" : "Remove attached image")
                             }
                         }
                         .padding(.top, 6)
@@ -800,31 +1249,44 @@ struct AttachmentPreviewStrip: View {
     }
 }
 
-/// Renders images attached to a sent chat message (Agent Chat or Supervisor),
-/// showing cached/direct thumbnails when sent from this iPhone or a compact
-/// photo badge when sent from another device.
+/// Renders images and videos attached to a sent chat message (Agent Chat or
+/// Supervisor), showing cached/direct thumbnails when sent from this iPhone
+/// (with tap-to-play for cached videos) or compact media badges when sent from
+/// another device.
 struct SentImageStrip: View {
     let paths: [String]
     var directImages: [UIImage] = []
+    var directVideoFlags: [Bool] = []
+    var directVideoURLs: [URL?] = []
     var alignment: HorizontalAlignment = .leading
     var isUploading: Bool = false
 
     @State private var previewImage: UIImage?
+    @State private var previewVideoURL: URL?
 
     private enum DisplayItem {
-        case thumbnail(UIImage)
-        case badge
+        case thumbnail(image: UIImage, isVideo: Bool, videoURL: URL?)
+        case badge(isVideo: Bool)
     }
 
     private var items: [DisplayItem] {
         if !directImages.isEmpty {
-            return directImages.map { .thumbnail($0) }
+            return directImages.enumerated().map { idx, img in
+                let path = idx < paths.count ? paths[idx] : nil
+                let isVideo = (idx < directVideoFlags.count && directVideoFlags[idx])
+                    || (path.map { TranscriptTurn.isVideoPath($0) } ?? false)
+                let directURL = idx < directVideoURLs.count ? directVideoURLs[idx] : nil
+                let cachedURL = path.flatMap { UploadedImageCache.shared.videoURL(forRemotePath: $0) }
+                return .thumbnail(image: img, isVideo: isVideo, videoURL: directURL ?? cachedURL)
+            }
         }
         return paths.map { path in
+            let isVideo = TranscriptTurn.isVideoPath(path)
             if let cached = UploadedImageCache.shared.image(forRemotePath: path) {
-                return .thumbnail(cached)
+                let videoURL = isVideo ? UploadedImageCache.shared.videoURL(forRemotePath: path) : nil
+                return .thumbnail(image: cached, isVideo: isVideo, videoURL: videoURL)
             }
-            return .badge
+            return .badge(isVideo: isVideo)
         }
     }
 
@@ -861,6 +1323,22 @@ struct SentImageStrip: View {
                     }
                 }
             }
+            .sheet(isPresented: Binding(
+                get: { previewVideoURL != nil },
+                set: { if !$0 { previewVideoURL = nil } }
+            )) {
+                if let previewVideoURL {
+                    NavigationStack {
+                        VideoPlayerSheet(url: previewVideoURL)
+                            .ignoresSafeArea()
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { self.previewVideoURL = nil }
+                                }
+                            }
+                    }
+                }
+            }
         }
     }
 
@@ -868,9 +1346,13 @@ struct SentImageStrip: View {
         HStack(spacing: 8) {
             ForEach(Array(resolved.enumerated()), id: \.offset) { _, item in
                 switch item {
-                case .thumbnail(let image):
+                case .thumbnail(let image, let isVideo, let videoURL):
                     Button {
-                        previewImage = image
+                        if isVideo, let videoURL {
+                            previewVideoURL = videoURL
+                        } else {
+                            previewImage = image
+                        }
                     } label: {
                         Image(uiImage: image)
                             .resizable()
@@ -888,15 +1370,21 @@ struct SentImageStrip: View {
                                         .tint(.white)
                                         .padding(6)
                                         .background(Color.black.opacity(0.45), in: Circle())
+                                } else if isVideo {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(9)
+                                        .background(Color.black.opacity(0.55), in: Circle())
                                 }
                             }
                     }
                     .buttonStyle(.plain)
-                case .badge:
+                case .badge(let isVideo):
                     HStack(spacing: 5) {
-                        Image(systemName: "photo")
+                        Image(systemName: isVideo ? "video.fill" : "photo")
                             .font(.caption)
-                        Text("Image")
+                        Text(isVideo ? "Video" : "Image")
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(.secondary)
@@ -909,8 +1397,29 @@ struct SentImageStrip: View {
     }
 }
 
+private struct VideoPlayerSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        controller.player = player
+        player.play()
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+    }
+}
+
 private struct CameraImagePicker: UIViewControllerRepresentable {
+    var initialMode: UIImagePickerController.CameraCaptureMode = .photo
     let onPick: (UIImage) -> Void
+    let onPickVideo: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -918,6 +1427,22 @@ private struct CameraImagePicker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
         picker.sourceType = .camera
+        let available = UIImagePickerController.availableMediaTypes(for: .camera) ?? []
+        var types: [String] = []
+        if available.contains(UTType.image.identifier) {
+            types.append(UTType.image.identifier)
+        }
+        if available.contains(UTType.movie.identifier) {
+            types.append(UTType.movie.identifier)
+        }
+        if !types.isEmpty {
+            picker.mediaTypes = types
+        }
+        if initialMode == .video, types.contains(UTType.movie.identifier) {
+            picker.cameraCaptureMode = .video
+            picker.videoQuality = .typeHigh
+            picker.videoMaximumDuration = 180
+        }
         picker.delegate = context.coordinator
         return picker
     }
@@ -930,7 +1455,15 @@ private struct CameraImagePicker: UIViewControllerRepresentable {
 
         func imagePickerController(_ picker: UIImagePickerController,
                                    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            if let image = info[.originalImage] as? UIImage {
+            if let mediaURL = info[.mediaURL] as? URL {
+                let dir = PendingImageAttachment.pendingMediaDirectory
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let ext = mediaURL.pathExtension.isEmpty ? "mov" : mediaURL.pathExtension.lowercased()
+                let copied = dir.appending(path: "camera-\(UUID().uuidString.lowercased()).\(ext)")
+                if (try? FileManager.default.copyItem(at: mediaURL, to: copied)) != nil {
+                    parent.onPickVideo(copied)
+                }
+            } else if let image = info[.originalImage] as? UIImage {
                 parent.onPick(image)
             }
             parent.dismiss()

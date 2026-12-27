@@ -613,6 +613,232 @@ public final class Connection {
         }
     }
 
+    /// Streams an image or video file from disk to the remote host in chunks
+    /// (`uploadStart` → `uploadChunk` → `uploadFinish`), keeping memory bounded
+    /// and reporting upload progress. When `agentID` is provided, crewd pastes
+    /// the resulting remote path into that running agent on finish.
+    public func uploadMedia(
+        fileURL: URL,
+        ext: String,
+        pasteToAgent agentID: String? = nil,
+        chunkSize: Int = 512 * 1024,
+        progress: ((Double) -> Void)? = nil,
+        completion: @escaping (String?, String?) -> Void
+    ) {
+        let maxBytes: UInt64 = 256 * 1024 * 1024
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            completion(nil, "Couldn't read the selected file.")
+            return
+        }
+        let totalSize = sizeNum.uint64Value
+        guard totalSize > 0 else {
+            completion(nil, "The selected file is empty.")
+            return
+        }
+        guard totalSize <= maxBytes else {
+            completion(nil, "File exceeds the 256 MB upload limit.")
+            return
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: fileURL)
+        } catch {
+            completion(nil, "Couldn't open the selected file.")
+            return
+        }
+
+        let effectiveChunk = max(16 * 1024, min(chunkSize, 4 * 1024 * 1024))
+        var startMsg: [String: CBOR] = ["t": "uploadStart", "ext": CBOR(ext)]
+        if let agentID, !agentID.isEmpty {
+            startMsg["id"] = CBOR(agentID)
+        }
+
+        request(.map(startMsg)) { [weak self] startReply in
+            guard let self else {
+                try? handle.close()
+                completion(nil, "Lost the connection while starting upload.")
+                return
+            }
+            if startReply == .null {
+                try? handle.close()
+                completion(nil, "Lost the connection while starting upload.")
+                return
+            }
+            let startErr = startReply["error"].string
+            if !startErr.isEmpty {
+                try? handle.close()
+                completion(nil, startErr)
+                return
+            }
+            let uploadId = startReply["uploadId"].string
+            guard !uploadId.isEmpty else {
+                try? handle.close()
+                completion(nil, "Upload failed to start.")
+                return
+            }
+
+            var sentBytes: UInt64 = 0
+
+            func finishUpload() {
+                try? handle.close()
+                self.request(["t": "uploadFinish", "uploadId": CBOR(uploadId)]) { finishReply in
+                    if finishReply == .null {
+                        completion(nil, "Lost the connection while finishing upload.")
+                        return
+                    }
+                    let err = finishReply["error"].string
+                    if !err.isEmpty {
+                        completion(nil, err)
+                        return
+                    }
+                    let path = finishReply["path"].string
+                    if path.isEmpty {
+                        completion(nil, "Upload failed.")
+                    } else {
+                        progress?(1.0)
+                        completion(path, nil)
+                    }
+                }
+            }
+
+            func failUpload(_ message: String, sendCancel: Bool) {
+                try? handle.close()
+                if sendCancel && self.state == .connected {
+                    self.send(["t": "uploadCancel", "uploadId": CBOR(uploadId)])
+                }
+                completion(nil, message)
+            }
+
+            func pumpNextChunk() {
+                let chunk = handle.readData(ofLength: effectiveChunk)
+                guard !chunk.isEmpty else {
+                    finishUpload()
+                    return
+                }
+                self.request([
+                    "t": "uploadChunk",
+                    "uploadId": CBOR(uploadId),
+                    "data": .bytes(Array(chunk)),
+                ]) { chunkReply in
+                    if chunkReply == .null {
+                        failUpload("Lost the connection while uploading.", sendCancel: false)
+                        return
+                    }
+                    let err = chunkReply["error"].string
+                    if !err.isEmpty {
+                        failUpload(err, sendCancel: false)
+                        return
+                    }
+                    sentBytes += UInt64(chunk.count)
+                    progress?(min(0.99, Double(sentBytes) / Double(totalSize)))
+                    pumpNextChunk()
+                }
+            }
+
+            pumpNextChunk()
+        }
+    }
+
+    /// Streams an in-memory image or video payload to the remote host in chunks.
+    public func uploadMedia(
+        data: Data,
+        ext: String,
+        pasteToAgent agentID: String? = nil,
+        chunkSize: Int = 512 * 1024,
+        progress: ((Double) -> Void)? = nil,
+        completion: @escaping (String?, String?) -> Void
+    ) {
+        let maxBytes = 256 * 1024 * 1024
+        guard !data.isEmpty else {
+            completion(nil, "The selected media is empty.")
+            return
+        }
+        guard data.count <= maxBytes else {
+            completion(nil, "Media exceeds the 256 MB upload limit.")
+            return
+        }
+        let effectiveChunk = max(16 * 1024, min(chunkSize, 4 * 1024 * 1024))
+        var startMsg: [String: CBOR] = ["t": "uploadStart", "ext": CBOR(ext)]
+        if let agentID, !agentID.isEmpty {
+            startMsg["id"] = CBOR(agentID)
+        }
+        request(.map(startMsg)) { [weak self] startReply in
+            guard let self else {
+                completion(nil, "Lost the connection while starting upload.")
+                return
+            }
+            if startReply == .null {
+                completion(nil, "Lost the connection while starting upload.")
+                return
+            }
+            let startErr = startReply["error"].string
+            if !startErr.isEmpty {
+                completion(nil, startErr)
+                return
+            }
+            let uploadId = startReply["uploadId"].string
+            guard !uploadId.isEmpty else {
+                completion(nil, "Upload failed to start.")
+                return
+            }
+
+            var offset = data.startIndex
+            let total = data.count
+
+            func finishUpload() {
+                self.request(["t": "uploadFinish", "uploadId": CBOR(uploadId)]) { finishReply in
+                    if finishReply == .null {
+                        completion(nil, "Lost the connection while finishing upload.")
+                        return
+                    }
+                    let err = finishReply["error"].string
+                    if !err.isEmpty {
+                        completion(nil, err)
+                        return
+                    }
+                    let path = finishReply["path"].string
+                    if path.isEmpty {
+                        completion(nil, "Upload failed.")
+                    } else {
+                        progress?(1.0)
+                        completion(path, nil)
+                    }
+                }
+            }
+
+            func pumpNextChunk() {
+                if offset >= data.endIndex {
+                    finishUpload()
+                    return
+                }
+                let end = min(data.index(offset, offsetBy: effectiveChunk), data.endIndex)
+                let slice = data[offset..<end]
+                offset = end
+                self.request([
+                    "t": "uploadChunk",
+                    "uploadId": CBOR(uploadId),
+                    "data": .bytes(Array(slice)),
+                ]) { chunkReply in
+                    if chunkReply == .null {
+                        completion(nil, "Lost the connection while uploading.")
+                        return
+                    }
+                    let err = chunkReply["error"].string
+                    if !err.isEmpty {
+                        completion(nil, err)
+                        return
+                    }
+                    let sent = data.distance(from: data.startIndex, to: offset)
+                    progress?(min(0.99, Double(sent) / Double(total)))
+                    pumpNextChunk()
+                }
+            }
+
+            pumpNextChunk()
+        }
+    }
+
     /// A message, the way a person types one: the text, then Enter.
     public func say(_ id: String, _ text: String) {
         if !text.isEmpty { paste(id, text) }

@@ -161,7 +161,7 @@ struct TerminalView: View {
                 isPresented: $showingPhotoPicker,
                 selection: $pickedPhotos,
                 maxSelectionCount: PendingImageAttachment.maxPerMessage,
-                matching: .images
+                matching: .any(of: [.images, .videos])
             )
             .onChange(of: pickedPhotos) { _, items in
                 guard !items.isEmpty else { return }
@@ -170,17 +170,14 @@ struct TerminalView: View {
                 Task {
                     var prepared: [PendingImageAttachment] = []
                     for item in batch {
-                        if let data = try? await item.loadTransferable(type: Data.self),
-                           let ready = await Task.detached(priority: .userInitiated, operation: {
-                               PendingImageAttachment.prepare(from: data)
-                           }).value {
+                        if let ready = await PendingImageAttachment.loadPickedItem(item) {
                             prepared.append(ready)
                         }
                     }
                     await uploadPrepared(prepared)
                 }
             }
-            .alert("Couldn't upload image", isPresented: Binding(
+            .alert("Couldn't upload attachment", isPresented: Binding(
                 get: { uploadError != nil },
                 set: { if !$0 { uploadError = nil } }
             )) {
@@ -227,8 +224,11 @@ struct TerminalView: View {
                     host.paste(id, " ")
                     try? await Task.sleep(for: .milliseconds(40))
                 }
-                let path = try await host.pasteImage(id, data: item.data, ext: item.ext)
+                let path = try await host.uploadMedia(item, pasteToAgent: id)
                 UploadedImageCache.shared.store(item.thumbnail, forRemotePath: path)
+                if item.isVideo, let localURL = item.fileURL {
+                    UploadedImageCache.shared.storeVideo(from: localURL, forRemotePath: path)
+                }
                 if index + 1 < prepared.count {
                     try? await Task.sleep(for: .milliseconds(90))
                 }
@@ -719,7 +719,7 @@ final class TerminalSurface: UIScrollView, UIKeyInput {
     }
 
     func pasteClipboard() {
-        if UIPasteboard.general.hasImages {
+        if PendingImageAttachment.clipboardHasSupportedMedia {
             let payload = PendingImageAttachment.clipboardImagesAndProviders()
             if !payload.images.isEmpty {
                 onPasteImages?(payload.images)

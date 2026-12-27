@@ -358,5 +358,20 @@ final class CrewdTranscriptIntegrationTests: XCTestCase {
         XCTAssertEqual(agyTurns[0].editedFiles, ["SessionFeedViews.swift"])
         XCTAssertEqual(agyTurns[0].finalResponse, "Built both Chat and Turns views.")
     }
+
+    func testExtractsUploadedVideoPathsFromUserPrompt() {
+        let res = TranscriptTurn.extractUserPromptAndImages(
+            text: "/tmp/crew-paste-clip1.mp4 /tmp/crew-paste-clip2.mov check this bug repro",
+            images: []
+        )
+        XCTAssertEqual(res.prompt, "check this bug repro")
+        XCTAssertEqual(res.images, ["/tmp/crew-paste-clip1.mp4", "/tmp/crew-paste-clip2.mov"])
+        XCTAssertTrue(TranscriptTurn.isVideoPath("/tmp/crew-paste-clip1.mp4"))
+        XCTAssertTrue(TranscriptTurn.isVideoPath("/tmp/crew-paste-clip2.mov"))
+        XCTAssertTrue(TranscriptTurn.isVideoPath("/tmp/crew-paste-clip3.webm"))
+        XCTAssertFalse(TranscriptTurn.isVideoPath("/tmp/crew-paste-shot.jpg"))
+        XCTAssertTrue(TranscriptTurn.isVideoMime("video/mp4"))
+        XCTAssertFalse(TranscriptTurn.isVideoMime("image/jpeg"))
+    }
 }
 #endif

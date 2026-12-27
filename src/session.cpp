@@ -308,6 +308,14 @@ void Session::pasteImage(const QByteArray &data, const QString &ext) {
     m_host->pasteImage(m_id, data, ext);
 }
 
+void Session::pasteMediaFile(const QString &filePath) {
+    if (!m_host || !m_running || filePath.isEmpty())
+        return;
+    if (m_hasScreen && m_wantRows > 0 && (m_wantRows != m_rows || m_wantCols != m_cols))
+        m_host->send({{"t", "resize"}, {"id", m_id}, {"rows", m_wantRows}, {"cols", m_wantCols}});
+    m_host->pasteMediaFile(m_id, filePath);
+}
+
 void Session::mouseMove(int row, int col, VTermModifier mod) {
     if (m_host)
         m_host->send({{"t", "input"}, {"id", m_id}, {"mm", QCborArray{row, col, int(mod)}}});

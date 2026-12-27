@@ -110,6 +110,7 @@ public:
     void writeRaw(const QByteArray &bytes);
     void paste(const QString &text);
     void pasteImage(const QByteArray &data, const QString &ext = QStringLiteral("png"));
+    void pasteMediaFile(const QString &filePath);
     void mouseMove(int row, int col, VTermModifier mod);
     void mouseButton(int button, bool pressed, VTermModifier mod);
     bool wantsMouse() const { return m_mouseMode != VTERM_PROP_MOUSE_NONE; }

@@ -42,6 +42,15 @@ std::string encodeBase64(const std::string &input) {
     return out;
 }
 
+bool isVideoAttachment(const std::string &path, const std::string &hint) {
+    const std::string h = lowercase(trimmed(hint));
+    if (startsWith(h, "video/"))
+        return true;
+    const std::string lo = lowercase(path);
+    return endsWith(lo, ".mp4") || endsWith(lo, ".mov") || endsWith(lo, ".webm")
+        || endsWith(lo, ".m4v") || endsWith(lo, ".mkv");
+}
+
 std::string inferImageMime(const std::string &path, const std::string &hint) {
     const std::string h = lowercase(trimmed(hint));
     if (h == "image/jpeg" || h == "image/png" || h == "image/webp" || h == "image/gif")
@@ -599,20 +608,34 @@ std::string SupervisorAgent::summarizeTool(const std::string &rawName, const Val
 std::string SupervisorAgent::formatUserTurn(const Turn &turn) const {
     std::string body = turn.text;
     if (!turn.images.empty()) {
+        size_t videoCount = 0;
+        for (const ImageAttachment &item : turn.images)
+            if (isVideoAttachment(item.path, item.mime))
+                ++videoCount;
+        const bool allVideos = videoCount == turn.images.size();
+        const bool hasVideos = videoCount > 0;
+
         std::string header;
         if (turn.images.size() == 1) {
-            header = "Attached image: " + turn.images[0].path;
+            header = (allVideos ? "Attached video: " : "Attached image: ") + turn.images[0].path;
         } else {
-            header = "Attached images:";
-            for (const ImageAttachment &img : turn.images)
-                header += "\n- " + img.path;
+            header = allVideos ? "Attached videos:" : (hasVideos ? "Attached media:" : "Attached images:");
+            for (const ImageAttachment &item : turn.images)
+                header += "\n- " + item.path;
         }
-        if (m_config.agent == "agy")
-            header += "\n(Use read_file to inspect attached image files.)";
-        if (body.empty())
-            body = header + "\n\nPlease inspect the attached image" + (turn.images.size() == 1 ? "." : "s.");
-        else
+        if (m_config.agent == "agy") {
+            header += hasVideos
+                ? "\n(Use read_file to inspect attached image or video files.)"
+                : "\n(Use read_file to inspect attached image files.)";
+        }
+        if (body.empty()) {
+            const std::string noun = allVideos
+                ? (turn.images.size() == 1 ? "video." : "videos.")
+                : (hasVideos ? "media." : (turn.images.size() == 1 ? "image." : "images."));
+            body = header + "\n\nPlease inspect the attached " + noun;
+        } else {
             body = header + "\n\n" + body;
+        }
     }
     if (!m_turnContext)
         return body;
@@ -628,6 +651,8 @@ Value SupervisorAgent::formatPersistentContent(const Turn &turn) const {
         return Value(textBody);
     Value blocks = Value::array();
     for (const ImageAttachment &img : turn.images) {
+        if (isVideoAttachment(img.path, img.mime))
+            continue;
         std::string safePath;
         if (!isSafeUploadedImagePath(img.path, &safePath))
             continue;
@@ -751,6 +776,8 @@ std::vector<std::string> SupervisorAgent::buildArgv(const Turn *singleShotTurn) 
     }
     if (singleShotTurn) {
         for (const ImageAttachment &img : singleShotTurn->images) {
+            if (isVideoAttachment(img.path, img.mime))
+                continue;
             std::string safePath;
             if (isSafeUploadedImagePath(img.path, &safePath)) {
                 argv.push_back("-i");

@@ -297,10 +297,12 @@ bool isCodexBoilerplateUserText(const std::string &text) {
         || startsWith(t, "# AGENTS.md instructions");
 }
 
-bool isImageExtension(const std::string &path) {
+bool isMediaExtension(const std::string &path) {
     const std::string lo = lowercase(path);
     return endsWith(lo, ".jpg") || endsWith(lo, ".jpeg") || endsWith(lo, ".png")
-        || endsWith(lo, ".webp") || endsWith(lo, ".gif") || endsWith(lo, ".heic");
+        || endsWith(lo, ".webp") || endsWith(lo, ".gif") || endsWith(lo, ".heic")
+        || endsWith(lo, ".mp4") || endsWith(lo, ".mov") || endsWith(lo, ".webm")
+        || endsWith(lo, ".m4v") || endsWith(lo, ".mkv");
 }
 
 bool isPastedImagePathToken(const std::string &rawToken, std::string *cleanOut) {
@@ -311,7 +313,7 @@ bool isPastedImagePathToken(const std::string &rawToken, std::string *cleanOut) 
         tok = tok.substr(1, tok.size() - 2);
     if (tok.empty() || tok.front() != '/' || tok.find("/crew-paste-") == std::string::npos)
         return false;
-    if (!isImageExtension(tok))
+    if (!isMediaExtension(tok))
         return false;
     *cleanOut = tok;
     return true;
@@ -992,7 +994,7 @@ void TranscriptStream::parseAgy(const Value &obj, Value::List *out) {
                     continue;
                 const std::string mime = lowercase(m["mime_type"].toString());
                 const std::string uri = trimmed(m["uri"].toString());
-                if (startsWith(mime, "image/") || (mime.empty() && isImageExtension(uri)))
+                if (startsWith(mime, "image/") || startsWith(mime, "video/") || (mime.empty() && isMediaExtension(uri)))
                     images.push_back(uri.empty() ? "image" : uri);
             }
         }

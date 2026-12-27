@@ -15,6 +15,8 @@ struct SentAgentMessage: Identifiable, Equatable {
     let rawText: String
     var pendingImages: [PendingImageAttachment]
     var thumbnails: [UIImage]
+    var videoFlags: [Bool]
+    var localVideoURLs: [URL?]
     var imageFileNames: [String]
     var remotePaths: [String]
     var status: OutgoingMessageStatus
@@ -541,10 +543,76 @@ final class HostModel {
 
     var supportsPasteImage: Bool { connection.welcome?.supportsPasteImage == true }
     var supportsUploadImage: Bool { connection.welcome?.supportsUploadImage == true }
+    var supportsUploadMedia: Bool { connection.welcome?.supportsUploadMedia == true }
 
     struct ImageUploadError: LocalizedError {
         let message: String
         var errorDescription: String? { message }
+    }
+
+    /// Uploads an image or video attachment to this computer. Videos always use
+    /// chunked `uploadMedia` streaming; images use chunked streaming when
+    /// supported and large, or `pasteImage`/`uploadImage` for backwards compatibility.
+    func uploadMedia(
+        _ item: PendingImageAttachment,
+        pasteToAgent agentID: String? = nil,
+        onProgress: (@MainActor (Double) -> Void)? = nil
+    ) async throws -> String {
+        guard state == .connected else {
+            throw ImageUploadError(message: "\(name) isn't connected.")
+        }
+        let progressBridge: ((Double) -> Void)? = onProgress.map { callback in
+            { frac in
+                Task { @MainActor in
+                    callback(frac)
+                }
+            }
+        }
+        if item.isVideo {
+            guard supportsUploadMedia else {
+                throw ImageUploadError(message: "Update crewd on \(name) to upload videos.")
+            }
+            if let fileURL = item.fileURL {
+                return try await withCheckedThrowingContinuation { continuation in
+                    connection.uploadMedia(fileURL: fileURL, ext: item.ext, pasteToAgent: agentID, progress: progressBridge) { path, error in
+                        if let path {
+                            continuation.resume(returning: path)
+                        } else {
+                            continuation.resume(throwing: ImageUploadError(message: error ?? "Couldn't upload video."))
+                        }
+                    }
+                }
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                connection.uploadMedia(data: item.data, ext: item.ext, pasteToAgent: agentID, progress: progressBridge) { path, error in
+                    if let path {
+                        continuation.resume(returning: path)
+                    } else {
+                        continuation.resume(throwing: ImageUploadError(message: error ?? "Couldn't upload video."))
+                    }
+                }
+            }
+        }
+
+        if supportsUploadMedia && item.data.count > 2 * 1024 * 1024 {
+            return try await withCheckedThrowingContinuation { continuation in
+                connection.uploadMedia(data: item.data, ext: item.ext, pasteToAgent: agentID, progress: progressBridge) { path, error in
+                    if let path {
+                        continuation.resume(returning: path)
+                    } else {
+                        continuation.resume(throwing: ImageUploadError(message: error ?? "Couldn't upload image."))
+                    }
+                }
+            }
+        }
+        if let agentID {
+            let path = try await pasteImage(agentID, data: item.data, ext: item.ext)
+            onProgress?(1.0)
+            return path
+        }
+        let path = try await uploadImage(data: item.data, ext: item.ext)
+        onProgress?(1.0)
+        return path
     }
 
     /// Uploads an image to this computer and pastes its remote path into a running agent.
@@ -620,6 +688,8 @@ final class HostModel {
             rawText: text,
             pendingImages: images,
             thumbnails: images.map(\.thumbnail),
+            videoFlags: images.map(\.isVideo),
+            localVideoURLs: images.map(\.fileURL),
             imageFileNames: imageFiles,
             remotePaths: [],
             status: storedInitial,
@@ -708,6 +778,7 @@ final class HostModel {
 
         let baselineIDs = Set(transcript(id).items.filter { $0.kind == .user }.map(\.id))
         let recordID = UUID()
+        let firstNoun = images.first?.isVideo == true ? "video" : "image"
         let record = SentAgentMessage(
             id: recordID,
             sentAt: Date(),
@@ -715,9 +786,11 @@ final class HostModel {
             rawText: text,
             pendingImages: images,
             thumbnails: images.map(\.thumbnail),
+            videoFlags: images.map(\.isVideo),
+            localVideoURLs: images.map(\.fileURL),
             imageFileNames: [],
             remotePaths: [],
-            status: .sending(detail: "Uploading image…"),
+            status: .sending(detail: "Uploading \(firstNoun)…"),
             forceImmediate: true,
             baselineUserItemIDs: baselineIDs,
             matchedTurnID: nil
@@ -731,8 +804,11 @@ final class HostModel {
                     connection.paste(id, " ")
                     try? await Task.sleep(for: .milliseconds(40))
                 }
-                let path = try await pasteImage(id, data: img.data, ext: img.ext)
+                let path = try await uploadMedia(img, pasteToAgent: id)
                 UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
+                if img.isVideo, let localURL = img.fileURL {
+                    UploadedImageCache.shared.storeVideo(from: localURL, forRemotePath: path)
+                }
                 uploadedPaths.append(path)
                 updateOutgoingRecord(id: recordID, forAgent: id) { $0.remotePaths = uploadedPaths }
                 try? await Task.sleep(for: .milliseconds(90))
@@ -766,17 +842,17 @@ final class HostModel {
         (outgoingMessages[agentID] ?? []).filter { $0.matchedTurnID == nil }
     }
 
-    /// Resolves image paths and/or in-memory thumbnails to display alongside a
+    /// Resolves media paths and/or in-memory thumbnails to display alongside a
     /// transcript turn's user prompt.
-    func resolvedTurnImages(for agentID: String, turn: TranscriptTurn) -> (paths: [String], directImages: [UIImage]) {
+    func resolvedTurnImages(for agentID: String, turn: TranscriptTurn) -> (paths: [String], directImages: [UIImage], videoFlags: [Bool], videoURLs: [URL?]) {
         if let matched = (outgoingMessages[agentID] ?? []).first(where: { $0.matchedTurnID == turn.id }) {
-            return (matched.remotePaths, matched.thumbnails)
+            return (matched.remotePaths, matched.thumbnails, matched.videoFlags, matched.localVideoURLs)
         }
         let persisted = UploadedImageCache.shared.paths(forTurnKey: turnImageCacheKey(agentID: agentID, turnID: turn.id))
         if !persisted.isEmpty {
-            return (persisted, [])
+            return (persisted, [], [], [])
         }
-        return (turn.userImages, [])
+        return (turn.userImages, [], [], [])
     }
 
     private func updateOutgoingRecord(id recordID: UUID, forAgent agentID: String, mutate: (inout SentAgentMessage) -> Void) {
@@ -952,26 +1028,44 @@ final class HostModel {
 
         var uploadedPaths = record.remotePaths
         if !pendingImages.isEmpty {
-            guard supportsPasteImage else {
+            let hasVideos = pendingImages.contains(where: \.isVideo)
+            if hasVideos && !supportsUploadMedia {
                 updateOutgoingRecord(id: messageID, forAgent: agentID) {
-                    $0.status = .failed(reason: "Update crewd on \(name) to upload images.", uncertain: false)
+                    $0.status = .failed(reason: "Update crewd on \(name) to upload videos.", uncertain: false)
+                }
+                savePersistedOutbox()
+                return
+            }
+            guard supportsPasteImage || supportsUploadMedia else {
+                updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                    $0.status = .failed(reason: "Update crewd on \(name) to upload media.", uncertain: false)
                 }
                 savePersistedOutbox()
                 return
             }
 
             for (index, img) in pendingImages.enumerated() {
-                let label = pendingImages.count > 1
-                    ? "Uploading image \(index + 1) of \(pendingImages.count)…"
-                    : "Uploading image…"
-                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: label) }
+                let noun = img.isVideo ? "video" : "image"
+                let baseLabel = pendingImages.count > 1
+                    ? "Uploading \(noun) \(index + 1) of \(pendingImages.count)"
+                    : "Uploading \(noun)"
+                updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.status = .sending(detail: "\(baseLabel)…") }
                 do {
                     if index > 0 {
                         connection.paste(agentID, " ")
                         try? await Task.sleep(for: .milliseconds(40))
                     }
-                    let path = try await pasteImage(agentID, data: img.data, ext: img.ext)
+                    let path = try await uploadMedia(img, pasteToAgent: agentID) { [weak self] frac in
+                        guard img.isVideo else { return }
+                        let pct = Int((frac * 100).rounded())
+                        self?.updateOutgoingRecord(id: messageID, forAgent: agentID) {
+                            $0.status = .sending(detail: "\(baseLabel)… \(pct)%")
+                        }
+                    }
                     UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
+                    if img.isVideo, let localURL = img.fileURL {
+                        UploadedImageCache.shared.storeVideo(from: localURL, forRemotePath: path)
+                    }
                     uploadedPaths.append(path)
                     updateOutgoingRecord(id: messageID, forAgent: agentID) { $0.remotePaths = uploadedPaths }
                     try? await Task.sleep(for: .milliseconds(90))
@@ -1165,7 +1259,16 @@ final class HostModel {
         for (idx, img) in images.enumerated() {
             let fileName = "\(messageID.uuidString.lowercased())-\(idx).\(img.ext)"
             let url = outboxImagesDir.appending(path: fileName)
-            if (try? img.data.write(to: url, options: [.atomic, .completeFileProtection])) != nil {
+            if img.isVideo, let srcURL = img.fileURL {
+                try? FileManager.default.removeItem(at: url)
+                if (try? FileManager.default.copyItem(at: srcURL, to: url)) != nil {
+                    if let thumbData = img.thumbnail.jpegData(compressionQuality: 0.8) {
+                        let thumbURL = outboxImagesDir.appending(path: "\(fileName).thumb.jpg")
+                        try? thumbData.write(to: thumbURL, options: [.atomic, .completeFileProtection])
+                    }
+                    names.append(fileName)
+                }
+            } else if (try? img.data.write(to: url, options: [.atomic, .completeFileProtection])) != nil {
                 names.append(fileName)
             }
         }
@@ -1175,8 +1278,21 @@ final class HostModel {
     private func loadPersistedImages(_ fileNames: [String]) -> [PendingImageAttachment] {
         fileNames.compactMap { name in
             let url = outboxImagesDir.appending(path: name)
+            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension.lowercased()
+            if TranscriptTurn.isVideoPath(name) {
+                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                let thumbURL = outboxImagesDir.appending(path: "\(name).thumb.jpg")
+                let thumb = (try? Data(contentsOf: thumbURL)).flatMap { UIImage(data: $0) }
+                    ?? PendingImageAttachment.fallbackVideoThumbnail()
+                return PendingImageAttachment(
+                    videoURL: url,
+                    ext: ext,
+                    mime: PendingImageAttachment.videoMime(forExtension: ext),
+                    thumbnail: thumb,
+                    duration: nil
+                )
+            }
             guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else { return nil }
-            let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
             let mime = ext == "png" ? "image/png" : "image/jpeg"
             return PendingImageAttachment(data: data, ext: ext, mime: mime, thumbnail: image)
         }
@@ -1185,6 +1301,7 @@ final class HostModel {
     private func deletePersistedImages(_ fileNames: [String]) {
         for name in fileNames where !name.isEmpty {
             try? FileManager.default.removeItem(at: outboxImagesDir.appending(path: name))
+            try? FileManager.default.removeItem(at: outboxImagesDir.appending(path: "\(name).thumb.jpg"))
         }
     }
 
@@ -1262,6 +1379,8 @@ final class HostModel {
                 rawText: entry.text,
                 pendingImages: pendingImgs,
                 thumbnails: pendingImgs.map(\.thumbnail),
+                videoFlags: pendingImgs.map(\.isVideo),
+                localVideoURLs: pendingImgs.map(\.fileURL),
                 imageFileNames: entry.imageFileNames,
                 remotePaths: [],
                 status: status,

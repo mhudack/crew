@@ -97,12 +97,28 @@ final class StreamModel {
         return primary.connection.welcome?.supportsUploadImage == true
     }
 
+    var primarySupportsUploadMedia: Bool {
+        guard let primary, primary.state == .connected else { return false }
+        return primary.connection.welcome?.supportsUploadMedia == true
+    }
+
     func uploadSupervisorImage(data: Data, ext: String) async throws -> String {
         checkPrimary()
         guard let primary else {
             throw HostModel.ImageUploadError(message: "No primary computer is configured for the Supervisor.")
         }
         return try await primary.uploadImage(data: data, ext: ext)
+    }
+
+    func uploadSupervisorMedia(
+        _ item: PendingImageAttachment,
+        onProgress: (@MainActor (Double) -> Void)? = nil
+    ) async throws -> String {
+        checkPrimary()
+        guard let primary else {
+            throw HostModel.ImageUploadError(message: "No primary computer is configured for the Supervisor.")
+        }
+        return try await primary.uploadMedia(item, pasteToAgent: nil, onProgress: onProgress)
     }
 
     var supervisorState: String {

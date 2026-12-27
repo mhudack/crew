@@ -4818,6 +4818,7 @@ JSON
         QVERIFY(farHost);
         QTRY_VERIFY(farHost->connected());
         QVERIFY(farHost->supportsPasteImage());
+        QVERIFY(farHost->supportsUploadMedia());
 
         QCOMPARE(create(backend, "far", "claude", far.path(), "remote-shot"), QString());
         QTRY_COMPARE(farHost->sessionCount(), 1);
@@ -4844,6 +4845,35 @@ JSON
         QCOMPARE(savedRemote.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
         savedRemote.close();
         QFile::remove(remotePath);
+
+        // 3. Remote session: pasting a local .mp4 file streams it in chunks via
+        //    uploadStart/uploadChunk/uploadFinish and pastes the remote .mp4 path.
+        remoteSession->writeRaw("\r");
+        QByteArray mp4Data("\x00\x00\x00\x18""ftypmp42", 12);
+        mp4Data.append(QByteArray(600 * 1024, 'v'));
+        const QString localVideo = far.path() + "/clip.mp4";
+        QVERIFY(write(localVideo, mp4Data));
+        auto *vidMime = new QMimeData();
+        vidMime->setUrls({QUrl::fromLocalFile(localVideo)});
+        cb->setMimeData(vidMime);
+        view.paste();
+
+        const QRegularExpression videoPathRe(QStringLiteral(R"((/\S+/crew-paste-[0-9a-f-]+\.mp4))"));
+        QString remoteVideoPath;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const QString s = screen(remoteSession);
+            const auto m = videoPathRe.match(s);
+            if (m.hasMatch()) {
+                remoteVideoPath = m.captured(1);
+                return true;
+            }
+            return false;
+        }()), 5000);
+        QFile savedVideo(remoteVideoPath);
+        QVERIFY(savedVideo.open(QIODevice::ReadOnly));
+        QCOMPARE(savedVideo.readAll(), mp4Data);
+        savedVideo.close();
+        QFile::remove(remoteVideoPath);
 
         cb->clear();
     }

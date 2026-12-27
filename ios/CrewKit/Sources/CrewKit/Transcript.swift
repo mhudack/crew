@@ -528,6 +528,18 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
         return (cleaned.isEmpty ? nil : cleaned, outImages)
     }
 
+    /// Returns true when a remote attachment path has a video file extension.
+    public static func isVideoPath(_ path: String) -> Bool {
+        let lo = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lo.hasSuffix(".mp4") || lo.hasSuffix(".mov") || lo.hasSuffix(".webm")
+            || lo.hasSuffix(".m4v") || lo.hasSuffix(".mkv")
+    }
+
+    /// Returns true when a MIME type represents a video attachment.
+    public static func isVideoMime(_ mime: String) -> Bool {
+        mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("video/")
+    }
+
     private static func parsePastedImagePathToken(_ rawToken: String) -> String? {
         var tok = rawToken
         while tok.hasSuffix(",") || tok.hasSuffix(";") {
@@ -538,7 +550,7 @@ public struct TranscriptTurn: Identifiable, Equatable, Sendable {
         }
         guard tok.hasPrefix("/"), tok.contains("/crew-paste-") else { return nil }
         let lo = tok.lowercased()
-        let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"]
+        let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".mp4", ".mov", ".webm", ".m4v", ".mkv"]
         guard exts.contains(where: { lo.hasSuffix($0) }) else { return nil }
         return tok
     }

@@ -120,7 +120,7 @@ struct SupervisorChatView: View {
     @State private var attachments: [PendingImageAttachment] = []
     @State private var loadingImageCount = 0
     @State private var isUploading = false
-    @State private var uploadingPreview: (text: String, thumbnails: [UIImage])?
+    @State private var uploadingPreview: (text: String, thumbnails: [UIImage], videoFlags: [Bool], videoURLs: [URL?], status: String)?
     @State private var uploadError: String?
     @State private var confirmingClear = false
     @State private var pinnedToBottom = true
@@ -226,17 +226,22 @@ struct SupervisorChatView: View {
                         }
                         if let uploading = uploadingPreview {
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack {
+                                HStack(spacing: 6) {
                                     Text("You")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Color.crewAccent)
                                     Spacer()
+                                    Text(uploading.status)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
                                     ProgressView()
                                         .controlSize(.mini)
                                 }
                                 SentImageStrip(
                                     paths: [],
                                     directImages: uploading.thumbnails,
+                                    directVideoFlags: uploading.videoFlags,
+                                    directVideoURLs: uploading.videoURLs,
                                     alignment: .leading,
                                     isUploading: true
                                 )
@@ -308,7 +313,7 @@ struct SupervisorChatView: View {
                             titleVisibility: .visible) {
             Button("Clear history", role: .destructive) { voice.clearTranscript() }
         }
-        .alert("Couldn't upload image", isPresented: Binding(
+        .alert("Couldn't upload attachment", isPresented: Binding(
             get: { uploadError != nil },
             set: { if !$0 { uploadError = nil } }
         )) {
@@ -473,10 +478,22 @@ struct SupervisorChatView: View {
             return
         }
         isUploading = true
-        uploadingPreview = (text: text, thumbnails: pending.map(\.thumbnail))
+        let initialStatus = pending.first?.isVideo == true ? "Uploading video…" : "Uploading image…"
+        uploadingPreview = (
+            text: text,
+            thumbnails: pending.map(\.thumbnail),
+            videoFlags: pending.map(\.isVideo),
+            videoURLs: pending.map(\.fileURL),
+            status: initialStatus
+        )
         Task {
             do {
-                try await voice.send(text, images: pending)
+                try await voice.send(text, images: pending) { status in
+                    if var current = uploadingPreview {
+                        current.status = status
+                        uploadingPreview = current
+                    }
+                }
                 isUploading = false
                 uploadingPreview = nil
             } catch {

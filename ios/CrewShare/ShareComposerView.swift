@@ -216,6 +216,32 @@ struct ShareComposerView: View {
                             .scaledToFill()
                             .frame(width: 68, height: 68)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay {
+                                if item.isVideo {
+                                    ZStack {
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(7)
+                                            .background(Color.black.opacity(0.55), in: Circle())
+                                        if let dur = item.formattedDuration {
+                                            VStack {
+                                                Spacer()
+                                                HStack {
+                                                    Spacer()
+                                                    Text(dur)
+                                                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                                }
+                                            }
+                                            .padding(3)
+                                        }
+                                    }
+                                }
+                            }
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.75)
@@ -231,7 +257,7 @@ struct ShareComposerView: View {
                                     .foregroundStyle(.white, Color.black.opacity(0.72))
                             }
                             .offset(x: 5, y: -5)
-                            .accessibilityLabel("Remove image")
+                            .accessibilityLabel(item.isVideo ? "Remove video" : "Remove image")
                         }
                     }
                     .padding(.top, 5)

@@ -65,10 +65,13 @@ constexpr bool altPrefixesText = true;
 
 bool continuation(const VTermScreenCell &cell) { return cell.chars[0] == uint32_t(-1); }
 
-bool isImageExtension(const QString &ext) {
+bool isMediaExtension(const QString &ext) {
     const QString e = ext.toLower();
     return e == QLatin1String("png") || e == QLatin1String("jpg") || e == QLatin1String("jpeg")
-        || e == QLatin1String("webp") || e == QLatin1String("gif");
+        || e == QLatin1String("webp") || e == QLatin1String("gif")
+        || e == QLatin1String("mp4") || e == QLatin1String("mov")
+        || e == QLatin1String("webm") || e == QLatin1String("m4v")
+        || e == QLatin1String("mkv");
 }
 
 QString quotePathIfNeeded(const QString &path) {
@@ -121,7 +124,7 @@ bool extractImageBytes(const QMimeData *mime, QByteArray *bytes, QString *ext) {
     return false;
 }
 
-QStringList localImageFiles(const QMimeData *mime) {
+QStringList localMediaFiles(const QMimeData *mime) {
     if (!mime || !mime->hasUrls())
         return {};
     const QList<QUrl> urls = mime->urls();
@@ -132,7 +135,7 @@ QStringList localImageFiles(const QMimeData *mime) {
         if (!url.isLocalFile())
             return {};
         const QFileInfo info(url.toLocalFile());
-        if (!info.isFile() || !isImageExtension(info.suffix()))
+        if (!info.isFile() || !isMediaExtension(info.suffix()))
             return {};
         paths << info.absoluteFilePath();
     }
@@ -1327,14 +1330,10 @@ void TerminalView::pasteLocalPath(const QString &path) {
         return;
     const QFileInfo info(path);
     const bool remote = m_session->host() && !m_session->host()->isLocal();
-    if (remote && info.isFile() && isImageExtension(info.suffix())) {
-        QFile file(info.absoluteFilePath());
-        if (file.open(QIODevice::ReadOnly)) {
-            const QByteArray bytes = file.read(32 * 1024 * 1024 + 1);
-            if (!bytes.isEmpty() && bytes.size() <= 32 * 1024 * 1024) {
-                m_session->pasteImage(bytes, info.suffix());
-                return;
-            }
+    if (remote && info.isFile() && isMediaExtension(info.suffix())) {
+        if (info.size() > 0 && info.size() <= 256LL * 1024 * 1024) {
+            m_session->pasteMediaFile(info.absoluteFilePath());
+            return;
         }
     }
     m_session->paste(quotePathIfNeeded(path));
@@ -1344,15 +1343,15 @@ bool TerminalView::pasteMimeData(const QMimeData *mime, bool imagesOnly) {
     if (!m_session || !m_session->running() || !mime)
         return false;
 
-    const QStringList imageFiles = localImageFiles(mime);
-    if (!imageFiles.isEmpty()) {
+    const QStringList mediaFiles = localMediaFiles(mime);
+    if (!mediaFiles.isEmpty()) {
         const bool remote = m_session->host() && !m_session->host()->isLocal();
         if (remote) {
-            for (const QString &file : imageFiles)
+            for (const QString &file : mediaFiles)
                 pasteLocalPath(file);
         } else {
             QStringList quoted;
-            for (const QString &file : imageFiles)
+            for (const QString &file : mediaFiles)
                 quoted << quotePathIfNeeded(file);
             m_session->paste(quoted.join(QLatin1Char(' ')));
         }

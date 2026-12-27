@@ -88,7 +88,7 @@ struct MessageSheet: View {
         }
         .presentationDetents([.medium, .large])
         .onAppear { focused = true }
-        .alert("Couldn't upload image", isPresented: Binding(
+        .alert("Couldn't upload attachment", isPresented: Binding(
             get: { uploadError != nil },
             set: { if !$0 { uploadError = nil } }
         )) {

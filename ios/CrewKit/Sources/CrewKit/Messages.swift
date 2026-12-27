@@ -13,6 +13,8 @@ public struct Welcome: Equatable, Sendable {
     public var supportsPasteImage: Bool
     /// True when crewd supports session-less image uploads (`uploadImage`).
     public var supportsUploadImage: Bool
+    /// True when crewd supports chunked media uploads (`uploadStart`/`uploadChunk`/`uploadFinish`) for images and videos.
+    public var supportsUploadMedia: Bool
     /// True when crewd supports fleet-wide agent event subscriptions (`crewd --events`).
     public var supportsEvents: Bool
     /// True when crewd keeps agent-to-agent messages (`crewd --send`).
@@ -37,6 +39,7 @@ public struct Welcome: Equatable, Sendable {
         supportsPeek = message["peek"].bool
         supportsPasteImage = message["pasteImage"].bool
         supportsUploadImage = message["uploadImage"].bool
+        supportsUploadMedia = message["uploadMedia"].bool
         supportsEvents = message["events"].bool
         supportsMessages = message["messages"].bool
         supportsNotify = message["notify"].bool

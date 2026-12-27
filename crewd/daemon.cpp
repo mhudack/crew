@@ -30,49 +30,25 @@ constexpr size_t backlogLimit = 1024 * 1024;
 // by one; past this it gets the whole screen again instead.
 constexpr size_t linesLimit = 1000;
 
-// Largest screenshot accepted over pasteImage (32 MiB).
+// Largest single-shot screenshot/media accepted over pasteImage/uploadImage (32 MiB).
 constexpr size_t imagePasteLimit = 32 * 1024 * 1024;
+// Largest chunked media upload (videos, large attachments: 256 MiB total, 4 MiB/chunk).
+constexpr size_t mediaUploadLimit = 256 * 1024 * 1024;
+constexpr size_t mediaChunkLimit = 4 * 1024 * 1024;
+constexpr size_t maxConcurrentUploadsPerClient = 8;
 
-std::string sanitizeImageExt(const std::string &raw) {
+std::string sanitizeMediaExt(const std::string &raw) {
     const std::string ext = lowercase(trimmed(raw));
     if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "gif")
         return ext == "jpeg" ? std::string("jpg") : ext;
+    if (ext == "mp4" || ext == "mov" || ext == "webm" || ext == "m4v" || ext == "mkv")
+        return ext;
     return "png";
 }
 
-std::string savePastedImage(const std::string &data, const std::string &ext, std::string *error) {
-    if (data.empty() || data.size() > imagePasteLimit) {
-        if (error)
-            *error = "image size out of range";
-        return {};
-    }
-    std::string tmpDir = env("TMPDIR");
-    while (tmpDir.size() > 1 && tmpDir.back() == '/')
-        tmpDir.pop_back();
-    if (tmpDir.empty() || !isDirectory(tmpDir))
-        tmpDir = "/tmp";
-
-    // Best-effort cleanup of our own pasted images older than 24 hours.
-    const int64_t cutoff = nowMs() - int64_t(24) * 60 * 60 * 1000;
-    for (const std::string &name : listDirectory(tmpDir)) {
-        if (!startsWith(name, "crew-paste-"))
-            continue;
-        const std::string candidate = tmpDir + "/" + name;
-        const int64_t mtime = modifiedMs(candidate);
-        if (mtime > 0 && mtime < cutoff)
-            ::unlink(candidate.c_str());
-    }
-
-    const std::string safeExt = sanitizeImageExt(ext);
-    const std::string path = tmpDir + "/crew-paste-" + newUuid() + "." + safeExt;
-    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0) {
-        if (error)
-            *error = std::strerror(errno);
-        return {};
-    }
-    const char *p = data.data();
-    size_t remaining = data.size();
+bool writeAllFd(int fd, const char *data, size_t size, std::string *error) {
+    const char *p = data;
+    size_t remaining = size;
     while (remaining > 0) {
         const ssize_t n = ::write(fd, p, remaining);
         if (n > 0) {
@@ -84,6 +60,53 @@ std::string savePastedImage(const std::string &data, const std::string &ext, std
             continue;
         if (error)
             *error = std::strerror(errno);
+        return false;
+    }
+    return true;
+}
+
+int openUploadFile(const std::string &ext, std::string *pathOut, std::string *error) {
+    std::string tmpDir = env("TMPDIR");
+    while (tmpDir.size() > 1 && tmpDir.back() == '/')
+        tmpDir.pop_back();
+    if (tmpDir.empty() || !isDirectory(tmpDir))
+        tmpDir = "/tmp";
+
+    // Best-effort cleanup of our own uploaded media older than 24 hours.
+    const int64_t cutoff = nowMs() - int64_t(24) * 60 * 60 * 1000;
+    for (const std::string &name : listDirectory(tmpDir)) {
+        if (!startsWith(name, "crew-paste-"))
+            continue;
+        const std::string candidate = tmpDir + "/" + name;
+        const int64_t mtime = modifiedMs(candidate);
+        if (mtime > 0 && mtime < cutoff)
+            ::unlink(candidate.c_str());
+    }
+
+    const std::string safeExt = sanitizeMediaExt(ext);
+    const std::string path = tmpDir + "/crew-paste-" + newUuid() + "." + safeExt;
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+        if (error)
+            *error = std::strerror(errno);
+        return -1;
+    }
+    if (pathOut)
+        *pathOut = path;
+    return fd;
+}
+
+std::string savePastedImage(const std::string &data, const std::string &ext, std::string *error) {
+    if (data.empty() || data.size() > imagePasteLimit) {
+        if (error)
+            *error = "media size out of range";
+        return {};
+    }
+    std::string path;
+    const int fd = openUploadFile(ext, &path, error);
+    if (fd < 0)
+        return {};
+    if (!writeAllFd(fd, data.data(), data.size(), error)) {
         ::close(fd);
         ::unlink(path.c_str());
         return {};
@@ -254,6 +277,13 @@ Daemon::~Daemon() {
     if (m_saveStream.active())
         saveStream();
     for (const auto &client : m_clients) {
+        for (auto &[uid, up] : client->uploads) {
+            if (up.fd >= 0)
+                ::close(up.fd);
+            if (!up.path.empty())
+                ::unlink(up.path.c_str());
+        }
+        client->uploads.clear();
         if (!client->gone) {
             Loop::instance().unwatch(client->watch);
             ::close(client->fd);
@@ -424,6 +454,13 @@ void Daemon::drop(Client *client) {
     if (client->viewing)
         client->viewing->removeViewer();
     client->viewing = nullptr;
+    for (auto &[uid, up] : client->uploads) {
+        if (up.fd >= 0)
+            ::close(up.fd);
+        if (!up.path.empty())
+            ::unlink(up.path.c_str());
+    }
+    client->uploads.clear();
     std::vector<int64_t> retryConfig;
     for (auto it = m_pendingConfig.begin(); it != m_pendingConfig.end();) {
         if (it->second.requester == client) {
@@ -647,6 +684,7 @@ void Daemon::handle(Client *client, const Value &message) {
                                  {"peek", true},
                                  {"pasteImage", true},
                                  {"uploadImage", true},
+                                 {"uploadMedia", true},
                                  {"observer", true},
                                  {"config", true},
                                  {"events", true},
@@ -790,6 +828,110 @@ void Daemon::handle(Client *client, const Value &message) {
             return;
         }
         send(client, Value::map({{"t", "reply"}, {"r", request}, {"path", path}}));
+        return;
+    }
+    if (type == "uploadStart") {
+        const Value &request = message["r"];
+        if (client->uploads.size() >= maxConcurrentUploadsPerClient) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "too many concurrent uploads"}}));
+            return;
+        }
+        const std::string targetId = trimmed(message["id"].toString());
+        if (!targetId.empty()) {
+            Terminal *t = byId(targetId);
+            if (!t || !t->running()) {
+                send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "not running"}}));
+                return;
+            }
+        }
+        std::string path;
+        std::string err;
+        const int fd = openUploadFile(message["ext"].toString(), &path, &err);
+        if (fd < 0) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", err}}));
+            return;
+        }
+        const std::string uploadId = newUuid();
+        client->uploads.emplace(uploadId, ActiveUpload{fd, path, targetId, 0});
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"uploadId", uploadId}}));
+        return;
+    }
+    if (type == "uploadChunk") {
+        const Value &request = message["r"];
+        const std::string uploadId = message["uploadId"].toString();
+        auto it = client->uploads.find(uploadId);
+        if (it == client->uploads.end()) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "unknown upload"}}));
+            return;
+        }
+        const std::string &chunk = message["data"].toString();
+        if (chunk.empty() || chunk.size() > mediaChunkLimit) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "chunk size out of range"}}));
+            return;
+        }
+        if (it->second.written + chunk.size() > mediaUploadLimit) {
+            ::close(it->second.fd);
+            ::unlink(it->second.path.c_str());
+            client->uploads.erase(it);
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "media size exceeds 256 MiB limit"}}));
+            return;
+        }
+        std::string err;
+        if (!writeAllFd(it->second.fd, chunk.data(), chunk.size(), &err)) {
+            ::close(it->second.fd);
+            ::unlink(it->second.path.c_str());
+            client->uploads.erase(it);
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", err}}));
+            return;
+        }
+        it->second.written += chunk.size();
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"written", int64_t(it->second.written)}}));
+        return;
+    }
+    if (type == "uploadFinish") {
+        const Value &request = message["r"];
+        const std::string uploadId = message["uploadId"].toString();
+        auto it = client->uploads.find(uploadId);
+        if (it == client->uploads.end()) {
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "unknown upload"}}));
+            return;
+        }
+        ActiveUpload up = std::move(it->second);
+        client->uploads.erase(it);
+        if (::close(up.fd) != 0) {
+            const std::string err = std::strerror(errno);
+            ::unlink(up.path.c_str());
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", err}}));
+            return;
+        }
+        if (up.written == 0) {
+            ::unlink(up.path.c_str());
+            send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "empty upload"}}));
+            return;
+        }
+        if (!up.terminalId.empty()) {
+            Terminal *t = byId(up.terminalId);
+            if (!t || !t->running()) {
+                ::unlink(up.path.c_str());
+                send(client, Value::map({{"t", "reply"}, {"r", request}, {"error", "not running"}}));
+                return;
+            }
+            t->paste(up.path);
+        }
+        send(client, Value::map({{"t", "reply"}, {"r", request}, {"path", up.path}}));
+        return;
+    }
+    if (type == "uploadCancel") {
+        const std::string uploadId = message["uploadId"].toString();
+        if (auto it = client->uploads.find(uploadId); it != client->uploads.end()) {
+            if (it->second.fd >= 0)
+                ::close(it->second.fd);
+            if (!it->second.path.empty())
+                ::unlink(it->second.path.c_str());
+            client->uploads.erase(it);
+        }
+        if (message.contains("r"))
+            send(client, Value::map({{"t", "reply"}, {"r", message["r"]}, {"ok", true}}));
         return;
     }
 

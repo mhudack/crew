@@ -251,9 +251,13 @@ final class VoiceModel {
         session.sendText(text)
     }
 
-    /// Uploads images to the primary Supervisor host and posts a user turn
-    /// referencing them on the shared stream.
-    func send(_ typed: String, images: [PendingImageAttachment]) async throws {
+    /// Uploads images and/or videos to the primary Supervisor host and posts a
+    /// user turn referencing them on the shared stream.
+    func send(
+        _ typed: String,
+        images: [PendingImageAttachment],
+        onProgress: (@MainActor (String) -> Void)? = nil
+    ) async throws {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty else { return }
         if images.isEmpty {
@@ -261,13 +265,25 @@ final class VoiceModel {
             return
         }
         guard stream.primarySupportsSupervisor else {
-            throw HostModel.ImageUploadError(message: "Connect to \(stream.computerName) to send images to the Supervisor.")
+            throw HostModel.ImageUploadError(message: "Connect to \(stream.computerName) to send media to the Supervisor.")
         }
         var uploaded: [(path: String, mime: String)] = []
-        for img in images {
-            let path = try await stream.uploadSupervisorImage(data: img.data, ext: img.ext)
-            UploadedImageCache.shared.store(img.thumbnail, forRemotePath: path)
-            uploaded.append((path: path, mime: img.mime))
+        for (index, item) in images.enumerated() {
+            let noun = item.isVideo ? "video" : "image"
+            let baseLabel = images.count > 1
+                ? "Uploading \(noun) \(index + 1) of \(images.count)"
+                : "Uploading \(noun)"
+            onProgress?("\(baseLabel)…")
+            let path = try await stream.uploadSupervisorMedia(item) { frac in
+                guard item.isVideo else { return }
+                let pct = Int((frac * 100).rounded())
+                onProgress?("\(baseLabel)… \(pct)%")
+            }
+            UploadedImageCache.shared.store(item.thumbnail, forRemotePath: path)
+            if item.isVideo, let localURL = item.fileURL {
+                UploadedImageCache.shared.storeVideo(from: localURL, forRemotePath: path)
+            }
+            uploaded.append((path: path, mime: item.mime))
         }
         let expanded = text.isEmpty ? "" : VoiceSession.withMentions(text, agents: source.voiceAgents)
         stream.askSupervisor(expanded, images: uploaded)
