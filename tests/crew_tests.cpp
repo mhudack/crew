@@ -3734,8 +3734,17 @@ private slots:
 
     void sshUsesAcceptNewHostKeyCheckingAndPorts() {
         const QStringList plain = Backend::ssh("devbox");
-        const qsizetype opt = plain.indexOf("StrictHostKeyChecking=accept-new");
-        QVERIFY(opt > 0 && plain.at(opt - 1) == "-o");
+        const auto hasOpt = [](const QStringList &args, const QString &val) {
+            const qsizetype idx = args.indexOf(val);
+            return idx > 0 && args.at(idx - 1) == "-o";
+        };
+        QVERIFY(hasOpt(plain, "StrictHostKeyChecking=accept-new"));
+        QVERIFY(hasOpt(plain, "ControlMaster=no"));
+        QVERIFY(hasOpt(plain, "ControlPath=none"));
+        QVERIFY(hasOpt(plain, "ConnectTimeout=10"));
+        QVERIFY(hasOpt(plain, "ServerAliveInterval=5"));
+        QVERIFY(hasOpt(plain, "ServerAliveCountMax=3"));
+        QVERIFY(hasOpt(plain, "TCPKeepAlive=yes"));
         QCOMPARE(plain.at(plain.size() - 2), QString("--"));
         QCOMPARE(plain.last(), QString("devbox"));
 
@@ -7891,6 +7900,143 @@ JSON
         QTRY_VERIFY(screen(s).contains("GOT_SIGINT"));
     }
 #endif
+
+    void hostRecoversFromHungSshAndRetryAbortsStuckConnect() {
+        QTemporaryDir far;
+        const QByteArray f = far.path().toUtf8();
+        const QString allowFile = far.path() + "/allow";
+        const QString pidPath = far.path() + "/ssh.pid";
+        const QString sshScript = fakeSsh(
+            far.path(),
+            "if [ ! -f '" + f + "/allow' ]; then exec sleep 30; fi\n"
+            "exec '" CREWD_PROGRAM "' --stdio --socket '" + f + "/remote.sock' --state '" + f + "/remote'\n");
+        qputenv("CREW_SSH", sshScript.toLocal8Bit());
+
+        const auto readPid = [&]() -> qint64 {
+            QFile pf(pidPath);
+            if (!pf.open(QIODevice::ReadOnly))
+                return 0;
+            return pf.readAll().trimmed().toLongLong();
+        };
+
+        // 1. A hung SSH handshake times out automatically, kills the stuck ssh
+        //    process, and reconnects once the network recovers.
+        Host host("far", Backend::sshCommand("far"), Backend::ssh("far"));
+        host.setConnectTimeoutMs(300);
+        host.start();
+        QTRY_VERIFY(readPid() > 0);
+        const qint64 hungPid = readPid();
+        QCOMPARE(host.status(), QString("connecting"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(host.status(), QString("offline"), 3000);
+        QVERIFY2(host.error().contains("Timed out", Qt::CaseInsensitive), qPrintable(host.error()));
+        QTRY_VERIFY_WITH_TIMEOUT(::kill(pid_t(hungPid), 0) != 0, 3000);
+
+        // Network returns: automatic retry connects without user intervention.
+        QVERIFY(write(allowFile, "ok"));
+        QTRY_VERIFY_WITH_TIMEOUT(host.connected(), 5000);
+        QVERIFY(host.supportsPing());
+
+        // 2. Manual retry() while a new attempt is actively hung in "connecting"
+        //    must kill the stuck ssh immediately instead of no-oping.
+        QFile::remove(allowFile);
+        QFile::remove(pidPath);
+        host.setConnectTimeoutMs(30000);
+        host.retry();
+        QTRY_VERIFY_WITH_TIMEOUT(readPid() > 0, 3000);
+        const qint64 stuckPid = readPid();
+        QCOMPARE(host.status(), QString("connecting"));
+
+        QVERIFY(write(allowFile, "ok"));
+        QFile::remove(pidPath);
+        host.retry();
+        QTRY_VERIFY_WITH_TIMEOUT(::kill(pid_t(stuckPid), 0) != 0, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(host.connected(), 5000);
+        QVERIFY(readPid() > 0 && readPid() != stuckPid);
+
+        // Clean up the remote crewd started by the test.
+        QProcess stop;
+        stop.start(QStringLiteral(CREWD_PROGRAM),
+                   {QStringLiteral("--stop"), QStringLiteral("--socket"), far.path() + "/remote.sock"});
+        stop.waitForFinished(3000);
+        qunsetenv("CREW_SSH");
+    }
+
+    void hostHeartbeatDetectsSilentDropAndNudgeWakesBackoff() {
+        QTemporaryDir far;
+        const QByteArray f = far.path().toUtf8();
+        const QString modeFile = far.path() + "/mode";
+        const QString pidPath = far.path() + "/ssh.pid";
+        const QString welcomePath = far.path() + "/welcome.bin";
+
+        // Build a raw length-prefixed CBOR welcome frame advertising ping support.
+        const QCborMap welcome{{"t", "welcome"}, {"v", wire::protocolVersion}, {"ping", true},
+                               {"id", "fake-remote-id"}, {"host", "far"}, {"home", far.path()}};
+        const QByteArray cbor = welcome.toCborValue().toCbor();
+        QByteArray frame;
+        const quint32 n = quint32(cbor.size());
+        frame.append(char((n >> 24) & 0xff));
+        frame.append(char((n >> 16) & 0xff));
+        frame.append(char((n >> 8) & 0xff));
+        frame.append(char(n & 0xff));
+        frame.append(cbor);
+        QVERIFY(write(welcomePath, frame));
+
+        const QString sshScript = fakeSsh(
+            far.path(),
+            "mode=$(cat '" + f + "/mode' 2>/dev/null || echo live)\n"
+            "if [ \"$mode\" = blackhole ]; then cat '" + f + "/welcome.bin'; exec sleep 30; fi\n"
+            "if [ \"$mode\" = fail ]; then echo 'No route to host' >&2; exit 255; fi\n"
+            "exec '" CREWD_PROGRAM "' --stdio --socket '" + f + "/remote.sock' --state '" + f + "/remote'\n");
+        qputenv("CREW_SSH", sshScript.toLocal8Bit());
+
+        // 1. Live crewd answers ping with pong, keeping an idle connection healthy.
+        QVERIFY(write(modeFile, "live"));
+        Host host("far", Backend::sshCommand("far"), Backend::ssh("far"));
+        host.setHeartbeatMs(100, 250);
+        host.start();
+        QTRY_VERIFY_WITH_TIMEOUT(host.connected(), 5000);
+        QVERIFY(host.supportsPing());
+        QTest::qWait(450);
+        QVERIFY(host.connected());
+
+        // 2. A silently blackholed connection (accepts welcome, never answers ping)
+        //    is caught by the heartbeat watchdog and torn down.
+        QVERIFY(write(modeFile, "blackhole"));
+        QFile::remove(pidPath);
+        host.retry();
+        QTRY_VERIFY_WITH_TIMEOUT(host.connected(), 3000);
+        QFile pf(pidPath);
+        QVERIFY(pf.open(QIODevice::ReadOnly));
+        const qint64 blackholePid = pf.readAll().trimmed().toLongLong();
+        pf.close();
+        QVERIFY(blackholePid > 0);
+
+        // Next attempts fail quickly so Host enters retry backoff.
+        bool sawTimeout = false;
+        QObject::connect(&host, &Host::stateChanged, &host, [&] {
+            if (host.status() == QLatin1String("offline")
+                && host.error().contains(QLatin1String("timed out"), Qt::CaseInsensitive)) {
+                sawTimeout = true;
+            }
+        });
+        QVERIFY(write(modeFile, "fail"));
+        QTRY_VERIFY_WITH_TIMEOUT(sawTimeout, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(::kill(pid_t(blackholePid), 0) != 0, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(host.status(), QString("offline"), 3000);
+
+        // 3. Switch back to live and call nudge(): reconnects immediately
+        //    without waiting out retry backoff.
+        QVERIFY(write(modeFile, "live"));
+        host.nudge(true);
+        QTRY_VERIFY_WITH_TIMEOUT(host.connected(), 3000);
+
+        QProcess stop;
+        stop.start(QStringLiteral(CREWD_PROGRAM),
+                   {QStringLiteral("--stop"), QStringLiteral("--socket"), far.path() + "/remote.sock"});
+        stop.waitForFinished(3000);
+        qunsetenv("CREW_SSH");
+    }
 };
 
 QTEST_MAIN(CrewTests)

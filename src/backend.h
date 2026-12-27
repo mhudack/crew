@@ -281,6 +281,7 @@ private:
     Host *addHostObject(Host *host);
     Host *hostByKey(const QString &key) const;
     void connectHostSignals(Host *host);
+    void nudgeRemoteHosts(bool networkChanged = false);
     void rebuild();
     void load();
     void save();

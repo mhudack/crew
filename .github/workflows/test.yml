@@ -25,7 +25,7 @@ jobs:
 
       - name: Install the dependencies
         # What CMakeLists.txt finds: Qt 6 (Quick, Controls, DBus, Test, WebSockets, Multimedia) and libvterm.
-        run: pacman -S --noconfirm --needed base-devel cmake pkgconf dbus qt6-base qt6-declarative qt6-websockets qt6-multimedia libvterm
+        run: pacman -S --noconfirm --needed base-devel cmake pkgconf dbus openssh qt6-base qt6-declarative qt6-websockets qt6-multimedia libvterm
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.

@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkInformation>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -222,6 +223,33 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
     refreshSshKey();
     updateSyncFlags();
     updateSshSetup();
+
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state == Qt::ApplicationActive)
+                nudgeRemoteHosts(false);
+        });
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
+    if (QNetworkInformation::loadDefaultBackend()) {
+        if (auto *net = QNetworkInformation::instance()) {
+            if (net->supports(QNetworkInformation::Feature::Reachability)) {
+                connect(net, &QNetworkInformation::reachabilityChanged, this,
+                        [this](QNetworkInformation::Reachability reachability) {
+                            if (reachability == QNetworkInformation::Reachability::Online
+                                || reachability == QNetworkInformation::Reachability::Site
+                                || reachability == QNetworkInformation::Reachability::Local) {
+                                nudgeRemoteHosts(true);
+                            }
+                        });
+            }
+            if (net->supports(QNetworkInformation::Feature::TransportMedium)) {
+                connect(net, &QNetworkInformation::transportMediumChanged, this,
+                        [this](QNetworkInformation::TransportMedium) { nudgeRemoteHosts(true); });
+            }
+        }
+    }
+#endif
 }
 
 Backend::~Backend() {
@@ -243,13 +271,20 @@ Backend::~Backend() {
 QStringList Backend::ssh(const QString &destination) {
     // Support user@host:port and user@[ipv6]:port from synced directories.
     const SshKey::Target parsed = SshKey::parseDestination(destination);
-    // Tests stand in for ssh.
+    // Tests stand in for ssh. Disable ControlMaster multiplexing so a dead
+    // shared control socket after a network roam can't wedge reconnects, bound
+    // TCP connect to 10s (instead of Linux's ~127s SYN timeout), and detect
+    // silent drops in 15s (5s x 3).
     QStringList args{qEnvironmentVariable("CREW_SSH", "ssh"),
                      "-T",
                      "-o", "BatchMode=yes",
                      "-o", "StrictHostKeyChecking=accept-new",
-                     "-o", "ServerAliveInterval=15",
-                     "-o", "ServerAliveCountMax=3"};
+                     "-o", "ControlMaster=no",
+                     "-o", "ControlPath=none",
+                     "-o", "ConnectTimeout=10",
+                     "-o", "ServerAliveInterval=5",
+                     "-o", "ServerAliveCountMax=3",
+                     "-o", "TCPKeepAlive=yes"};
     if (!parsed.port.isEmpty())
         args << "-p" << parsed.port;
     args << "--" << parsed.target;
@@ -272,6 +307,12 @@ QString Backend::remoteCommand() {
     return QStringLiteral(
         "sh -c 'p=$(\"${SHELL:-sh}\" -lc env </dev/null 2>/dev/null | sed -n \"s/^PATH=//p\" | tail -n 1); "
         "[ -n \"$p\" ] && PATH=$p; PATH=\"$HOME/.local/bin:/Applications/Crew.app/Contents/MacOS:$PATH\"; export PATH; exec crewd --stdio'");
+}
+
+void Backend::nudgeRemoteHosts(bool networkChanged) {
+    for (Host *host : std::as_const(m_hosts))
+        if (host && !host->isLocal())
+            host->nudge(networkChanged);
 }
 
 void Backend::connectHostSignals(Host *host) {
