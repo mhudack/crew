@@ -16,6 +16,7 @@ Rectangle {
     property string syncMessage: ""
     property bool syncFailed: false
     property bool showTokenField: false
+    property string sshCopiedTag: ""
 
     // Surface palette derived cleanly from the active light or dark theme.
     readonly property color sheetBg: win.bg
@@ -54,14 +55,30 @@ Rectangle {
         syncMessage = ""
         syncFailed = false
         showTokenField = false
+        sshCopiedTag = ""
         tokenField.text = ""
         clearHistory.armed = false
+        backend.refreshSshKey()
         if (sync.hubUrl.length)
             hubUrlField.text = sync.hubUrl
         prefillSelfAdd()
         flick.contentY = 0
         visible = true
         sheet.forceActiveFocus()
+    }
+
+    Timer {
+        id: sshCopiedReset
+        interval: 2000
+        onTriggered: settings.sshCopiedTag = ""
+    }
+
+    function copySshText(tag, text) {
+        if (!text.length)
+            return
+        backend.copy(text)
+        sshCopiedTag = tag
+        sshCopiedReset.restart()
     }
 
     function selectTab(tab) {
@@ -479,11 +496,12 @@ Rectangle {
                             readonly property bool showUpdateDot: modelData.id === "general" && updater.updateAvailable && updater.canAutoInstall
                             readonly property bool showSupDot: modelData.id === "supervisor"
                                 && (backend.supervisorState === "error" || backend.historyState !== "connected")
-                            readonly property bool showSyncDot: modelData.id === "sync" && (sync.signedIn || sync.error.length > 0)
+                            readonly property bool showSyncDot: modelData.id === "sync"
+                                && (sync.signedIn || sync.error.length > 0 || backend.authFailedHostCount > 0)
                             readonly property color dotColor:
                                 showUpdateDot ? theme.accent
                               : showSupDot ? (backend.supervisorState === "error" ? win.danger : win.amber)
-                              : (sync.error.length > 0 || backend.canMigrate || backend.needsSelfAdd) ? win.amber
+                              : (sync.error.length > 0 || backend.canMigrate || backend.needsSelfAdd || backend.authFailedHostCount > 0) ? win.amber
                               : theme.colors.green
 
                             objectName: "settingsTab:" + modelData.id
@@ -1742,6 +1760,149 @@ Rectangle {
                                 color: (settings.syncFailed || sync.error.length > 0) ? win.amber : win.dim
                                 font.pixelSize: 12
                                 wrapMode: Text.Wrap
+                            }
+
+                            // Scripted SSH key setup for remote computers (shown whenever remote
+                            // computers exist, and highlighted when any rejected this machine's key).
+                            CardTitle {
+                                visible: backend.sshSetupTargetCount > 0
+                                text: qsTr("SSH access")
+                            }
+                            Card {
+                                objectName: "sshSyncCard"
+                                visible: backend.sshSetupTargetCount > 0
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    spacing: 10
+
+                                    RowLabels {
+                                        objectName: "sshSyncHeader"
+                                        title: backend.authFailedHostCount > 0
+                                            ? qsTr("Authorize this computer")
+                                            : qsTr("This computer's SSH key")
+                                        subtitle: !backend.hasSshKey
+                                            ? qsTr("No SSH key found in ~/.ssh. Generate one so Crew can connect to your remote computers.")
+                                            : backend.authFailedHostCount > 0
+                                                ? qsTr("%1 didn't accept this computer's key (%2). Run the script below here or on a computer that already has SSH access.")
+                                                    .arg(backend.authFailedHostNames.join(", ")).arg(backend.sshKeyPath)
+                                                : qsTr("Using %1. Run this script to add this computer's key to your remote machines.")
+                                                    .arg(backend.sshKeyPath)
+                                    }
+                                    StatusPill {
+                                        objectName: "sshAuthFailedPill"
+                                        visible: backend.authFailedHostCount > 0
+                                        label: qsTr("%Ln need key", "", backend.authFailedHostCount)
+                                        dotColor: win.amber
+                                    }
+                                }
+
+                                RowDivider {}
+
+                                // No local SSH key yet: create ~/.ssh/id_ed25519 in one click.
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    visible: !backend.hasSshKey
+                                    spacing: 12
+
+                                    RowLabels {
+                                        title: qsTr("Create an ed25519 key")
+                                        subtitle: backend.sshKeyError.length > 0
+                                            ? backend.sshKeyError
+                                            : qsTr("Saves to ~/.ssh/id_ed25519 without overwriting existing keys.")
+                                        subtitleColor: backend.sshKeyError.length > 0 ? win.danger : win.faint
+                                    }
+                                    FlatButton {
+                                        objectName: "syncGenerateSshKey"
+                                        implicitHeight: 28
+                                        primary: true
+                                        label: qsTr("Generate SSH key")
+                                        onClicked: backend.generateSshKey()
+                                    }
+                                }
+
+                                // Key exists: show ready-to-run setup script and copy/retry controls.
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.margins: 12
+                                    Layout.leftMargin: 14
+                                    Layout.rightMargin: 14
+                                    visible: backend.hasSshKey
+                                    spacing: 10
+
+                                    Rectangle {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        Layout.preferredHeight: Math.min(132, Math.max(64, syncScriptEdit.implicitHeight + 16))
+                                        radius: win.smallRadius + 1
+                                        color: settings.fieldBg
+                                        border.width: 1
+                                        border.color: win.line
+                                        clip: true
+
+                                        Flickable {
+                                            anchors.fill: parent
+                                            anchors.margins: 8
+                                            clip: true
+                                            boundsBehavior: Flickable.StopAtBounds
+                                            contentWidth: width
+                                            contentHeight: syncScriptEdit.implicitHeight
+                                            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                            TextEdit {
+                                                id: syncScriptEdit
+                                                objectName: "syncSshScript"
+                                                width: parent.width
+                                                readOnly: true
+                                                selectByMouse: true
+                                                wrapMode: TextEdit.WrapAnywhere
+                                                text: backend.sshSetupScript
+                                                color: win.ink
+                                                selectionColor: theme.accent
+                                                selectedTextColor: theme.accentForeground
+                                                font.pixelSize: 11
+                                                font.family: theme.fixedFamily
+                                            }
+                                        }
+                                    }
+
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 8
+
+                                        FlatButton {
+                                            objectName: "syncCopySshScript"
+                                            implicitHeight: 28
+                                            primary: backend.authFailedHostCount > 0
+                                            label: settings.sshCopiedTag === "script"
+                                                ? qsTr("Copied script")
+                                                : qsTr("Copy setup script")
+                                            onClicked: settings.copySshText("script", backend.sshSetupScript)
+                                        }
+                                        FlatButton {
+                                            objectName: "syncCopyKeyCommand"
+                                            implicitHeight: 28
+                                            label: settings.sshCopiedTag === "remote"
+                                                ? qsTr("Copied command")
+                                                : qsTr("Copy remote command")
+                                            onClicked: settings.copySshText("remote", backend.sshRemoteCommand)
+                                        }
+                                        FlatButton {
+                                            objectName: "syncRetryAuthHosts"
+                                            implicitHeight: 28
+                                            visible: backend.authFailedHostCount > 0
+                                            label: qsTr("Retry all")
+                                            onClicked: backend.retryAuthFailedHosts()
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -13,6 +13,7 @@
 #include "config.h"
 #include "host.h"
 #include "session.h"
+#include "sshkey.h"
 #include "streammodel.h"
 #include "sync.h"
 
@@ -73,6 +74,17 @@ class Backend : public QObject {
     // Online Tailscale peers not yet added to Crew; empty when Tailscale isn't
     // available or running.
     Q_PROPERTY(QVariantList tailscaleHosts READ tailscaleHosts NOTIFY tailscaleHostsChanged)
+    // This computer's SSH public key, and scripted commands to authorize it on
+    // remote computers (especially right after syncing a new install).
+    Q_PROPERTY(bool hasSshKey READ hasSshKey NOTIFY sshKeyChanged)
+    Q_PROPERTY(QString sshPublicKey READ sshPublicKey NOTIFY sshKeyChanged)
+    Q_PROPERTY(QString sshKeyPath READ sshKeyPath NOTIFY sshKeyChanged)
+    Q_PROPERTY(QString sshKeyError READ sshKeyError NOTIFY sshKeyChanged)
+    Q_PROPERTY(QString sshRemoteCommand READ sshRemoteCommand NOTIFY sshKeyChanged)
+    Q_PROPERTY(int authFailedHostCount READ authFailedHostCount NOTIFY sshSetupChanged)
+    Q_PROPERTY(QStringList authFailedHostNames READ authFailedHostNames NOTIFY sshSetupChanged)
+    Q_PROPERTY(QString sshSetupScript READ sshSetupScript NOTIFY sshSetupChanged)
+    Q_PROPERTY(int sshSetupTargetCount READ sshSetupTargetCount NOTIFY sshSetupChanged)
 
 public:
     // Tests and look mode reach this computer's crewd over its socket;
@@ -134,6 +146,19 @@ public:
     QString localCrewdId() const { return m_localCrewdId; }
     QVariantList tailscaleHosts() const;
     Q_INVOKABLE void refreshTailscaleHosts();
+    bool hasSshKey() const { return m_sshKey.valid(); }
+    QString sshPublicKey() const { return m_sshKey.publicKey; }
+    QString sshKeyPath() const { return m_sshKey.displayPath; }
+    QString sshKeyError() const { return m_sshKeyError; }
+    QString sshRemoteCommand() const;
+    int authFailedHostCount() const;
+    QStringList authFailedHostNames() const;
+    QString sshSetupScript() const;
+    int sshSetupTargetCount() const;
+    Q_INVOKABLE QString sshCopyIdCommand(const QString &hostKey) const;
+    Q_INVOKABLE QString generateSshKey();
+    Q_INVOKABLE void refreshSshKey();
+    Q_INVOKABLE void retryAuthFailedHosts();
 
     // Starts an agent in a folder on a computer, and shows it once it's
     // there. `created` says what's wrong, or nothing when it started.
@@ -214,6 +239,8 @@ signals:
     void lastHostChanged();
     void syncStateChanged();
     void tailscaleHostsChanged();
+    void sshKeyChanged();
+    void sshSetupChanged();
     void created(const QString &error);
     // An agent has just begun to wait for the user.
     void blocked(QObject *session);
@@ -261,6 +288,8 @@ private:
     void reconcileDirectory();
     void restoreLocalHosts();
     void updateSyncFlags();
+    QList<SshKey::RemoteTarget> sshSetupTargets() const;
+    void updateSshSetup();
     void readLocalCrewdIdFromDisk(const QString &stateDirectory);
     QCborMap fleetAgentInfo(const Session *session) const;
     QCborArray fleetAgentsCbor() const;
@@ -323,6 +352,8 @@ private:
     QVariantList m_tailscaleHosts;
     QProcess *m_tailscaleProcess = nullptr;
     QTimer m_tailscaleTimeout;
+    SshKey::LocalKey m_sshKey;
+    QString m_sshKeyError;
     QStringList m_seenNotificationIds;
     NotificationHandler m_notificationHandler;
 };

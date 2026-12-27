@@ -219,7 +219,9 @@ Backend::Backend(const QString &stateDirectory, const QString &localSocket, QObj
             m_localIdFallback.start();
         reconcileDirectory();
     }
+    refreshSshKey();
     updateSyncFlags();
+    updateSshSetup();
 }
 
 Backend::~Backend() {
@@ -240,23 +242,7 @@ Backend::~Backend() {
 
 QStringList Backend::ssh(const QString &destination) {
     // Support user@host:port and user@[ipv6]:port from synced directories.
-    QString target = destination;
-    QString port;
-    static const QRegularExpression bracketedPort(QStringLiteral("^(.*@)?\\[([^\\]]+)\\]:(\\d+)$"));
-    static const QRegularExpression hostPort(QStringLiteral("^([^:]+):(\\d+)$"));
-    if (const QRegularExpressionMatch m = bracketedPort.match(destination); m.hasMatch()) {
-        const int p = m.captured(3).toInt();
-        if (p > 0 && p <= 65535) {
-            target = m.captured(1) + m.captured(2);
-            port = m.captured(3);
-        }
-    } else if (const QRegularExpressionMatch m = hostPort.match(destination); m.hasMatch()) {
-        const int p = m.captured(2).toInt();
-        if (p > 0 && p <= 65535) {
-            target = m.captured(1);
-            port = m.captured(2);
-        }
-    }
+    const SshKey::Target parsed = SshKey::parseDestination(destination);
     // Tests stand in for ssh.
     QStringList args{qEnvironmentVariable("CREW_SSH", "ssh"),
                      "-T",
@@ -264,9 +250,9 @@ QStringList Backend::ssh(const QString &destination) {
                      "-o", "StrictHostKeyChecking=accept-new",
                      "-o", "ServerAliveInterval=15",
                      "-o", "ServerAliveCountMax=3"};
-    if (!port.isEmpty())
-        args << "-p" << port;
-    args << "--" << target;
+    if (!parsed.port.isEmpty())
+        args << "-p" << parsed.port;
+    args << "--" << parsed.target;
     return args;
 }
 
@@ -339,7 +325,12 @@ void Backend::connectHostSignals(Host *host) {
     connect(host, &Host::stateChanged, this, [this, host] {
         sendMessagePolicy(host);
         syncSupervisorConfig();
+        if (host->authFailed() && !m_sshKey.valid())
+            refreshSshKey();
+        updateSshSetup();
     });
+    connect(host, &Host::nameChanged, this, &Backend::updateSshSetup);
+    connect(host, &Host::addressChanged, this, &Backend::updateSshSetup);
     connect(host, &Host::supervisorStatusChanged, this, &Backend::historyChanged);
     connect(host, &Host::messagesChanged, this, &Backend::approvalsChanged);
     connect(host, &Host::sessionMetaUpdated, this, &Backend::notePhase);
@@ -578,6 +569,96 @@ void Backend::refreshTailscaleHosts() {
     m_tailscaleTimeout.start();
     process->start(program, {QStringLiteral("status"), QStringLiteral("--json")});
 }
+
+QString Backend::sshRemoteCommand() const {
+    return SshKey::remoteAuthorizeCommand(m_sshKey.publicKey);
+}
+
+int Backend::authFailedHostCount() const {
+    int count = 0;
+    for (Host *host : m_hosts)
+        if (!host->isLocal() && host->authFailed())
+            ++count;
+    return count;
+}
+
+QStringList Backend::authFailedHostNames() const {
+    QStringList names;
+    for (Host *host : m_hosts)
+        if (!host->isLocal() && host->authFailed())
+            names << host->name();
+    return names;
+}
+
+QList<SshKey::RemoteTarget> Backend::sshSetupTargets() const {
+    QList<SshKey::RemoteTarget> authFailed;
+    QList<SshKey::RemoteTarget> allRemote;
+    for (Host *host : m_hosts) {
+        if (host->isLocal())
+            continue;
+        const QString dest = host->sshTarget();
+        if (dest.isEmpty())
+            continue;
+        const SshKey::RemoteTarget entry{host->name(), dest};
+        allRemote << entry;
+        if (host->authFailed())
+            authFailed << entry;
+    }
+    return !authFailed.isEmpty() ? authFailed : allRemote;
+}
+
+QString Backend::sshSetupScript() const {
+    if (!m_sshKey.valid())
+        return {};
+    return SshKey::multiHostSetupScript(m_sshKey.publicKey, sshSetupTargets());
+}
+
+int Backend::sshSetupTargetCount() const { return int(sshSetupTargets().size()); }
+
+QString Backend::sshCopyIdCommand(const QString &hostKey) const {
+    Host *h = hostByKey(hostKey);
+    if (!h || h->isLocal())
+        return {};
+    return SshKey::copyIdCommand(h->sshTarget(), m_sshKey.displayPath);
+}
+
+void Backend::refreshSshKey() {
+    const SshKey::LocalKey found = SshKey::findLocalKey();
+    const bool changed = found != m_sshKey || (found.valid() && !m_sshKeyError.isEmpty());
+    if (!changed)
+        return;
+    m_sshKey = found;
+    if (m_sshKey.valid())
+        m_sshKeyError.clear();
+    emit sshKeyChanged();
+    emit sshSetupChanged();
+}
+
+QString Backend::generateSshKey() {
+    QString error;
+    const SshKey::LocalKey created = SshKey::generateLocalKey(&error);
+    if (!created.valid()) {
+        if (error != m_sshKeyError) {
+            m_sshKeyError = error;
+            emit sshKeyChanged();
+        }
+        return error;
+    }
+    m_sshKey = created;
+    m_sshKeyError.clear();
+    emit sshKeyChanged();
+    emit sshSetupChanged();
+    retryAuthFailedHosts();
+    return {};
+}
+
+void Backend::retryAuthFailedHosts() {
+    for (Host *host : std::as_const(m_hosts))
+        if (!host->isLocal() && host->authFailed())
+            host->retry();
+}
+
+void Backend::updateSshSetup() { emit sshSetupChanged(); }
 
 QList<QObject *> Backend::sessions() const {
     QList<QObject *> list;
@@ -897,6 +978,7 @@ QString Backend::addHost(const QString &destination) {
         m_localConfigHosts << key;
     emit hostsChanged();
     emit tailscaleHostsChanged();
+    updateSshSetup();
     m_saveLater.start();
     return {};
 }
@@ -924,6 +1006,7 @@ void Backend::removeHost(const QString &key) {
     }
     emit hostsChanged();
     emit tailscaleHostsChanged();
+    updateSshSetup();
     rebuild();
     host->deleteLater();
     m_saveLater.start();
@@ -1145,6 +1228,7 @@ void Backend::reconcileDirectory() {
         }
         emit hostsChanged();
         emit tailscaleHostsChanged();
+        updateSshSetup();
         rebuild();
     }
     updateSyncFlags();
@@ -1189,6 +1273,7 @@ void Backend::restoreLocalHosts() {
         }
         emit hostsChanged();
         emit tailscaleHostsChanged();
+        updateSshSetup();
         rebuild();
     }
     updateSyncFlags();

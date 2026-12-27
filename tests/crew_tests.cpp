@@ -7380,6 +7380,517 @@ JSON
         QCOMPARE(desktopDelivered.last().title, QString("From CLI"));
         QCOMPARE(desktopDelivered.last().body, QString("Task complete."));
     }
+
+    void sshKeyDiscoveryGenerationAndSetupScripts() {
+        // 1. Destination parsing.
+        const auto plain = SshKey::parseDestination("mike@mini.tail.ts.net");
+        QCOMPARE(plain.target, QString("mike@mini.tail.ts.net"));
+        QCOMPARE(plain.port, QString());
+
+        const auto withPort = SshKey::parseDestination("dev@hetzner.tail.ts.net:2222");
+        QCOMPARE(withPort.target, QString("dev@hetzner.tail.ts.net"));
+        QCOMPARE(withPort.port, QString("2222"));
+
+        const auto ipv6Port = SshKey::parseDestination("dev@[fd7a::1]:2200");
+        QCOMPARE(ipv6Port.target, QString("dev@fd7a::1"));
+        QCOMPARE(ipv6Port.port, QString("2200"));
+
+        // 2. Auth error classification (distinguishes auth failures from host-key/network errors).
+        QVERIFY(SshKey::isAuthError("mike@mini: Permission denied (publickey)."));
+        QVERIFY(SshKey::isAuthError("Warning: Permanently added 'mini' to known hosts.\nmike@mini: Permission denied (publickey,password)."));
+        QVERIFY(SshKey::isAuthError("Received disconnect: Too many authentication failures"));
+        QVERIFY(SshKey::isAuthError("No more authentication methods to try."));
+        QVERIFY(!SshKey::isAuthError("Host key verification failed."));
+        QVERIFY(!SshKey::isAuthError("REMOTE HOST IDENTIFICATION HAS CHANGED!\nPermission denied"));
+        QVERIFY(!SshKey::isAuthError("ssh: connect to host mini port 22: No route to host"));
+        QVERIFY(!SshKey::isAuthError("sh: 1: exec: crewd: not found"));
+
+        // 3. Key discovery preference order and malformed key rejection.
+        QTemporaryDir keyDir;
+        QVERIFY(!SshKey::findLocalKey(keyDir.path()).valid());
+        QVERIFY(write(keyDir.path() + "/id_rsa.pub", "not-a-valid-key\n"));
+        QVERIFY(!SshKey::findLocalKey(keyDir.path()).valid());
+        QVERIFY(write(keyDir.path() + "/custom_key", "private"));
+        QVERIFY(write(keyDir.path() + "/custom_key.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICustom custom@host\n"));
+        QCOMPARE(SshKey::findLocalKey(keyDir.path()).publicKey,
+                 QString("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICustom custom@host"));
+        QVERIFY(write(keyDir.path() + "/id_rsa.pub", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQRsa rsa@host\n"));
+        QCOMPARE(SshKey::findLocalKey(keyDir.path()).publicKey,
+                 QString("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQRsa rsa@host"));
+        QVERIFY(write(keyDir.path() + "/id_ed25519.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd25519 ed@host\n"));
+        QCOMPARE(SshKey::findLocalKey(keyDir.path()).publicKey,
+                 QString("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd25519 ed@host"));
+
+        // 4. Key generation creates id_ed25519 (0700 dir) and never overwrites existing keys.
+        QTemporaryDir genDir;
+        const QString genSshDir = genDir.path() + "/ssh";
+        QString genErr;
+        const auto generated = SshKey::generateLocalKey(&genErr, genSshDir);
+        QVERIFY2(generated.valid(), qPrintable(genErr));
+        QVERIFY(generated.publicKey.startsWith("ssh-ed25519 "));
+        QCOMPARE(QFileInfo(genSshDir).permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup
+                                                       | QFileDevice::ExeGroup | QFileDevice::ReadOther
+                                                       | QFileDevice::WriteOther | QFileDevice::ExeOther),
+                 QFileDevice::Permissions());
+        const auto secondCall = SshKey::generateLocalKey(&genErr, genSshDir);
+        QCOMPARE(secondCall.publicKey, generated.publicKey);
+
+        // 5. ssh-copy-id formatting.
+        QCOMPARE(SshKey::copyIdCommand("mike@mini.tail.ts.net", "~/.ssh/id_ed25519.pub"),
+                 QString("ssh-copy-id -i ~/.ssh/id_ed25519.pub mike@mini.tail.ts.net"));
+        QCOMPARE(SshKey::copyIdCommand("dev@hetzner.tail.ts.net:2222", "~/.ssh/id_ed25519.pub"),
+                 QString("ssh-copy-id -i ~/.ssh/id_ed25519.pub -p 2222 dev@hetzner.tail.ts.net"));
+
+        // 6. Execute remoteAuthorizeCommand via /bin/sh: permissions, deduplication, missing trailing newline.
+        QTemporaryDir remoteHome;
+        const QString sampleKey = QStringLiteral("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey12345 crew@newbox");
+        const QString remoteCmd = SshKey::remoteAuthorizeCommand(sampleKey);
+        QVERIFY(!remoteCmd.isEmpty());
+        auto runInHome = [&](const QString &homeDir, const QString &cmd) -> int {
+            QProcess proc;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", homeDir);
+            proc.setProcessEnvironment(env);
+            proc.start("/bin/sh", {"-c", cmd});
+            return proc.waitForFinished(5000) && proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -1;
+        };
+        QCOMPARE(runInHome(remoteHome.path(), remoteCmd), 0);
+        // Running a second time must not duplicate the key.
+        QCOMPARE(runInHome(remoteHome.path(), remoteCmd), 0);
+        const QString authPath = remoteHome.path() + "/.ssh/authorized_keys";
+        QFile authFile(authPath);
+        QVERIFY(authFile.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(authFile.readAll()), sampleKey + "\n");
+        authFile.close();
+        QCOMPARE(QFileInfo(authPath).permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup
+                                                      | QFileDevice::ReadOther | QFileDevice::WriteOther),
+                 QFileDevice::Permissions());
+
+        // Handles an existing authorized_keys lacking a trailing newline.
+        QVERIFY(write(authPath, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldKey old@box"));
+        QCOMPARE(runInHome(remoteHome.path(), remoteCmd), 0);
+        QVERIFY(authFile.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(authFile.readAll()),
+                 QString("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldKey old@box\n") + sampleKey + "\n");
+        authFile.close();
+
+        // 7. Execute multiHostSetupScript via /bin/sh against a fake ssh across 2 hosts (incl. custom port).
+        QTemporaryDir multiDir;
+        QVERIFY(QDir(multiDir.path()).mkpath("home-mini"));
+        QVERIFY(QDir(multiDir.path()).mkpath("home-hetzner"));
+        const QString fakeSshPath = multiDir.path() + "/fake-ssh";
+        const QString logPath = multiDir.path() + "/calls.log";
+        QVERIFY(write(fakeSshPath,
+                      "#!/bin/sh\n"
+                      "echo \"$*\" >> '" + logPath.toUtf8() + "'\n"
+                      "port=''\n"
+                      "while [ \"$#\" -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    -o) shift 2 ;;\n"
+                      "    -p) port=\"$2\"; shift 2 ;;\n"
+                      "    --) shift; break ;;\n"
+                      "    *) break ;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "dest=\"$1\"; cmd=\"$2\"\n"
+                      "case \"$dest\" in\n"
+                      "  mike@mini.tail.ts.net)\n"
+                      "    HOME='" + multiDir.path().toUtf8() + "/home-mini' exec sh -c \"$cmd\"\n"
+                      "    ;;\n"
+                      "  dev@hetzner.tail.ts.net)\n"
+                      "    [ \"$port\" = \"2222\" ] || exit 9\n"
+                      "    HOME='" + multiDir.path().toUtf8() + "/home-hetzner' exec sh -c \"$cmd\"\n"
+                      "    ;;\n"
+                      "  *)\n"
+                      "    exit 255\n"
+                      "    ;;\n"
+                      "esac\n"));
+        QFile::setPermissions(fakeSshPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString script = SshKey::multiHostSetupScript(
+            sampleKey, {{"Mini PC", "mike@mini.tail.ts.net"}, {"Hetzner", "dev@hetzner.tail.ts.net:2222"}});
+        QVERIFY(script.contains(sampleKey));
+        QVERIFY(script.contains("-p 2222"));
+
+        QProcess runScript;
+        QProcessEnvironment scriptEnv = QProcessEnvironment::systemEnvironment();
+        scriptEnv.insert("CREW_SSH", fakeSshPath);
+        runScript.setProcessEnvironment(scriptEnv);
+        runScript.start("/bin/sh", {"-c", script});
+        QVERIFY(runScript.waitForFinished(5000));
+        QCOMPARE(runScript.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(runScript.exitCode(), 0);
+        const QString stdoutText = QString::fromUtf8(runScript.readAllStandardOutput());
+        QVERIFY2(stdoutText.contains("Done: 2 succeeded, 0 failed."), qPrintable(stdoutText));
+
+        for (const QString &sub : {QString("home-mini"), QString("home-hetzner")}) {
+            QFile f(multiDir.path() + "/" + sub + "/.ssh/authorized_keys");
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(f.readAll()), sampleKey + "\n");
+        }
+
+        // Partial failure still authorizes remaining hosts and exits non-zero.
+        const QString partialScript = SshKey::multiHostSetupScript(
+            sampleKey, {{"Unreachable", "bad@nowhere.invalid"}, {"Mini PC", "mike@mini.tail.ts.net"}});
+        QProcess runPartial;
+        runPartial.setProcessEnvironment(scriptEnv);
+        runPartial.start("/bin/sh", {"-c", partialScript});
+        QVERIFY(runPartial.waitForFinished(5000));
+        QCOMPARE(runPartial.exitCode(), 1);
+        QVERIFY(QString::fromUtf8(runPartial.readAllStandardOutput()).contains("Done: 1 succeeded, 1 failed."));
+    }
+
+    void newInstallSyncSshKeySetupFlow() {
+        const bool hadSsh = qEnvironmentVariableIsSet("CREW_SSH");
+        const QByteArray savedSsh = qgetenv("CREW_SSH");
+        const bool hadSshDir = qEnvironmentVariableIsSet("CREW_SSH_DIR");
+        const QByteArray savedSshDir = qgetenv("CREW_SSH_DIR");
+        const bool hadTailscale = qEnvironmentVariableIsSet("CREW_TAILSCALE");
+        const QByteArray savedTailscale = qgetenv("CREW_TAILSCALE");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (hadSsh)
+                qputenv("CREW_SSH", savedSsh);
+            else
+                qunsetenv("CREW_SSH");
+            if (hadSshDir)
+                qputenv("CREW_SSH_DIR", savedSshDir);
+            else
+                qunsetenv("CREW_SSH_DIR");
+            if (hadTailscale)
+                qputenv("CREW_TAILSCALE", savedTailscale);
+            else
+                qunsetenv("CREW_TAILSCALE");
+        });
+        qputenv("CREW_TAILSCALE", "/bin/false");
+
+        QTemporaryDir envDir;
+        const QString localSshDir = envDir.path() + "/local-ssh";
+        QVERIFY(QDir(envDir.path()).mkpath("remote-mini"));
+        QVERIFY(QDir(envDir.path()).mkpath("remote-hetzner"));
+        qputenv("CREW_SSH_DIR", localSshDir.toUtf8());
+
+        // Fake ssh:
+        // - When invoked by the generated setup script (remote cmd writes authorized_keys),
+        //   runs that command against the target's simulated $HOME.
+        // - When invoked by Crew (`crewd --stdio`), checks whether local-ssh/id_ed25519.pub
+        //   is in that target's authorized_keys; rejects with Permission denied until added,
+        //   then launches a real crewd --stdio!
+        const QString fakeSshPath = envDir.path() + "/ssh";
+        const QByteArray base = envDir.path().toUtf8();
+        QVERIFY(write(fakeSshPath,
+                      "#!/bin/sh\n"
+                      "port=''\n"
+                      "while [ \"$#\" -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    -T) shift ;;\n"
+                      "    -o) shift 2 ;;\n"
+                      "    -p) port=\"$2\"; shift 2 ;;\n"
+                      "    --) shift; break ;;\n"
+                      "    *) break ;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "dest=\"$1\"; cmd=\"$2\"\n"
+                      "case \"$dest\" in\n"
+                      "  mike@mini.tail.ts.net)\n"
+                      "    rhome='" + base + "/remote-mini'\n"
+                      "    rsock='" + base + "/mini.sock'\n"
+                      "    rstate='" + base + "/mini-state'\n"
+                      "    ;;\n"
+                      "  dev@hetzner.tail.ts.net)\n"
+                      "    [ \"$port\" = \"2222\" ] || { echo 'wrong port' >&2; exit 255; }\n"
+                      "    rhome='" + base + "/remote-hetzner'\n"
+                      "    rsock='" + base + "/hetzner.sock'\n"
+                      "    rstate='" + base + "/hetzner-state'\n"
+                      "    ;;\n"
+                      "  *)\n"
+                      "    echo \"ssh: unknown host $dest\" >&2; exit 255 ;;\n"
+                      "esac\n"
+                      "case \"$cmd\" in\n"
+                      "  *authorized_keys*)\n"
+                      "    HOME=\"$rhome\" exec sh -c \"$cmd\"\n"
+                      "    ;;\n"
+                      "esac\n"
+                      "pub='" + base + "/local-ssh/id_ed25519.pub'\n"
+                      "auth=\"$rhome/.ssh/authorized_keys\"\n"
+                      "if [ ! -f \"$pub\" ] || [ ! -f \"$auth\" ] || ! grep -qxF \"$(cat \"$pub\")\" \"$auth\" 2>/dev/null; then\n"
+                      "  echo \"$dest: Permission denied (publickey).\" >&2\n"
+                      "  exit 255\n"
+                      "fi\n"
+                      "export CREW_SCOPE=0\n"
+                      "exec '" CREWD_PROGRAM "' --stdio --socket \"$rsock\" --state \"$rstate\"\n"));
+        QFile::setPermissions(fakeSshPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("CREW_SSH", fakeSshPath.toUtf8());
+
+        FakeHub hub;
+        hub.version = 1;
+        hub.computers = QJsonArray{
+            QJsonObject{{"id", "mini-uuid"}, {"name", "Mini PC"}, {"address", "mike@mini.tail.ts.net"}},
+            QJsonObject{{"id", "hetzner-uuid"}, {"name", "Hetzner"}, {"address", "dev@hetzner.tail.ts.net:2222"}},
+        };
+
+        QTemporaryDir uiDir;
+        Translator translator(uiDir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        const auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Theme theme(uiDir.path());
+        Rig rig;
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        QVERIFY(!backend.hasSshKey());
+
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // Sign into Sync on this new install: both remote computers fail SSH auth.
+        QCOMPARE(backend.sync()->configureToken(hub.url(), hub.expectedToken), QString());
+        QTRY_COMPARE(backend.hosts().size(), 3);
+        auto *mini = qobject_cast<Host *>(backend.host("mini-uuid"));
+        auto *hetzner = qobject_cast<Host *>(backend.host("hetzner-uuid"));
+        QVERIFY(mini && hetzner);
+        QTRY_VERIFY(mini->authFailed());
+        QTRY_VERIFY(hetzner->authFailed());
+        QCOMPARE(backend.authFailedHostCount(), 2);
+        QCOMPARE(mini->error(), QString("Mini PC didn't accept this computer's SSH key."));
+        QCOMPARE(hetzner->error(), QString("Hetzner didn't accept this computer's SSH key."));
+
+        // Open HostPage for Mini PC: offers Generate SSH key since ~/.ssh has none.
+        QMetaObject::invokeMethod(window, "showHost", Q_ARG(QVariant, QVariant::fromValue(static_cast<QObject *>(mini))));
+        auto *hostPage = item(window->contentItem(), "hostPage");
+        auto *genBtn = item(window->contentItem(), "hostGenerateSshKey");
+        auto *sshCard = item(window->contentItem(), "hostSshSetupCard");
+        QVERIFY(hostPage && genBtn && sshCard);
+        QTRY_VERIFY(hostPage->isVisible());
+        QTRY_VERIFY(genBtn->isVisible());
+        QVERIFY(!sshCard->isVisible());
+
+        // Generate key directly from HostPage: card appears with copy-id, remote command, and multi-host script.
+        QMetaObject::invokeMethod(genBtn, "clicked");
+        QTRY_VERIFY(backend.hasSshKey());
+        QTRY_VERIFY(mini->authFailed()); // Retried automatically, still not authorized remotely yet.
+        QTRY_VERIFY(sshCard->isVisible());
+        QVERIFY(!genBtn->isVisible());
+        QCOMPARE(item(window->contentItem(), "hostCopyIdCommand")->property("text").toString(),
+                 backend.sshCopyIdCommand("mini-uuid"));
+        QVERIFY(item(window->contentItem(), "hostCopyIdCommand")->property("text").toString()
+                    .contains("mike@mini.tail.ts.net"));
+        QCOMPARE(item(window->contentItem(), "hostRemoteKeyCommand")->property("text").toString(),
+                 backend.sshRemoteCommand());
+        QVERIFY(item(window->contentItem(), "hostCopyAllScript")->isVisible());
+
+        // Jump straight to Settings -> Sync via "Sync setup…": script covers both computers.
+        QMetaObject::invokeMethod(item(window->contentItem(), "hostOpenSyncSetup"), "clicked");
+        auto *settings = item(window->contentItem(), "settings");
+        auto *syncCard = item(window->contentItem(), "sshSyncCard");
+        auto *syncScript = item(window->contentItem(), "syncSshScript");
+        auto *authPill = item(window->contentItem(), "sshAuthFailedPill");
+        auto *retryAll = item(window->contentItem(), "syncRetryAuthHosts");
+        QVERIFY(settings && syncCard && syncScript && authPill && retryAll);
+        QTRY_VERIFY(settings->isVisible());
+        QTRY_VERIFY(syncCard->isVisible());
+        QVERIFY(authPill->isVisible());
+        QVERIFY(retryAll->isVisible());
+        const QString script = syncScript->property("text").toString();
+        QVERIFY(script.contains(backend.sshPublicKey()));
+        QVERIFY(script.contains("mike@mini.tail.ts.net"));
+        QVERIFY(script.contains("dev@hetzner.tail.ts.net"));
+        QVERIFY(script.contains("-p 2222"));
+
+        // Execute the exact script Crew generated, then click Retry all -> both computers connect!
+        QProcess runSetup;
+        runSetup.start("/bin/sh", {"-c", script});
+        QVERIFY(runSetup.waitForFinished(5000));
+        QCOMPARE(runSetup.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(runSetup.exitCode(), 0);
+
+        QMetaObject::invokeMethod(retryAll, "clicked");
+        QTRY_VERIFY_WITH_TIMEOUT(mini->connected(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(hetzner->connected(), 10000);
+        QVERIFY(!mini->authFailed());
+        QVERIFY(!hetzner->authFailed());
+        QCOMPARE(backend.authFailedHostCount(), 0);
+        QTRY_VERIFY(!authPill->isVisible());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        delete window;
+        rig.backend.reset();
+        stopCrewd(envDir.path() + "/mini.sock");
+        stopCrewd(envDir.path() + "/hetzner.sock");
+    }
+
+    void sidebarVerticalTabsLayoutAndNoAutoBadge() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        const auto removeTranslator = qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
+        Theme theme(dir.path());
+        Rig rig({{"claude", {"/bin/sh", "-c", "cat"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+
+        // Start a skipPermissions ("auto") agent so we prove Auto is NOT shown in the sidebar.
+        backend.create("local", "claude", dir.path(), "SidebarTab", true);
+        QTRY_COMPARE(backend.sessions().size(), 1);
+        auto *session = backend.session(0);
+        QVERIFY(session && session->skipPermissions());
+
+        BackendAgents voiceAgents(&backend);
+        Voice::Options voiceOptions;
+        voiceOptions.audio = false;
+        Voice voice(&voiceAgents, voiceOptions);
+        Updater::Options updaterOpts;
+        updaterOpts.config = backend.config();
+        updaterOpts.autoSchedule = false;
+        auto *updater = new Updater(updaterOpts, &voice);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", backend.sync());
+        engine.rootContext()->setContextProperty("voice", &voice);
+        engine.rootContext()->setContextProperty("updater", updater);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *tab = item(window->contentItem(), "sidebarTab:0");
+        auto *nameItem = item(window->contentItem(), "sessionName:0");
+        auto *stateItem = item(window->contentItem(), "sessionState:0");
+        auto *metaRow = item(window->contentItem(), "sessionMetaRow:0");
+        auto *hostBadge = item(window->contentItem(), "sessionHostBadge:0");
+        auto *agentType = item(window->contentItem(), "sessionAgentType:0");
+        QTRY_VERIFY(tab && tab->isVisible());
+        QVERIFY(nameItem && stateItem && metaRow && hostBadge && agentType);
+        QTRY_VERIFY(stateItem->isVisible());
+        QVERIFY(hostBadge->isVisible());
+        QVERIFY(agentType->isVisible());
+        QCOMPARE(agentType->property("text").toString(), QString("Claude Code"));
+
+        // State pill is top-right of the tab, beside the name.
+        const QPointF namePos = nameItem->mapToScene(QPointF(0, 0));
+        const QPointF statePos = stateItem->mapToScene(QPointF(0, 0));
+        const QPointF metaPos = metaRow->mapToScene(QPointF(0, 0));
+        QVERIFY2(statePos.x() > namePos.x(), qPrintable(QString("state.x=%1 name.x=%2").arg(statePos.x()).arg(namePos.x())));
+        QVERIFY2(qAbs(statePos.y() - namePos.y()) < 10.0,
+                 qPrintable(QString("state.y=%1 name.y=%2").arg(statePos.y()).arg(namePos.y())));
+        // Machine and agent / harness type sit directly under the name.
+        QVERIFY2(metaPos.y() > namePos.y() + 8.0,
+                 qPrintable(QString("meta.y=%1 name.y=%2").arg(metaPos.y()).arg(namePos.y())));
+
+        // "auto" must not appear anywhere inside the sidebar tab even with skipPermissions enabled.
+        for (QQuickItem *child : tab->findChildren<QQuickItem *>()) {
+            const QVariant t = child->property("text");
+            if (t.isValid())
+                QVERIFY2(t.toString().compare(QLatin1String("auto"), Qt::CaseInsensitive) != 0,
+                         "Unexpected 'auto' label found in sidebar tab");
+        }
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        delete window;
+    }
+
+#ifndef Q_OS_MACOS
+    void linuxOmarchyCopyAndPasteInTerminal() {
+        QTemporaryDir dir;
+        // Print a known line, trap SIGINT so we can detect whether ^C was sent to the agent.
+        Rig rig({{"claude",
+                  {"/bin/sh", "-c",
+                   "trap 'printf \"GOT_SIGINT\\n\"' INT; printf 'COPY_THIS_LINE\\n'; while IFS= read -r l; do printf 'ECHO:%s\\n' \"$l\"; done"}}});
+        Backend &backend = *rig.backend;
+        QTRY_VERIFY(rig.local()->connected());
+        backend.create("local", "claude", dir.path(), "ClipTest");
+        QTRY_COMPARE(backend.sessions().size(), 1);
+        Session *s = backend.session(0);
+        QVERIFY(s);
+
+        TerminalView view;
+        view.setSize(QSizeF(800, 400));
+        view.setSession(s);
+        QTRY_VERIFY(screen(s).contains("COPY_THIS_LINE"));
+
+        auto *cb = QGuiApplication::clipboard();
+        QVERIFY(cb);
+        cb->setText("stale-clipboard");
+
+        // Drag-select the first line ("COPY_THIS_LINE").
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(2, 4), QPointF(2, 4),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, QPointF(300, 4), QPointF(300, 4),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(300, 4), QPointF(300, 4),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&view, &press);
+        QCoreApplication::sendEvent(&view, &move);
+        QCoreApplication::sendEvent(&view, &release);
+        QVERIFY(view.hasSelection());
+        QVERIFY(view.selectedText().contains("COPY_THIS_LINE"));
+
+        // Pressing Ctrl+C (what Omarchy Super+C sends) copies the selection and does NOT send SIGINT.
+        QKeyEvent ctrlC1(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&view, &ctrlC1);
+        QVERIFY(ctrlC1.isAccepted());
+        QVERIFY(cb->text().contains("COPY_THIS_LINE"));
+        // Selection stays intact so repeated Cmd+C / Ctrl+C presses keep copying instead of interrupting.
+        QVERIFY(view.hasSelection());
+        QKeyEvent ctrlC2(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier | Qt::MetaModifier);
+        QCoreApplication::sendEvent(&view, &ctrlC2);
+        QVERIFY(ctrlC2.isAccepted());
+        QTest::qWait(150);
+        QVERIFY(!screen(s).contains("GOT_SIGINT"));
+
+        // Ctrl+V with MetaModifier still held (Omarchy Super+V) pastes cleanly into the agent.
+        cb->setText("omarchy-super-v");
+        QKeyEvent superCtrlV(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier | Qt::MetaModifier);
+        QCoreApplication::sendEvent(&view, &superCtrlV);
+        QVERIFY(superCtrlV.isAccepted());
+        s->writeRaw("\r");
+        QTRY_VERIFY(screen(s).contains("ECHO:omarchy-super-v"));
+
+        // With NO selection, Super+Ctrl+C still does not send SIGINT, while plain Ctrl+C does.
+        QVERIFY(!view.hasSelection());
+        QKeyEvent superCtrlC(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier | Qt::MetaModifier);
+        QCoreApplication::sendEvent(&view, &superCtrlC);
+        QVERIFY(superCtrlC.isAccepted());
+        QTest::qWait(150);
+        QVERIFY(!screen(s).contains("GOT_SIGINT"));
+
+        QKeyEvent plainCtrlC(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&view, &plainCtrlC);
+        QVERIFY(plainCtrlC.isAccepted());
+        QTRY_VERIFY(screen(s).contains("GOT_SIGINT"));
+    }
+#endif
 };
 
 QTEST_MAIN(CrewTests)

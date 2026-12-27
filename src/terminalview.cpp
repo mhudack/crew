@@ -918,7 +918,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) 
 }
 
 void TerminalView::keyPressEvent(QKeyEvent *event) {
-    if (!m_session || !m_session->running()) {
+    if (!m_session) {
         event->ignore();
         return;
     }
@@ -927,6 +927,34 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
 
     // Cmd is for the app, never the agent: one with no shortcut does nothing.
     if (appKey != Qt::NoModifier && (mods & appKey)) {
+        event->ignore();
+        return;
+    }
+
+#ifndef Q_OS_MACOS
+    // On Linux/Omarchy, Super+C and Super+V inject Ctrl+C and Ctrl+V (or
+    // Ctrl+Shift+C / Ctrl+Shift+V if tagged as a terminal), sometimes while
+    // Super (MetaModifier) is still physically held. Mask out Meta/Keypad
+    // noise when matching clipboard chords.
+    const Qt::KeyboardModifiers clipMods = mods & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier);
+    const bool isExplicitCopy =
+        (clipMods == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_C)
+        || (clipMods == Qt::ControlModifier && event->key() == Qt::Key_Insert);
+    const bool isSelectionCopy =
+        clipMods == Qt::ControlModifier && event->key() == Qt::Key_C && m_hasSelection;
+    if (isExplicitCopy || isSelectionCopy) {
+        copy();
+        event->accept();
+        return;
+    }
+    // Never forward Super+Ctrl+C as ^C interrupt when nothing is selected.
+    if (clipMods == Qt::ControlModifier && (mods & Qt::MetaModifier) && event->key() == Qt::Key_C) {
+        event->accept();
+        return;
+    }
+#endif
+
+    if (!m_session->running()) {
         event->ignore();
         return;
     }
@@ -950,25 +978,30 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
         }
     }
 
-    // Ctrl+V in the terminal pastes from the clipboard (copied image files,
-    // plain text, or screenshots). On Linux/Omarchy, Super+V sends Ctrl+V to
-    // Crew; handling text here prevents raw ^V from reaching agents (which
-    // treat ^V as image-only paste and report "No image found"). On macOS,
-    // Cmd+V is universal paste (via Main.qml Shortcut) and physical Ctrl+V
-    // stays image-only so raw ^V still works for text.
-    if (mods == controlKey && event->key() == Qt::Key_V) {
+    // Paste from the clipboard (copied image files, plain text, or screenshots).
+    // On Linux/Omarchy, Super+V sends Ctrl+V (or Ctrl+Shift+V); handling it here
+    // prevents raw ^V from reaching agents (which treat ^V as image-only paste).
+    // On macOS, Cmd+V is universal paste (via Main.qml Shortcut) and physical
+    // Ctrl+V stays image-only so raw ^V still works for text.
 #ifdef Q_OS_MACOS
+    if (mods == controlKey && event->key() == Qt::Key_V) {
         const QClipboard *cb = QGuiApplication::clipboard();
         if (cb && cb->text().isEmpty() && pasteClipboard(true)) {
             event->accept();
             return;
         }
+    }
 #else
+    const bool isPaste =
+        (clipMods == Qt::ControlModifier && event->key() == Qt::Key_V)
+        || (clipMods == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_V)
+        || (clipMods == Qt::ShiftModifier && event->key() == Qt::Key_Insert);
+    if (isPaste) {
         pasteClipboard(false);
         event->accept();
         return;
-#endif
     }
+#endif
 
     VTermKey key = VTERM_KEY_NONE;
     switch (event->key()) {

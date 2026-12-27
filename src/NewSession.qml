@@ -491,6 +491,17 @@ Rectangle {
                 onClicked: dialog.hostObject.install()
             }
 
+            FlatButton {
+                objectName: "newSessionFixSsh"
+                visible: !dialog.addingHost && !!dialog.hostObject && dialog.hostObject.authFailed
+                label: qsTr("Set up SSH key")
+                onClicked: {
+                    const target = dialog.hostObject
+                    dialog.close()
+                    win.showHost(target)
+                }
+            }
+
             Text {
                 Layout.topMargin: 4
                 text: qsTr("Folder")

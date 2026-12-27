@@ -20,6 +20,8 @@ Rectangle {
     property int dragTo: -1
     // Show each agent's machine as a row badge once there's more than one computer.
     readonly property bool multiHost: backend.hosts.length > 1
+    // Uniform vertical tab height (including outer spacing) for list and drag math.
+    readonly property int tabHeight: 68
 
     // Disconnected or connecting computers with no agents yet stay visible in
     // the footer so the user can open HostPage to retry, install crewd, or remove.
@@ -250,9 +252,9 @@ Rectangle {
                     if (from < 0 || dragged || !shown)
                         return 0
                     if (from < index && index <= to)
-                        return -52
+                        return -sidebar.tabHeight
                     if (to <= index && index < from)
-                        return 52
+                        return sidebar.tabHeight
                     return 0
                 }
 
@@ -266,13 +268,20 @@ Rectangle {
                     : phase === "unread" ? qsTr("Done")
                     : !session.started ? qsTr("New")
                     : !session.running ? qsTr("Stopped")
-                    : ""
+                    : qsTr("Idle")
                 readonly property color stateColor: !session.reachable ? win.faint
                     : failed ? win.danger
                     : waiting ? win.amber
                     : phase === "working" ? theme.colors.green
                     : phase === "unread" ? win.unread
                     : win.faint
+                readonly property color stateBg: waiting ? Qt.alpha(win.amber, 0.20)
+                    : failed ? Qt.alpha(win.danger, 0.16)
+                    : phase === "working" ? Qt.alpha(theme.colors.green, 0.16)
+                    : phase === "unread" ? Qt.alpha(win.unread, 0.16)
+                    : Qt.alpha(win.ink, 0.07)
+                readonly property bool hasNotableActivity: !session.reachable || session.error.length > 0
+                    || waiting || session.title.length > 0
                 readonly property string activityText: !session.reachable ? win.hostReason(session.host)
                     : session.error.length ? session.error
                     : waiting ? (session.message.length ? session.message
@@ -281,16 +290,13 @@ Rectangle {
                                  : session.kind === "auth" ? qsTr("Needs you to sign in")
                                  : qsTr("Waiting for you"))
                     : session.title.length ? session.title
-                    : !session.started ? qsTr("Not started")
-                    : !session.running ? qsTr("Exited")
-                    : phase === "working" ? qsTr("Working…")
-                    : phase === "unread" ? qsTr("Finished")
-                    : qsTr("Idle")
+                    : session.displayDirectory
                 // A shake, once, when the agent begins to wait for you.
                 property real shakeX: 0
 
+                objectName: "sidebarTab:" + entry.index
                 width: list.width
-                height: shown ? 52 : 0
+                height: shown ? sidebar.tabHeight : 0
                 visible: shown
                 z: dragged ? 2 : 0
                 transform: Translate {
@@ -316,35 +322,40 @@ Rectangle {
                     function onBlocked() { if (!entry.dragged) shake.restart() }
                 }
 
+                // Vertical tab card matching AgentTabBar's elevated tab look.
                 Rectangle {
                     id: rowBg
                     anchors.fill: parent
-                    anchors.leftMargin: 6
-                    anchors.rightMargin: 6
-                    anchors.topMargin: 1
-                    anchors.bottomMargin: 1
-                    radius: win.smallRadius
-                    color: entry.dragged ? win.raised
-                        : entry.chosen ? Qt.alpha(theme.accent, 0.14)
-                        : entry.waiting ? Qt.alpha(win.amber, hover.hovered && sidebar.dragFrom < 0 ? 0.14 : 0.08)
-                        : entry.failed ? Qt.alpha(win.danger, hover.hovered && sidebar.dragFrom < 0 ? 0.13 : 0.07)
-                        : hover.hovered && sidebar.dragFrom < 0 ? win.raised : "transparent"
-                    border.width: entry.dragged || entry.waiting ? 1 : 0
-                    border.color: entry.dragged ? win.line : Qt.alpha(win.amber, 0.35)
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    anchors.topMargin: 3
+                    anchors.bottomMargin: 3
+                    radius: Math.min(7, theme.radius)
+                    color: entry.chosen || entry.dragged ? win.bg
+                        : entry.waiting ? Qt.alpha(win.amber, hover.hovered && sidebar.dragFrom < 0 ? 0.16 : 0.10)
+                        : entry.failed ? Qt.alpha(win.danger, hover.hovered && sidebar.dragFrom < 0 ? 0.15 : 0.08)
+                        : hover.hovered && sidebar.dragFrom < 0 ? win.raised
+                        : Qt.alpha(theme.foreground, theme.light ? 0.03 : 0.035)
+                    border.width: 1
+                    border.color: entry.waiting ? Qt.alpha(win.amber, entry.chosen ? 0.55 : 0.40)
+                        : entry.failed ? Qt.alpha(win.danger, entry.chosen ? 0.50 : 0.35)
+                        : entry.chosen || entry.dragged ? Qt.alpha(theme.foreground, theme.light ? 0.14 : 0.20)
+                        : hover.hovered && sidebar.dragFrom < 0 ? win.line
+                        : Qt.alpha(theme.foreground, theme.light ? 0.07 : 0.08)
 
-                    // Left status accent rail for instant visual scanning.
+                    // Left tab indicator rail for active / attention / live state.
                     Rectangle {
                         anchors.left: parent.left
-                        anchors.leftMargin: 2
+                        anchors.leftMargin: 3
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 2.5
-                        height: parent.height - 12
-                        radius: 1.25
+                        width: 3
+                        height: parent.height - 14
+                        radius: 1.5
                         color: entry.waiting ? win.amber
                             : entry.failed ? win.danger
                             : entry.chosen ? theme.accent
                             : entry.phase === "unread" ? win.unread
-                            : entry.phase === "working" ? Qt.alpha(theme.colors.green, 0.7)
+                            : entry.phase === "working" ? Qt.alpha(theme.colors.green, 0.75)
                             : "transparent"
                     }
                 }
@@ -353,11 +364,11 @@ Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: rowBg.left
                     anchors.right: rowBg.right
-                    anchors.leftMargin: 10
+                    anchors.leftMargin: 11
                     anchors.rightMargin: 9
-                    spacing: 1
+                    spacing: 3
 
-                    // Tier 1: Status dot + Name + explicit state label (when noteworthy).
+                    // Row 1: Status dot + Name on left, State pill top-right.
                     RowLayout {
                         width: parent.width
                         spacing: 6
@@ -368,10 +379,11 @@ Rectangle {
                         }
 
                         Text {
+                            objectName: "sessionName:" + entry.index
                             Layout.fillWidth: true
                             visible: !entry.editing
                             text: entry.session.name
-                            color: entry.chosen ? theme.accent : win.ink
+                            color: entry.chosen || entry.waiting ? win.ink : (hover.hovered ? win.ink : win.dim)
                             font.pixelSize: 13
                             font.weight: entry.chosen || entry.waiting || entry.phase === "unread" ? Font.DemiBold : Font.Medium
                             elide: Text.ElideRight
@@ -395,59 +407,38 @@ Rectangle {
                         }
 
                         Rectangle {
-                            visible: !entry.editing && entry.waiting
-                            implicitWidth: waitLabel.implicitWidth + 8
-                            implicitHeight: 15
-                            radius: 7.5
-                            color: Qt.alpha(win.amber, 0.20)
+                            objectName: "sessionState:" + entry.index
+                            visible: !entry.editing && entry.stateLabel.length > 0
+                            Layout.alignment: Qt.AlignTop | Qt.AlignRight
+                            implicitWidth: stateLabelText.implicitWidth + 10
+                            implicitHeight: 16
+                            radius: 8
+                            color: entry.stateBg
                             Text {
-                                id: waitLabel
+                                id: stateLabelText
                                 anchors.centerIn: parent
                                 text: entry.stateLabel
-                                color: win.amber
+                                color: entry.stateColor
                                 font.pixelSize: 10
                                 font.weight: Font.DemiBold
                             }
                         }
-
-                        Text {
-                            visible: !entry.editing && !entry.waiting && entry.stateLabel.length > 0
-                            text: entry.stateLabel
-                            color: entry.stateColor
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
-                        }
                     }
 
-                    // Tier 2: Live activity — prompt question, error, or current task title.
-                    Text {
-                        width: parent.width
-                        leftPadding: 14
-                        textFormat: Text.PlainText
-                        text: entry.activityText
-                        color: !entry.session.reachable ? win.faint
-                            : entry.session.error.length ? win.danger
-                            : entry.waiting ? win.amber
-                            : (entry.phase === "working" || entry.phase === "unread") && entry.session.title.length ? win.dim
-                            : win.faint
-                        font.pixelSize: 11
-                        font.weight: entry.waiting ? Font.Medium : Font.Normal
-                        elide: Text.ElideRight
-                    }
-
-                    // Tier 3: Consistent metadata footer — host badge (when multi-host) + folder + CLI + auto.
+                    // Row 2: Machine and agent / harness type directly under the name.
                     RowLayout {
+                        objectName: "sessionMetaRow:" + entry.index
                         width: parent.width
                         spacing: 5
 
                         Rectangle {
                             objectName: "sessionHostBadge:" + entry.index
-                            visible: sidebar.multiHost && !!entry.session.host
+                            visible: !!entry.session.host
                             Layout.leftMargin: 14
                             Layout.alignment: Qt.AlignVCenter
-                            Layout.maximumWidth: 96
-                            implicitWidth: Math.min(hostBadgeText.implicitWidth + 8, 96)
-                            implicitHeight: 14
+                            Layout.maximumWidth: 112
+                            implicitWidth: Math.min(hostBadgeText.implicitWidth + 8, 112)
+                            implicitHeight: 15
                             radius: 3
                             color: Qt.alpha(win.ink, 0.08)
                             Text {
@@ -467,32 +458,41 @@ Rectangle {
                         }
 
                         Text {
+                            visible: !!entry.session.host
+                            text: "·"
+                            color: win.faint
+                            font.pixelSize: 10
+                        }
+
+                        Text {
+                            objectName: "sessionAgentType:" + entry.index
                             Layout.fillWidth: true
-                            leftPadding: sidebar.multiHost && !!entry.session.host ? 0 : 14
+                            leftPadding: !!entry.session.host ? 0 : 14
                             textFormat: Text.PlainText
-                            text: entry.session.displayDirectory
+                            text: entry.session.agentName
                             color: win.faint
-                            opacity: 0.85
-                            font.pixelSize: 10
-                            font.family: theme.fixedFamily
-                            elide: Text.ElideMiddle
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
                         }
+                    }
 
-                        Text {
-                            text: entry.session.agent
-                            color: win.faint
-                            opacity: 0.85
-                            font.pixelSize: 10
-                            font.family: theme.fixedFamily
-                        }
-
-                        Text {
-                            visible: entry.session.skipPermissions
-                            text: qsTr("auto")
-                            color: win.danger
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
-                        }
+                    // Row 3: Live activity (question, error, task title) or folder path.
+                    Text {
+                        objectName: "sessionActivity:" + entry.index
+                        width: parent.width
+                        leftPadding: 14
+                        textFormat: Text.PlainText
+                        text: entry.activityText
+                        color: !entry.session.reachable ? win.faint
+                            : entry.session.error.length ? win.danger
+                            : entry.waiting ? win.amber
+                            : (entry.phase === "working" || entry.phase === "unread") && entry.session.title.length ? win.dim
+                            : win.faint
+                        opacity: entry.hasNotableActivity ? 1.0 : 0.85
+                        font.pixelSize: entry.hasNotableActivity ? 11 : 10
+                        font.family: entry.hasNotableActivity ? win.font.family : theme.fixedFamily
+                        font.weight: entry.waiting ? Font.Medium : Font.Normal
+                        elide: entry.hasNotableActivity ? Text.ElideRight : Text.ElideMiddle
                     }
                 }
 

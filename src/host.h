@@ -44,6 +44,10 @@ class Host : public QObject {
     Q_PROPERTY(bool installable READ installable NOTIFY stateChanged)
     // Installing would replace a crewd of another version, stopping its agents.
     Q_PROPERTY(bool incompatible READ incompatible NOTIFY stateChanged)
+    // The remote host rejected this computer's SSH key(s).
+    Q_PROPERTY(bool authFailed READ authFailed NOTIFY stateChanged)
+    // SSH destination used to reach this host (address when synced, else key).
+    Q_PROPERTY(QString sshTarget READ sshTarget NOTIFY addressChanged)
     // How installing is going, in words for the user.
     Q_PROPERTY(QString progress READ progress NOTIFY stateChanged)
     // The user has put away the note saying it can't be reached. It comes
@@ -123,6 +127,8 @@ public:
     QStringList command() const { return m_command; }
     bool installable() const;
     bool incompatible() const { return m_incompatible; }
+    bool authFailed() const { return m_authFailed; }
+    QString sshTarget() const { return m_local ? QString() : (!m_address.isEmpty() ? m_address : m_key); }
     QString progress() const { return m_progress; }
     bool dismissed() const { return m_dismissed; }
 
@@ -184,6 +190,7 @@ private:
     QString m_status = QStringLiteral("connecting");
     QString m_error, m_hostName, m_home, m_stderr;
     bool m_incompatible = false;
+    bool m_authFailed = false;
     bool m_supportsMessages = false;
     bool m_handlesMessages = false;
     bool m_supportsActions = false;

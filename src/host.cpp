@@ -1,6 +1,7 @@
 #include "host.h"
 
 #include "session.h"
+#include "sshkey.h"
 #include "wire.h"
 
 #include <QCborArray>
@@ -59,6 +60,7 @@ void Host::retry() {
     m_dismissed = false;
     m_retryDelay = 500;
     m_incompatible = false;
+    m_authFailed = false;
     m_retry.stop();
     connectTo();
 }
@@ -287,14 +289,23 @@ void Host::lost(const QString &why) {
         while (!said.isEmpty() && said.last().trimmed().isEmpty())
             said.removeLast();
         const QString last = said.isEmpty() ? QString() : said.last().trimmed();
-        if (last.contains("crewd") && (last.contains("not found") || last.contains("No such file"))) {
+        if (!m_local && SshKey::isAuthError(m_stderr)) {
+            m_authFailed = true;
+            m_missing = false;
+            reason = tr("%1 didn't accept this computer's SSH key.").arg(name());
+        } else if (last.contains("crewd") && (last.contains("not found") || last.contains("No such file"))) {
+            m_authFailed = false;
             reason = tr("crewd isn't installed on %1.").arg(name());
             m_missing = true;
-        }
-        else if (!last.isEmpty())
+        } else if (!last.isEmpty()) {
+            m_authFailed = false;
             reason = last;
-        else
+        } else {
+            m_authFailed = false;
             reason = isLocal() ? tr("crewd stopped.") : tr("The connection dropped.");
+        }
+    } else {
+        m_authFailed = false;
     }
     if (m_incompatible)
         reason = m_error;
@@ -336,7 +347,7 @@ void Host::lost(const QString &why) {
         install();
         return;
     }
-    if (!m_incompatible && !installable()) {
+    if (!m_incompatible && !installable() && !m_authFailed) {
         m_retry.start(m_retryDelay);
         m_retryDelay = qMin(retryLongest, m_retryDelay * 2);
     }
@@ -667,6 +678,7 @@ void Host::received(const QCborMap &message) {
         const QString crewdId = message.value("id").toString();
         m_retryDelay = 500;
         m_missing = false;
+        m_authFailed = false;
         if (crewdId != m_crewdId) {
             m_crewdId = crewdId;
             emit crewdIdChanged();

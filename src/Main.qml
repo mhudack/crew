@@ -366,14 +366,16 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+H"; enabled: win.mac; onActivated: macBridge.hideApp() }
     Shortcut { sequence: "F2"; enabled: !win.overlayOpen; onActivated: win.renameAgent(backend.current) }
     // Cmd+C and Cmd+V too on macOS, where Cmd never reaches the agent; on
-    // Linux Ctrl+C and Ctrl+V are the agent's.
+    // Linux Ctrl+C (with selection) and Ctrl+V are handled in TerminalView,
+    // while Ctrl+Shift+C/V also work whenever the terminal has focus.
     Shortcut {
         sequences: win.mac ? ["Ctrl+Shift+C", "Ctrl+C"] : ["Ctrl+Shift+C"]
+        enabled: terminal.activeFocus
         onActivated: terminal.copy()
     }
     Shortcut {
         sequences: win.mac ? ["Ctrl+Shift+V", "Ctrl+V"] : ["Ctrl+Shift+V"]
-        enabled: !win.overlayOpen
+        enabled: !win.overlayOpen && terminal.activeFocus
         onActivated: terminal.paste()
     }
     Shortcut { sequence: "Ctrl+\\"; enabled: !win.horizontalTabs; onActivated: win.toggleSidebar() }
@@ -668,6 +670,13 @@ ApplicationWindow {
                             // crewd isn't there, or is another version: the
                             // window puts its own there. Otherwise, try again.
                             FlatButton {
+                                objectName: "reachFixSsh"
+                                visible: !!reachNote.host && reachNote.host.authFailed
+                                primary: true
+                                label: qsTr("Set up SSH key")
+                                onClicked: win.showHost(reachNote.host)
+                            }
+                            FlatButton {
                                 objectName: "reachAction"
                                 visible: !!reachNote.host && reachNote.host.status !== "installing"
                                 label: !reachNote.host ? ""
@@ -685,6 +694,7 @@ ApplicationWindow {
                         visible: !!win.hostPage
                         host: win.hostPage
                         onClosed: { win.hostPage = null; Qt.callLater(win.focusTerminal) }
+                        onOpenSync: { win.hostPage = null; win.openSettingsTab("sync") }
                     }
 
                     // Before there are any agents.
