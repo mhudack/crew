@@ -43,6 +43,7 @@
 #include "../crewd/transcript.h"
 #include "rows.h"
 #include "streammodel.h"
+#include "tinyasr_engine.h"
 #include "sync.h"
 #include "tailscale.h"
 #include "wire.h"
@@ -8036,6 +8037,136 @@ JSON
                    {QStringLiteral("--stop"), QStringLiteral("--socket"), far.path() + "/remote.sock"});
         stop.waitForFinished(3000);
         qunsetenv("CREW_SSH");
+    }
+
+    void tinyAsrLibraryAndHelpers() {
+#if CREW_HAS_TINYASR
+        QVERIFY(TinyAsrEngine::available());
+        QVERIFY(TinyAsrEngine::libraryVersion() >= 10);
+#endif
+        const auto en = TinyAsrEngine::packForLanguage("en-US");
+        QCOMPARE(en.fileName, QString("en-es-it-pt.tzf.gz"));
+        QCOMPARE(en.langCode, QString("en"));
+        const auto da = TinyAsrEngine::packForLanguage("da-DK");
+        QCOMPARE(da.fileName, QString("nl-sv-no-da-is-af.tzf.gz"));
+        QCOMPARE(da.langCode, QString("da"));
+        const auto fallback = TinyAsrEngine::packForLanguage("xx-ZZ");
+        QCOMPARE(fallback.fileName, QString("en-es-it-pt.tzf.gz"));
+        QCOMPARE(fallback.langCode, QString("en"));
+
+        const QJsonArray words{
+            QJsonObject{{"text", "Check"}},
+            QJsonObject{{"text", "FullDNA"}},
+            QJsonObject{{"text", "."}, {"join", true}},
+            QJsonObject{{"text", "Done"}},
+        };
+        QCOMPARE(TinyAsrEngine::joinWords(words), QString("Check FullDNA. Done"));
+
+        // Round-trip gunzipFile on a real gzipped payload.
+        QTemporaryDir dir;
+        const QString gzPath = dir.path() + "/sample.bin.gz";
+        const QString outPath = dir.path() + "/sample.bin";
+        const QByteArray expected = QByteArray("hello tinyasr ").repeated(500);
+        {
+            QProcess gzip;
+            gzip.start(QStringLiteral("gzip"), {QStringLiteral("-c")});
+            QVERIFY(gzip.waitForStarted(3000));
+            gzip.write(expected);
+            gzip.closeWriteChannel();
+            QVERIFY(gzip.waitForFinished(3000));
+            QCOMPARE(gzip.exitCode(), 0);
+            QVERIFY(write(gzPath, gzip.readAllStandardOutput()));
+        }
+        QString err;
+        QVERIFY2(TinyAsrEngine::gunzipFile(gzPath, outPath, &err), qPrintable(err));
+        QFile out(outPath);
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        QCOMPARE(out.readAll(), expected);
+    }
+
+    void voiceUsesLocalSttInBridgedModeWithoutGeminiLive() {
+        struct FakeLocalStt : LocalStt {
+            using LocalStt::LocalStt;
+            QString startedLang, title, description;
+            QList<QByteArray> chunks;
+            int flushed = 0, stopped = 0;
+
+            void start(const QString &bcp47Language, const QString &t, const QString &d) override {
+                startedLang = bcp47Language;
+                title = t;
+                description = d;
+            }
+            void updateContext(const QString &t, const QString &d) override {
+                title = t;
+                description = d;
+            }
+            void pushPcm(const QByteArray &pcm16) override { chunks << pcm16; }
+            void flush() override { ++flushed; }
+            void stop() override { ++stopped; }
+        };
+
+        FakeVoiceAgents agents;
+        agents.list = {
+            {"a1", "Crew Too", "claude", "idle", "", "", "/home/mike/Code/crew", "mac", true, true},
+        };
+
+        // Ensure no Gemini Live WebSocket is ever opened in local STT mode.
+        QWebSocketServer wsServer(QString(), QWebSocketServer::NonSecureMode);
+        QVERIFY(wsServer.listen(QHostAddress::LocalHost));
+        int wsConnections = 0;
+        connect(&wsServer, &QWebSocketServer::newConnection, this, [&] {
+            ++wsConnections;
+            if (auto *p = wsServer.nextPendingConnection())
+                p->deleteLater();
+        });
+
+        FakeLocalStt *fakeStt = nullptr;
+        Voice::Options opts;
+        opts.audio = false;
+        opts.key = QString(); // Intentionally empty: local STT needs no Gemini key.
+        opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(wsServer.serverPort()));
+        opts.localStt = true;
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new FakeLocalStt(parent);
+            return fakeStt;
+        };
+
+        Voice voice(&agents, opts);
+        QStringList asked;
+        voice.setSupervisorBridge(
+            [&](const QString &msg, std::function<void(const QString &)> done) {
+                asked << msg;
+                done(QStringLiteral("All green."));
+            },
+            [] { return true; });
+
+        voice.start();
+        QVERIFY(fakeStt != nullptr);
+        QCOMPARE(wsConnections, 0);
+        QVERIFY(fakeStt->title.contains(QStringLiteral("Crew Too")));
+        QCOMPARE(voice.state(), QString("connecting"));
+
+        emit fakeStt->ready();
+        QCOMPARE(voice.state(), QString("listening"));
+
+        // Commit + EOU > 0.5 flushes utterance verbatim to Supervisor bridge.
+        emit fakeStt->partial(QStringLiteral("check the build"));
+        emit fakeStt->committed(QStringLiteral("Check the build."));
+        emit fakeStt->endOfUtterance(0.92);
+        QTRY_COMPARE_WITH_TIMEOUT(asked.size(), 1, 2000);
+        QCOMPARE(asked.first(), QString("Check the build."));
+        QCOMPARE(wsConnections, 0);
+
+        // Agent list updates propagate context biasing to the active STT engine.
+        agents.list.append({"a2", "FullDNA", "agy", "idle", "", "", "/home/mike/Code/FullDNA", "devbox", true, false});
+        emit agents.changed();
+        QVERIFY(fakeStt->title.contains(QStringLiteral("FullDNA")));
+
+        voice.setMuted(true);
+        QCOMPARE(fakeStt->flushed, 1);
+        voice.setVoiceOn(false);
+        QVERIFY(fakeStt->stopped >= 1);
+        QCOMPARE(voice.state(), QString("off"));
     }
 };
 

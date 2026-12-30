@@ -12,6 +12,7 @@
 #include "voicetools.h"
 
 class ConfigStore;
+class LocalStt;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QWebSocket;
@@ -86,6 +87,10 @@ public:
         QStringList systemLanguages;
         // Where voice samples are kept, once fetched; nowhere when empty.
         QString cacheFolder;
+        // On-device TinyASR STT for bridged voice mode (no Gemini Live WebSocket).
+        bool localStt = false;
+        // Optional factory override for unit tests.
+        std::function<LocalStt *(QObject *)> makeLocalStt;
     };
     // As the app runs it: the real endpoint, the key where SPEC.md puts it,
     // CREW_VOICE_INPUT and CREW_VOICE_URL.
@@ -218,6 +223,10 @@ private:
     void scheduleScreenUpdate(const QString &id, qint64 delayMs);
     void tell(const QString &text);
     void tellSilent(const QString &text);
+    bool useLocalStt() const;
+    void ensureLocalStt();
+    void updateLocalSttContext();
+    void triggerBridgedBargeIn();
     void syncBridgeMode();
     void flushBridgedHeard();
     void forwardToSupervisor(const QString &message);
@@ -292,10 +301,13 @@ private:
     QString m_openWho;
     SupervisorStreamBridge m_supervisorBridge;
     SupervisorAvailable m_supervisorAvailable;
-    // Bridged pure-I/O voice state: Gemini Live is strictly STT (VAD +
-    // inputAudioTranscription with customVocabulary); the CLI Supervisor is the
-    // only reasoning system; stateless TTS reads its exact reply aloud.
+    // Bridged pure-I/O voice state: on-device TinyASR (or Gemini Live when
+    // localStt is disabled) provides STT; the CLI Supervisor is the only
+    // reasoning system; stateless TTS reads its exact reply aloud.
     bool m_sessionBridged = false;
+    bool m_localSttActive = false;
+    LocalStt *m_localStt = nullptr;
+    QString m_localSttPartial;
     int m_sessionGen = 0;
     int m_bridgedWaiting = 0;
     bool m_bridgedActivityEnded = false;

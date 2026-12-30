@@ -1,4 +1,5 @@
 #include "voice.h"
+#include "tinyasr_engine.h"
 
 #include <algorithm>
 #include <utility>
@@ -144,6 +145,8 @@ Voice::Options Voice::fromEnvironment() {
     options.settingsFile = folder + "/voice.json";
     options.cacheFolder = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/crew/voices";
     options.inputFile = qEnvironmentVariable("CREW_VOICE_INPUT");
+    options.localStt = TinyAsrEngine::available()
+        && qEnvironmentVariable("CREW_STT").trimmed().toLower() != QLatin1String("gemini");
     return options;
 }
 
@@ -177,6 +180,8 @@ Voice::Voice(VoiceAgents *agents, const Options &options, QObject *parent)
                 m_noticedWaiting.remove(agent.id);
         m_announcer.update(list, now());
         syncBridgeMode();
+        if (m_localSttActive && m_localStt && m_ready)
+            updateLocalSttContext();
         if (usingSupervisorBridge()) {
             m_announcer.clear();
             return;
@@ -276,8 +281,12 @@ void Voice::setMuted(bool muted) {
     if (muted == m_muted)
         return;
     m_muted = muted;
-    if (muted && m_ready)
-        send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+    if (muted && m_ready) {
+        if (m_localSttActive && m_localStt)
+            m_localStt->flush();
+        else
+            send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+    }
     emit mutedChanged();
 }
 
@@ -673,8 +682,13 @@ void Voice::setVoiceOn(bool on) {
         m_bridgedHeard.clear();
         if (m_speaker)
             m_speaker->flush();
-        if (m_ready)
+        if (m_localSttActive) {
+            m_on = false;
+            m_tick.stop();
+            dropSocket();
+        } else if (m_ready) {
             send({{"realtimeInput", QJsonObject{{"audioStreamEnd", true}}}});
+        }
         syncChatHistoryFromTranscript();
     }
     updateState();
@@ -872,7 +886,7 @@ void Voice::startSession() {
             m_lastFocusedId = agent.id;
             break;
         }
-    if (key().isEmpty()) {
+    if (!useLocalStt() && key().isEmpty()) {
         fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
                  .arg(QDir::toNativeSeparators(m_options.keyFile)));
         return;
@@ -1022,6 +1036,10 @@ void Voice::dropSocket() {
     m_bridgedFlushTimer.stop();
     m_bridgedActivityEnded = false;
     m_bridgedHeard.clear();
+    m_localSttPartial.clear();
+    if (m_localSttActive && m_localStt)
+        m_localStt->stop();
+    m_localSttActive = false;
     if (!m_socket)
         return;
     QWebSocket *socket = m_socket;
@@ -1031,10 +1049,130 @@ void Voice::dropSocket() {
     socket->deleteLater();
 }
 
+bool Voice::useLocalStt() const {
+    return usingSupervisorBridge() && (m_options.localStt || bool(m_options.makeLocalStt));
+}
+
+void Voice::triggerBridgedBargeIn() {
+    if (m_ttsBusy || m_ttsPlaying || !m_ttsQueue.isEmpty() || m_activeTtsTurn > 0 || (m_speaker && m_speaker->playing())) {
+        abortTtsRequest();
+        if (m_speaker && m_speaker->playing())
+            m_speaker->flush();
+    }
+}
+
+void Voice::updateLocalSttContext() {
+    if (!m_localStt)
+        return;
+    const QList<voice::Agent> agents = m_agents->agents();
+    QStringList titles;
+    QSet<QString> seen;
+    for (const voice::Agent &agent : agents) {
+        for (const QString &term : {agent.name, agent.computer}) {
+            const QString clean = term.trimmed();
+            if (!clean.isEmpty() && !seen.contains(clean.toLower())) {
+                seen.insert(clean.toLower());
+                titles << clean;
+            }
+        }
+    }
+    const QString description = voice::vocabulary(agents).join(QStringLiteral(", "));
+    m_localStt->updateContext(titles.join(QStringLiteral(", ")), description);
+}
+
+void Voice::ensureLocalStt() {
+    if (m_localStt)
+        return;
+    m_localStt = m_options.makeLocalStt ? m_options.makeLocalStt(this) : new TinyAsrEngine({}, {}, this);
+    connect(m_localStt, &LocalStt::ready, this, [this] {
+        if (!m_on || !m_localSttActive)
+            return;
+        m_ready = true;
+        m_backoff = 1;
+        m_error.clear();
+        ++m_connections;
+        m_introduce.clear();
+        m_outbox.clear();
+        updateState();
+    });
+    connect(m_localStt, &LocalStt::partial, this, [this](const QString &text) {
+        if (!m_on || !m_localSttActive)
+            return;
+        m_localSttPartial = text;
+        if (!text.trimmed().isEmpty()) {
+            m_bridgedActivityEnded = false;
+            m_bridgedFlushTimer.stop();
+            triggerBridgedBargeIn();
+            m_lastHeard = now();
+            m_silentSinceTurn = 0;
+        } else if (!m_bridgedHeard.trimmed().isEmpty() && !m_bridgedFlushTimer.isActive()) {
+            m_bridgedFlushTimer.start(m_bridgedActivityEnded ? bridgedSettleFastMs : 600);
+        }
+        updateState();
+    });
+    connect(m_localStt, &LocalStt::committed, this, [this](const QString &text) {
+        if (!m_on || !m_localSttActive)
+            return;
+        const QString clean = text.trimmed();
+        if (clean.isEmpty())
+            return;
+        triggerBridgedBargeIn();
+        if (!m_bridgedHeard.isEmpty() && !m_bridgedHeard.back().isSpace())
+            m_bridgedHeard.append(' ');
+        m_bridgedHeard.append(clean);
+        m_localSttPartial.clear();
+        m_lastHeard = now();
+        m_silentSinceTurn = 0;
+        m_bridgedFlushTimer.start(m_bridgedActivityEnded ? bridgedSettleFastMs : 600);
+        updateState();
+    });
+    connect(m_localStt, &LocalStt::endOfUtterance, this, [this](double probability) {
+        if (!m_on || !m_localSttActive)
+            return;
+        if (probability > 0.5) {
+            m_bridgedActivityEnded = true;
+            if (!m_bridgedHeard.trimmed().isEmpty() && m_localSttPartial.trimmed().isEmpty())
+                m_bridgedFlushTimer.start(bridgedSettleFastMs);
+        } else {
+            m_bridgedActivityEnded = false;
+            m_bridgedFlushTimer.stop();
+        }
+    });
+    connect(m_localStt, &LocalStt::statusNotice, this, [this](const QString &text) {
+        if (m_on && m_localSttActive && !text.isEmpty())
+            note("note", text);
+    });
+    connect(m_localStt, &LocalStt::failed, this, [this](const QString &reason) {
+        if (m_on && m_localSttActive)
+            fail(reason);
+    });
+}
+
 void Voice::connectNow() {
     if (!m_on)
         return;
     dropSocket();
+    if (useLocalStt()) {
+        m_sessionBridged = true;
+        m_localSttActive = true;
+        ensureLocalStt();
+        const QList<voice::Agent> agents = m_agents->agents();
+        QStringList titles;
+        QSet<QString> seen;
+        for (const voice::Agent &agent : agents) {
+            for (const QString &term : {agent.name, agent.computer}) {
+                const QString clean = term.trimmed();
+                if (!clean.isEmpty() && !seen.contains(clean.toLower())) {
+                    seen.insert(clean.toLower());
+                    titles << clean;
+                }
+            }
+        }
+        const QString description = voice::vocabulary(agents).join(QStringLiteral(", "));
+        m_localStt->start(speaks(), titles.join(QStringLiteral(", ")), description);
+        updateState();
+        return;
+    }
     auto *socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
     m_socket = socket;
     connect(socket, &QWebSocket::connected, this, &Voice::sendSetup);
@@ -1170,6 +1308,10 @@ void Voice::hear(const QByteArray &pcm) {
     // No echo cancellation: on speakers it would hear itself.
     if (m_state == "speaking" && !m_bargeIn)
         return;
+    if (m_localSttActive && m_localStt) {
+        m_localStt->pushPcm(pcm);
+        return;
+    }
     send({{"realtimeInput",
            QJsonObject{{"audio", QJsonObject{{"mimeType", "audio/pcm;rate=16000"},
                                              {"data", QString::fromLatin1(pcm.toBase64())}}}}}});
@@ -1601,7 +1743,7 @@ void Voice::tellSilent(const QString &text) {
 void Voice::syncBridgeMode() {
     if (!m_on || !m_ready || !m_calls.isEmpty() || m_bridgedWaiting > 0)
         return;
-    if (m_sessionBridged == usingSupervisorBridge())
+    if (m_sessionBridged == usingSupervisorBridge() && m_localSttActive == useLocalStt())
         return;
     // Bridge mode changed (e.g. primary crewd connected or disconnected): drop
     // the resumption handle so setup installs the matching prompt and tools.
@@ -1611,6 +1753,11 @@ void Voice::syncBridgeMode() {
     m_retry.stop();
     if (m_speaker)
         m_speaker->flush();
+    if (!useLocalStt() && key().isEmpty()) {
+        fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
+                 .arg(QDir::toNativeSeparators(m_options.keyFile)));
+        return;
+    }
     reconnect(true);
 }
 
@@ -1888,7 +2035,7 @@ QString Voice::recentTranscriptContext() const {
 }
 
 void Voice::sendTextHttp(const QString &text, const QString &context) {
-    if (key().isEmpty()) {
+    if (!useLocalStt() && key().isEmpty()) {
         fail(tr("The Supervisor needs a Gemini API key. Paste one in Settings, or put GEMINI_API_KEY=your-key in %1.")
                  .arg(QDir::toNativeSeparators(m_options.keyFile)));
         return;

@@ -75,6 +75,38 @@ endif()
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test WebSockets Multimedia)
+find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
+
+option(CREW_TINYASR "Build and link the vendored TinyASR on-device speech recognition library" ON)
+set(CREW_HAS_TINYASR 0)
+if(CREW_TINYASR)
+  find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+  if(CARGO_EXECUTABLE)
+    set(TINYASR_TARGET_DIR "${CMAKE_BINARY_DIR}/tinyasr-target")
+    set(TINYASR_LIB "${TINYASR_TARGET_DIR}/release/libtinyasr.a")
+    file(GLOB_RECURSE tinyasr_sources CONFIGURE_DEPENDS
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/Cargo.toml
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/src/*.rs
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/include/*.h)
+    add_custom_command(
+      OUTPUT ${TINYASR_LIB}
+      COMMAND ${CARGO_EXECUTABLE} build --release --features c-api
+        --manifest-path ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/Cargo.toml
+        --target-dir ${TINYASR_TARGET_DIR}
+      DEPENDS ${tinyasr_sources}
+      COMMENT "Building TinyASR on-device speech recognizer")
+    add_custom_target(tinyasr_build DEPENDS ${TINYASR_LIB})
+    add_library(tinyasr STATIC IMPORTED GLOBAL)
+    set_target_properties(tinyasr PROPERTIES
+      IMPORTED_LOCATION ${TINYASR_LIB}
+      INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/include)
+    add_dependencies(tinyasr tinyasr_build)
+    set(CREW_HAS_TINYASR 1)
+  else()
+    message(WARNING "cargo not found; building Crew without on-device TinyASR support")
+  endif()
+endif()
 
 # Everything else but main.cpp is the window's, shared by the app and the
 # tests, so each source compiles once and a new file in src/ needs no line
@@ -91,7 +123,14 @@ add_library(crew_core STATIC ${crew_sources})
 target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
-  Qt6::WebSockets Qt6::Multimedia)
+  Qt6::WebSockets Qt6::Multimedia ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+if(CREW_HAS_TINYASR)
+  add_dependencies(crew_core tinyasr_build)
+  target_link_libraries(crew_core PUBLIC tinyasr)
+  if(NOT APPLE)
+    target_link_libraries(crew_core PUBLIC m)
+  endif()
+endif()
 if(APPLE)
   target_link_libraries(crew_core PUBLIC "-framework AppKit" "-framework Foundation" "-framework UserNotifications")
 endif()
@@ -100,7 +139,8 @@ target_compile_definitions(crew_core PUBLIC
   CREW_GIT_SHA="${CREW_GIT_SHA}"
   CREW_BUILD_NUMBER=${CREW_BUILD_NUMBER}
   CREW_BUILD_CHANNEL="${CREW_BUILD_CHANNEL}"
-  CREW_BUILD_DATE="${CREW_BUILD_DATE}")
+  CREW_BUILD_DATE="${CREW_BUILD_DATE}"
+  CREW_HAS_TINYASR=${CREW_HAS_TINYASR})
 target_compile_options(crew_core PRIVATE -Wall -Wextra)
 
 # What the window installs crewd from on a computer it reaches over ssh:

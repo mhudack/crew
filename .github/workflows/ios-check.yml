@@ -7,9 +7,9 @@ name: iPhone check
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, .github/workflows/ios-check.yml]
   pull_request:
-    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, .github/workflows/ios-check.yml]
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,20 @@ jobs:
 
       - name: Test CrewKit
         run: cd ios/CrewKit && swift test
+
+      - name: Cache TinyASR iOS build
+        uses: actions/cache@v4
+        with:
+          path: build/tinyasr-ios
+          key: tinyasr-ios-sim-${{ runner.arch }}-${{ hashFiles('3rdparty/tinyasr/**') }}
+
+      - name: Build TinyASR XCFramework (simulator)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          bin/build-tinyasr-ios --simulator
 
       - name: Generate the Xcode project
         run: |

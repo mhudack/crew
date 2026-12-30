@@ -132,6 +132,9 @@ public final class VoiceSession {
     private var supervisorBridgeActive: Bool {
         (onAskSupervisorStreaming != nil || onAskSupervisor != nil) && (useSupervisorBridge?() ?? true)
     }
+    private var useLocalStt: Bool {
+        supervisorBridgeActive && makeSpeechRecognizer != nil
+    }
     /// 24 kHz mono s16le PCM to play, in order.
     public var onAudio: ((Data) -> Void)?
     /// The person talked over the supervisor: stop playing, and drop what's
@@ -139,6 +142,7 @@ public final class VoiceSession {
     public var onInterrupted: (() -> Void)?
 
     private let makeSocket: (_ apiKey: String) -> VoiceSocket
+    private let makeSpeechRecognizer: (() -> SpeechRecognizer)?
     private let textClient: VoiceTextClient?
     private let ttsClient: VoiceTextClient?
     private let after: (TimeInterval, @escaping () -> Void) -> Void
@@ -148,6 +152,9 @@ public final class VoiceSession {
 
     private var configuration: Configuration?
     private var socket: VoiceSocket?
+    private var speechRecognizer: SpeechRecognizer?
+    private var localSttActive = false
+    private var localSttPartial = ""
     private var generation = 0
     private var ready = false
     private var handle: String?
@@ -237,6 +244,7 @@ public final class VoiceSession {
                 },
                 textClient: VoiceTextClient? = nil,
                 ttsClient: VoiceTextClient? = nil,
+                makeSpeechRecognizer: (() -> SpeechRecognizer)? = nil,
                 makeSocket: @escaping (_ apiKey: String) -> VoiceSocket) {
         self.tools = tools
         self.queue = queue
@@ -244,6 +252,7 @@ public final class VoiceSession {
         self.after = after
         self.textClient = textClient
         self.ttsClient = ttsClient
+        self.makeSpeechRecognizer = makeSpeechRecognizer
         self.makeSocket = makeSocket
         tools.onAction = { [weak self] text in self?.append(.action, text, open: false) }
         tools.onActed = { [weak self] id in self?.scheduleScreenUpdate(id, delay: Self.screenSettleDelay) }
@@ -255,7 +264,8 @@ public final class VoiceSession {
 
     public func start(_ configuration: Configuration, voiceOn: Bool = true) {
         stop()
-        guard !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let hasKey = !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasKey && !(voiceOn && useLocalStt) {
             setState(.error("Add your Gemini API key in Settings."))
             return
         }
@@ -316,8 +326,38 @@ public final class VoiceSession {
         cancelBridgedFlush()
         bridgedActivityEnded = false
         bridgedHeard = ""
+        localSttPartial = ""
+        if localSttActive {
+            speechRecognizer?.stop()
+            localSttActive = false
+        }
         socket?.close()
         socket = nil
+    }
+
+    private func localSttContext() -> (title: String, description: String) {
+        let agents = tools.source?.voiceAgents ?? []
+        var titles: [String] = []
+        var seen = Set<String>()
+        for agent in agents {
+            for raw in [agent.name, agent.computer] {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, seen.insert(clean.lowercased()).inserted {
+                    titles.append(clean)
+                }
+            }
+        }
+        let desc = tools.vocabulary().joined(separator: ", ")
+        return (titles.joined(separator: ", "), desc)
+    }
+
+    private func triggerBridgedBargeIn() {
+        if ttsBusy || ttsPlaying || !ttsQueue.isEmpty || activeTtsTurn > 0 || playing {
+            abortTtsRequest()
+            if playing || state == .speaking { onInterrupted?() }
+            playing = false
+            updateState()
+        }
     }
 
     private func connect() {
@@ -325,13 +365,108 @@ public final class VoiceSession {
         dropSocket()
         let current = generation
         setState(.connecting)
+        let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
+
+        if useLocalStt, let makeSpeechRecognizer {
+            sessionBridged = true
+            localSttActive = true
+            if !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ttsClient?.warmUp()
+            }
+            let recognizer = speechRecognizer ?? makeSpeechRecognizer()
+            speechRecognizer = recognizer
+            let ctx = localSttContext()
+            recognizer.start(
+                language: language.code,
+                contextTitle: ctx.title,
+                contextDescription: ctx.description,
+                onReady: { [weak self] in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive else { return }
+                        session.ready = true
+                        session.failures = 0
+                        session.retriedFresh = false
+                        session.outbox.removeAll()
+                        session.updateState()
+                    }
+                },
+                onPartial: { [weak self] text in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive else { return }
+                        session.localSttPartial = text
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            session.bridgedActivityEnded = false
+                            session.cancelBridgedFlush()
+                            session.triggerBridgedBargeIn()
+                            session.lastSpeech = session.now()
+                            session.silentSinceTurn = 0
+                            session.heardPieces += 1
+                        } else if !session.bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                  !session.bridgedFlushScheduled {
+                            session.scheduleLocalSttFlush(delay: session.bridgedActivityEnded ? Self.bridgedSettleFastDelay : 0.6)
+                        }
+                        session.updateState()
+                    }
+                },
+                onCommit: { [weak self] text in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive else { return }
+                        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        session.triggerBridgedBargeIn()
+                        if !session.bridgedHeard.isEmpty && !session.bridgedHeard.hasSuffix(" ") {
+                            session.bridgedHeard.append(" ")
+                        }
+                        session.bridgedHeard.append(clean)
+                        session.localSttPartial = ""
+                        session.lastSpeech = session.now()
+                        session.silentSinceTurn = 0
+                        session.heardPieces += 1
+                        session.scheduleLocalSttFlush(delay: session.bridgedActivityEnded ? Self.bridgedSettleFastDelay : 0.6)
+                        session.updateState()
+                    }
+                },
+                onEndOfUtterance: { [weak self] probability in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive else { return }
+                        if probability > 0.5 {
+                            session.bridgedActivityEnded = true
+                            if !session.bridgedHeard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               session.localSttPartial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                session.scheduleLocalSttFlush(delay: Self.bridgedSettleFastDelay)
+                            }
+                        } else {
+                            session.bridgedActivityEnded = false
+                            session.cancelBridgedFlush()
+                        }
+                    }
+                },
+                onStatus: { [weak self] status in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive, !status.isEmpty else { return }
+                        session.append(.notice, status, open: false)
+                    }
+                },
+                onError: { [weak self] message in
+                    self?.onQueue { session in
+                        guard session.generation == current, session.localSttActive else { return }
+                        session.dropSocket()
+                        session.configuration = nil
+                        session.voiceOn = false
+                        session.append(.notice, message, open: false)
+                        session.setState(.error(message))
+                    }
+                }
+            )
+            return
+        }
+
         let socket = makeSocket(configuration.apiKey)
         self.socket = socket
         socket.open(
             onMessage: { [weak self] data in self?.onQueue { $0.received(data, generation: current) } },
             onClose: { [weak self] code, reason in self?.onQueue { $0.closed(code: code, reason: reason, generation: current) } })
         usedHandle = handle != nil
-        let language = configuration.language.map { GeminiLive.language(code: $0) } ?? GeminiLive.language()
         let instruction: String
         let declarations: JSON
         sessionBridged = supervisorBridgeActive
@@ -585,6 +720,10 @@ public final class VoiceSession {
     public func sendAudio(_ pcm: Data) {
         guard ready, voiceOn, !muted, !paused, !pcm.isEmpty else { return }
         audioSent += 1
+        if localSttActive {
+            speechRecognizer?.pushAudio(pcm)
+            return
+        }
         send(GeminiLive.audio(pcm))
     }
 
@@ -595,10 +734,11 @@ public final class VoiceSession {
         voiceOn = on
         if on {
             abortTextRequest()
-            if supervisorBridgeActive {
+            if supervisorBridgeActive,
+               !(configuration?.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
                 ttsClient?.warmUp()
             }
-            if socket == nil, configuration != nil {
+            if socket == nil && !localSttActive, configuration != nil {
                 connect()
             }
         } else {
@@ -608,7 +748,11 @@ public final class VoiceSession {
             bridgedHeard = ""
             if playing || state == .speaking { onInterrupted?() }
             playing = false
-            if ready { send(GeminiLive.audioStreamEnd) }
+            if localSttActive {
+                dropSocket()
+            } else if ready {
+                send(GeminiLive.audioStreamEnd)
+            }
             syncChatHistoryFromTranscript()
         }
         updateState()
@@ -940,7 +1084,13 @@ public final class VoiceSession {
     public func setMuted(_ muted: Bool) {
         guard muted != self.muted else { return }
         self.muted = muted
-        if muted && ready && !paused { send(GeminiLive.audioStreamEnd) }
+        if muted && ready && !paused {
+            if localSttActive {
+                speechRecognizer?.flush()
+            } else {
+                send(GeminiLive.audioStreamEnd)
+            }
+        }
         updateState()
     }
 
@@ -950,7 +1100,13 @@ public final class VoiceSession {
         self.paused = paused
         if paused {
             abortTtsRequest()
-            if ready && !muted { send(GeminiLive.audioStreamEnd) }
+            if ready && !muted {
+                if localSttActive {
+                    speechRecognizer?.flush()
+                } else {
+                    send(GeminiLive.audioStreamEnd)
+                }
+            }
             onInterrupted?()
             playing = false
         }
@@ -1011,6 +1167,10 @@ public final class VoiceSession {
         }
         guard isOn else { return }
         syncBridgeMode()
+        if localSttActive && ready {
+            let ctx = localSttContext()
+            speechRecognizer?.updateContext(title: ctx.title, description: ctx.description)
+        }
         if supervisorBridgeActive {
             _ = announcements.takeItems(stillTrue: { _ in false })
             return
@@ -1140,14 +1300,31 @@ public final class VoiceSession {
     }
 
     private func syncBridgeMode() {
-        guard isOn, socket != nil, ready, pendingCalls.isEmpty, bridgedWaiting == 0 else { return }
-        guard sessionBridged != supervisorBridgeActive else { return }
+        guard isOn, (socket != nil || localSttActive), ready, pendingCalls.isEmpty, bridgedWaiting == 0 else { return }
+        guard sessionBridged != supervisorBridgeActive || localSttActive != useLocalStt else { return }
         abortTtsRequest()
         handle = nil
         lastSentScreen.removeAll()
         if playing || state == .speaking { onInterrupted?() }
         playing = false
+        if !useLocalStt, (configuration?.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            dropSocket()
+            configuration = nil
+            voiceOn = false
+            setState(.error("Add your Gemini API key in Settings."))
+            return
+        }
         connect()
+    }
+
+    private func scheduleLocalSttFlush(delay: TimeInterval) {
+        bridgedFlushScheduled = true
+        bridgedFlushToken += 1
+        let token = bridgedFlushToken
+        after(delay) { [weak self] in
+            guard let self, self.bridgedFlushToken == token else { return }
+            self.flushBridgedHeard()
+        }
     }
 
     private func cancelBridgedFlush() {
@@ -1323,7 +1500,8 @@ public final class VoiceSession {
             updateState()
             return
         }
-        guard isOn, voiceOn, !paused, let configuration, let ttsClient else {
+        guard isOn, voiceOn, !paused, let configuration, let ttsClient,
+              !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             ttsQueue.removeAll()
             updateState()
             return
@@ -1510,7 +1688,7 @@ public final class VoiceSession {
             setState(.thinking)
             return
         }
-        guard socket != nil else {
+        guard socket != nil || localSttActive else {
             setState(.off)
             return
         }

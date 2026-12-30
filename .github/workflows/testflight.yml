@@ -14,7 +14,7 @@ name: TestFlight
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, bin/pack-crewd-bundle, .github/workflows/testflight.yml, .github/scripts/asc-certs.py]
+    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, .github/workflows/testflight.yml, .github/scripts/asc-certs.py]
   workflow_dispatch:
 
 permissions:
@@ -34,6 +34,20 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+
+      - name: Cache TinyASR iOS build
+        uses: actions/cache@v4
+        with:
+          path: build/tinyasr-ios
+          key: tinyasr-ios-device-${{ hashFiles('3rdparty/tinyasr/**') }}
+
+      - name: Build TinyASR XCFramework (device)
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          bin/build-tinyasr-ios --device
 
       - name: Generate the Xcode project
         run: |

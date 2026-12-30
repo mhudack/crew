@@ -11,7 +11,7 @@ enum VoiceTarget: Equatable {
 
 /// The voice engine for SwiftUI: supports live voice chat with either the
 /// Supervisor (share/voice/SPEC.md) or directly with any individual agent
-/// session via Gemini Live STT + stateless Gemini TTS.
+/// session via on-device TinyASR STT + stateless Gemini TTS.
 @MainActor
 @Observable
 final class VoiceModel {
@@ -47,7 +47,8 @@ final class VoiceModel {
         source = AppAgents(app: app, config: config)
         session = VoiceSession(tools: VoiceTools(source: source),
                                textClient: GeminiTextClient(url: GeminiLive.textURL),
-                               ttsClient: GeminiTextClient(url: GeminiLive.ttsURL)) { key in
+                               ttsClient: GeminiTextClient(url: GeminiLive.ttsURL),
+                               makeSpeechRecognizer: { TinyAsrRecognizer() }) { key in
             GeminiSocket(apiKey: key)
         }
 
@@ -289,12 +290,21 @@ final class VoiceModel {
         stream.askSupervisor(expanded, images: uploaded)
     }
 
+    private var canUseLocalStt: Bool {
+        switch voiceTarget {
+        case .supervisor:
+            return stream.primarySupportsSupervisor
+        case .agent:
+            return true
+        }
+    }
+
     /// Turns microphone and spoken replies on or off without ending the
     /// ongoing conversation.
     func setVoiceOn(_ on: Bool) {
         if on {
             guard !starting, !(voiceOn && session.isOn) else { return }
-            guard GeminiKey.load() != nil else {
+            if !canUseLocalStt && GeminiKey.load() == nil {
                 hasKey = false
                 state = .error("Add your Gemini API key to talk to your agents.")
                 openSettings()
@@ -335,7 +345,8 @@ final class VoiceModel {
 
     @discardableResult
     private func startSession(voiceOn: Bool) -> Bool {
-        guard let key = GeminiKey.load() else {
+        let key = GeminiKey.load() ?? ""
+        if key.isEmpty && !(voiceOn && canUseLocalStt) {
             hasKey = false
             state = .error("Add your Gemini API key in Settings.")
             openSettings()

@@ -1382,4 +1382,167 @@ final class VoiceSessionTests: XCTestCase {
         XCTAssertFalse(result["error"].string?.isEmpty ?? true)
         XCTAssertEqual(agents.notifications.count, 1)
     }
+
+    func testTinyAsrModelPackMappingAndWordJoining() {
+        XCTAssertEqual(TinyAsrModels.pack(for: "en-US"), .init(fileName: "en-es-it-pt.tzf.gz", langCode: "en"))
+        XCTAssertEqual(TinyAsrModels.pack(for: "da-DK"), .init(fileName: "nl-sv-no-da-is-af.tzf.gz", langCode: "da"))
+        XCTAssertEqual(TinyAsrModels.pack(for: "fr_FR"), .init(fileName: "fr-de.tzf.gz", langCode: "fr"))
+        XCTAssertEqual(TinyAsrModels.pack(for: "nb-NO"), .init(fileName: "nl-sv-no-da-is-af.tzf.gz", langCode: "nb"))
+        XCTAssertEqual(TinyAsrModels.pack(for: "xx-YY"), .init(fileName: "en-es-it-pt.tzf.gz", langCode: "en"))
+        XCTAssertEqual(TinyAsrModels.unpackedFileName(for: "en-es-it-pt.tzf.gz"), "en-es-it-pt.tzf")
+
+        let joined = TinyAsrModels.joinWords([
+            ["text": "Check"],
+            ["text": "FullDNA"],
+            ["text": ".", "join": true],
+            ["text": "Please"],
+        ])
+        XCTAssertEqual(joined, "Check FullDNA. Please")
+    }
+
+    func testLocalSttBridgedVoiceWithoutGeminiLive() {
+        final class FakeRecognizer: SpeechRecognizer {
+            var startedLanguage: String?
+            var contextTitle: String = ""
+            var contextDescription: String = ""
+            var pushedChunks: [Data] = []
+            var flushed = 0
+            var stopped = 0
+
+            var onReady: (() -> Void)?
+            var onPartial: ((String) -> Void)?
+            var onCommit: ((String) -> Void)?
+            var onEndOfUtterance: ((Double) -> Void)?
+            var onStatus: ((String) -> Void)?
+            var onError: ((String) -> Void)?
+
+            func start(
+                language: String,
+                contextTitle: String,
+                contextDescription: String,
+                onReady: @escaping () -> Void,
+                onPartial: @escaping (String) -> Void,
+                onCommit: @escaping (String) -> Void,
+                onEndOfUtterance: @escaping (Double) -> Void,
+                onStatus: @escaping (String) -> Void,
+                onError: @escaping (String) -> Void
+            ) {
+                self.startedLanguage = language
+                self.contextTitle = contextTitle
+                self.contextDescription = contextDescription
+                self.onReady = onReady
+                self.onPartial = onPartial
+                self.onCommit = onCommit
+                self.onEndOfUtterance = onEndOfUtterance
+                self.onStatus = onStatus
+                self.onError = onError
+            }
+
+            func updateContext(title: String, description: String) {
+                self.contextTitle = title
+                self.contextDescription = description
+            }
+
+            func pushAudio(_ pcm16: Data) { pushedChunks.append(pcm16) }
+            func flush() { flushed += 1 }
+            func stop() { stopped += 1 }
+        }
+
+        final class FakeTtsClient: VoiceTextClient {
+            var bodies: [JSON] = []
+            var cancelled = 0
+            func stream(apiKey: String, body: JSON,
+                        onEvent: @escaping (JSON) -> Void,
+                        onComplete: @escaping (Result<Void, Error>) -> Void) -> () -> Void {
+                bodies.append(body)
+                return { self.cancelled += 1 }
+            }
+        }
+
+        let agents = FakeAgents.standard()
+        let tools = VoiceTools(source: agents)
+        let recognizer = FakeRecognizer()
+        var socketsOpened = 0
+        var scheduled: [() -> Void] = []
+        let tts = FakeTtsClient()
+        let session = VoiceSession(
+            tools: tools,
+            queue: nil,
+            after: { _, block in scheduled.append(block) },
+            ttsClient: tts,
+            makeSpeechRecognizer: { recognizer },
+            makeSocket: { _ in
+                socketsOpened += 1
+                return FakeSocket()
+            }
+        )
+
+        var supervisorAsked: [String] = []
+        var supervisorUpdates: [(String, Bool) -> Void] = []
+        session.useSupervisorBridge = { true }
+        session.onAskSupervisorStreaming = { msg, update in
+            supervisorAsked.append(msg)
+            supervisorUpdates.append(update)
+        }
+
+        // Works with an empty Gemini API key and opens ZERO Gemini Live WebSockets.
+        let noKeyConfig = VoiceSession.Configuration(apiKey: "", voice: "Puck", prompt: "", language: "en-US")
+        session.start(noKeyConfig, voiceOn: true)
+        XCTAssertEqual(socketsOpened, 0)
+        XCTAssertEqual(recognizer.startedLanguage, "en-US")
+        XCTAssertTrue(recognizer.contextTitle.contains("crew"))
+        XCTAssertTrue(recognizer.contextTitle.contains("auneme"))
+        XCTAssertEqual(session.state, .connecting)
+
+        recognizer.onReady?()
+        XCTAssertEqual(session.state, .listening)
+
+        // Mic PCM goes directly to the local recognizer.
+        let pcm = Data(repeating: 0x10, count: 1280)
+        session.sendAudio(pcm)
+        XCTAssertEqual(recognizer.pushedChunks.count, 1)
+        XCTAssertEqual(socketsOpened, 0)
+
+        // Multi-sentence utterance: low EOU pauses flush until sentence 2 commits and high EOU arrives.
+        recognizer.onPartial?("Check the tests")
+        recognizer.onCommit?("Check the tests.")
+        recognizer.onEndOfUtterance?(0.20) // Mid-thought pause -> cancels pending flush.
+        let pendingAfterLowEou = scheduled
+        scheduled.removeAll()
+        pendingAfterLowEou.forEach { $0() }
+        XCTAssertEqual(supervisorAsked.count, 0)
+
+        recognizer.onPartial?("And push if green")
+        recognizer.onCommit?("And push if green.")
+        recognizer.onEndOfUtterance?(0.94)
+        let pendingAfterHighEou = scheduled
+        scheduled.removeAll()
+        pendingAfterHighEou.forEach { $0() }
+        XCTAssertEqual(supervisorAsked, ["Check the tests. And push if green."])
+        supervisorUpdates.removeFirst()("All tests passed.", true)
+        // With empty Gemini key, TTS silently skips instead of failing.
+        XCTAssertEqual(tts.bodies.count, 0)
+
+        // With a Gemini key present, TTS speaks replies and partial local STT triggers barge-in.
+        session.start(VoiceSession.Configuration(apiKey: "tts-key", voice: "Puck", prompt: "", language: "en-US"), voiceOn: true)
+        XCTAssertEqual(socketsOpened, 0)
+        recognizer.onReady?()
+        recognizer.onCommit?("Status report.")
+        recognizer.onEndOfUtterance?(0.95)
+        let flushNow = scheduled
+        scheduled.removeAll()
+        flushNow.forEach { $0() }
+        XCTAssertEqual(supervisorAsked.count, 2)
+        supervisorUpdates.removeFirst()("Everything is running cleanly.", true)
+        XCTAssertEqual(tts.bodies.count, 1)
+
+        recognizer.onPartial?("Wait")
+        XCTAssertEqual(tts.cancelled, 1)
+
+        // Muting flushes local STT; turning voice off stops it cleanly.
+        session.setMuted(true)
+        XCTAssertEqual(recognizer.flushed, 1)
+        session.setVoiceOn(false)
+        XCTAssertGreaterThanOrEqual(recognizer.stopped, 1)
+    }
 }
