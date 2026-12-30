@@ -7,9 +7,9 @@ name: iPhone check
 on:
   push:
     branches: [master]
-    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, 3rdparty/sherpa-onnx/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, bin/fetch-sherpa-onnx, .github/workflows/ios-check.yml]
   pull_request:
-    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, .github/workflows/ios-check.yml]
+    paths: [ios/**, share/voice/**, 3rdparty/tinyasr/**, 3rdparty/sherpa-onnx/**, bin/pack-crewd-bundle, bin/build-tinyasr-ios, bin/fetch-sherpa-onnx, .github/workflows/ios-check.yml]
   workflow_dispatch:
 
 permissions:
@@ -46,6 +46,15 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           bin/build-tinyasr-ios --simulator
+
+      - name: Cache sherpa-onnx iOS XCFramework
+        uses: actions/cache@v4
+        with:
+          path: build/sherpa-onnx-ios
+          key: sherpa-onnx-ios-v2.0.4-${{ hashFiles('bin/fetch-sherpa-onnx') }}
+
+      - name: Fetch sherpa-onnx XCFramework (Kokoro TTS)
+        run: bin/fetch-sherpa-onnx --ios
 
       - name: Generate the Xcode project
         run: |

@@ -1545,4 +1545,127 @@ final class VoiceSessionTests: XCTestCase {
         session.setVoiceOn(false)
         XCTAssertGreaterThanOrEqual(recognizer.stopped, 1)
     }
+
+    func testKokoroSpeakerMappingNormalizationAndPcm() {
+        XCTAssertEqual(KokoroModels.speakerId(for: "Puck"), 18)
+        XCTAssertEqual(KokoroModels.speakerId(for: "Kore"), 5)
+        XCTAssertEqual(KokoroModels.speakerId(for: "Aoede"), 1)
+        XCTAssertEqual(KokoroModels.speakerId(for: "Fenrir"), 14)
+        XCTAssertEqual(KokoroModels.speakerId(for: "Leda"), 3)
+        XCTAssertEqual(KokoroModels.speakerId(for: "bf_emma"), 21)
+        XCTAssertEqual(KokoroModels.speakerId(for: "unknown"), 18)
+
+        let norm = KokoroModels.normalizeText("PR #19 passed 100% on FullDNA (v2.0.4) — `crewd` is OK!")
+        XCTAssertTrue(norm.contains("p r"), norm)
+        XCTAssertTrue(norm.contains("number nineteen"), norm)
+        XCTAssertTrue(norm.contains("one hundred percent"), norm)
+        XCTAssertTrue(norm.contains("full d n a"), norm)
+        XCTAssertTrue(norm.contains("crew d"), norm)
+        XCTAssertFalse(norm.contains("`"), norm)
+
+        let samples: [Float] = [-1.5, 0.0, 1.5]
+        let pcm = samples.withUnsafeBufferPointer { KokoroModels.floatToPcm16($0) }
+        XCTAssertEqual(pcm.count, 6)
+        pcm.withUnsafeBytes { raw in
+            XCTAssertEqual(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: Int16.self)), -32767)
+            XCTAssertEqual(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: 2, as: Int16.self)), 0)
+            XCTAssertEqual(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: Int16.self)), 32767)
+        }
+    }
+
+    func testLocalSttAndLocalTtsWorkEndToEndWithZeroGeminiKey() {
+        final class FakeRecognizer: SpeechRecognizer {
+            var onReady: (() -> Void)?
+            var onPartial: ((String) -> Void)?
+            var onCommit: ((String) -> Void)?
+            var onEndOfUtterance: ((Double) -> Void)?
+            func start(
+                language: String, contextTitle: String, contextDescription: String,
+                onReady: @escaping () -> Void, onPartial: @escaping (String) -> Void,
+                onCommit: @escaping (String) -> Void, onEndOfUtterance: @escaping (Double) -> Void,
+                onStatus: @escaping (String) -> Void, onError: @escaping (String) -> Void
+            ) {
+                self.onReady = onReady
+                self.onPartial = onPartial
+                self.onCommit = onCommit
+                self.onEndOfUtterance = onEndOfUtterance
+            }
+            func updateContext(title: String, description: String) {}
+            func pushAudio(_ pcm16: Data) {}
+            func flush() {}
+            func stop() {}
+        }
+
+        final class FakeSynthesizer: SpeechSynthesizer {
+            struct Req {
+                let text: String
+                let voice: String
+                let onChunk: (Data) -> Void
+                let onComplete: (Result<Void, Error>) -> Void
+            }
+            var requests: [Req] = []
+            var cancels = 0
+
+            func synthesize(
+                text: String, voice: String, speed: Float,
+                onChunk: @escaping (Data) -> Void,
+                onStatus: @escaping (String) -> Void,
+                onComplete: @escaping (Result<Void, Error>) -> Void
+            ) {
+                requests.append(Req(text: text, voice: voice, onChunk: onChunk, onComplete: onComplete))
+            }
+            func cancel() { cancels += 1 }
+        }
+
+        let agents = FakeAgents.standard()
+        let tools = VoiceTools(source: agents)
+        let recognizer = FakeRecognizer()
+        let synth = FakeSynthesizer()
+        var socketsOpened = 0
+        var playedAudio: [Data] = []
+        var scheduled: [() -> Void] = []
+
+        let session = VoiceSession(
+            tools: tools,
+            queue: nil,
+            after: { _, block in scheduled.append(block) },
+            makeSpeechRecognizer: { recognizer },
+            makeSpeechSynthesizer: { synth },
+            makeSocket: { _ in
+                socketsOpened += 1
+                return FakeSocket()
+            }
+        )
+        session.onAudio = { playedAudio.append($0) }
+        session.useSupervisorBridge = { true }
+        session.onAskSupervisorStreaming = { _, update in
+            update("Build is green. Ready to ship.", true)
+        }
+
+        // Completely offline: empty Gemini key, zero WebSockets, zero cloud TTS.
+        session.start(.init(apiKey: "", voice: "Kore", prompt: "", language: "en-US"), voiceOn: true)
+        XCTAssertEqual(socketsOpened, 0)
+        recognizer.onReady?()
+        XCTAssertEqual(session.state, .listening)
+
+        recognizer.onCommit?("Status?")
+        recognizer.onEndOfUtterance?(0.96)
+        let flush = scheduled
+        scheduled.removeAll()
+        flush.forEach { $0() }
+
+        XCTAssertEqual(synth.requests.count, 1)
+        XCTAssertEqual(synth.requests[0].voice, "Kore")
+        XCTAssertEqual(synth.requests[0].text, "Build is green. Ready to ship.")
+
+        let chunk = Data(repeating: 0x05, count: 960)
+        synth.requests[0].onChunk(chunk)
+        XCTAssertEqual(playedAudio, [chunk])
+        XCTAssertEqual(session.state, .speaking)
+
+        // Barge-in cancels on-device Kokoro synthesis immediately.
+        recognizer.onPartial?("Wait")
+        XCTAssertGreaterThanOrEqual(synth.cancels, 1)
+        XCTAssertEqual(session.state, .listening)
+    }
 }

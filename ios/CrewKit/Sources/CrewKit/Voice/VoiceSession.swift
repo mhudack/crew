@@ -143,6 +143,7 @@ public final class VoiceSession {
 
     private let makeSocket: (_ apiKey: String) -> VoiceSocket
     private let makeSpeechRecognizer: (() -> SpeechRecognizer)?
+    private let makeSpeechSynthesizer: (() -> SpeechSynthesizer)?
     private let textClient: VoiceTextClient?
     private let ttsClient: VoiceTextClient?
     private let after: (TimeInterval, @escaping () -> Void) -> Void
@@ -153,6 +154,7 @@ public final class VoiceSession {
     private var configuration: Configuration?
     private var socket: VoiceSocket?
     private var speechRecognizer: SpeechRecognizer?
+    private var speechSynthesizer: SpeechSynthesizer?
     private var localSttActive = false
     private var localSttPartial = ""
     private var generation = 0
@@ -245,6 +247,7 @@ public final class VoiceSession {
                 textClient: VoiceTextClient? = nil,
                 ttsClient: VoiceTextClient? = nil,
                 makeSpeechRecognizer: (() -> SpeechRecognizer)? = nil,
+                makeSpeechSynthesizer: (() -> SpeechSynthesizer)? = nil,
                 makeSocket: @escaping (_ apiKey: String) -> VoiceSocket) {
         self.tools = tools
         self.queue = queue
@@ -253,6 +256,7 @@ public final class VoiceSession {
         self.textClient = textClient
         self.ttsClient = ttsClient
         self.makeSpeechRecognizer = makeSpeechRecognizer
+        self.makeSpeechSynthesizer = makeSpeechSynthesizer
         self.makeSocket = makeSocket
         tools.onAction = { [weak self] text in self?.append(.action, text, open: false) }
         tools.onActed = { [weak self] id in self?.scheduleScreenUpdate(id, delay: Self.screenSettleDelay) }
@@ -1480,6 +1484,7 @@ public final class VoiceSession {
         let cancel = cancelTts
         cancelTts = nil
         cancel?()
+        speechSynthesizer?.cancel()
     }
 
     private func speakTts(_ text: String) {
@@ -1495,12 +1500,78 @@ public final class VoiceSession {
         pumpTtsQueue()
     }
 
+    private var useLocalTts: Bool { makeSpeechSynthesizer != nil }
+
     private func pumpTtsQueue() {
         guard !ttsBusy, !ttsQueue.isEmpty else {
             updateState()
             return
         }
-        guard isOn, voiceOn, !paused, let configuration, let ttsClient,
+        guard isOn, voiceOn, !paused, let configuration else {
+            ttsQueue.removeAll()
+            updateState()
+            return
+        }
+        if useLocalTts {
+            let clean = ttsQueue.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty {
+                pumpTtsQueue()
+                return
+            }
+            if speechSynthesizer == nil {
+                speechSynthesizer = makeSpeechSynthesizer?()
+            }
+            guard let synth = speechSynthesizer else {
+                ttsQueue.removeAll()
+                updateState()
+                return
+            }
+            ttsGen += 1
+            let gen = ttsGen
+            ttsBusy = true
+            updateState()
+            synth.synthesize(
+                text: clean,
+                voice: configuration.voice,
+                speed: 1.0,
+                onChunk: { [weak self] pcm in
+                    self?.onQueue { session in
+                        guard session.ttsGen == gen, session.voiceOn, !pcm.isEmpty else { return }
+                        session.lastSupervisor = session.now()
+                        session.ttsPlaying = true
+                        session.onAudio?(pcm)
+                        session.updateState()
+                    }
+                },
+                onStatus: { [weak self] text in
+                    self?.onQueue { session in
+                        guard !text.isEmpty else { return }
+                        session.append(.notice, text, open: false)
+                    }
+                },
+                onComplete: { [weak self] result in
+                    self?.onQueue { session in
+                        guard session.ttsGen == gen else { return }
+                        session.ttsBusy = false
+                        if case .failure(let error) = result {
+                            session.ttsQueue.removeAll()
+                            session.ttsPlaying = false
+                            session.append(.notice, "Couldn't speak reply: \(error.localizedDescription)", open: false)
+                            session.updateState()
+                            return
+                        }
+                        if !session.ttsQueue.isEmpty {
+                            session.pumpTtsQueue()
+                            return
+                        }
+                        session.ttsPlaying = false
+                        session.updateState()
+                    }
+                }
+            )
+            return
+        }
+        guard let ttsClient,
               !configuration.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             ttsQueue.removeAll()
             updateState()

@@ -19,6 +19,7 @@ on:
       - 'CMakeLists.txt'
       - 'bin/build'
       - 'bin/build-crewd'
+      - 'bin/fetch-sherpa-onnx'
       - 'bin/package-macos'
       - 'bin/package-linux'
       - '.github/workflows/release.yml'
@@ -185,7 +186,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config git curl file patchelf desktop-file-utils zlib1g-dev \
+            build-essential cmake pkg-config git curl bzip2 file patchelf desktop-file-utils zlib1g-dev \
             qt6-base-dev qt6-declarative-dev qt6-websockets-dev qt6-multimedia-dev \
             qt6-wayland libqt6svg6 qt6-image-formats-plugins \
             qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \

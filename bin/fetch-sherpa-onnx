@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Fetch prebuilt sherpa-onnx v2.0.4 static libraries (Apache-2.0, zero espeak-ng/GPL)
+# for on-device Kokoro-82M TTS on desktop (Linux/macOS) and iOS.
+#
+# Usage:
+#   bin/fetch-sherpa-onnx --desktop [dest_dir]   # extracts lib/*.a into dest_dir/lib
+#   bin/fetch-sherpa-onnx --ios                  # extracts ios/Vendor/sherpa-onnx.xcframework
+set -euo pipefail
+
+VERSION="2.0.4"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE="${1:---desktop}"
+
+case "$MODE" in
+  --desktop)
+    DEST="${2:-$ROOT/build/sherpa-onnx}"
+    if [ -f "$DEST/lib/libsherpa-onnx-c-api.a" ] && [ -f "$DEST/lib/libonnxruntime.a" ] \
+       && [ "$(cat "$DEST/.version" 2>/dev/null || true)" = "$VERSION" ]; then
+      echo "✓ sherpa-onnx v$VERSION desktop static libs already present at $DEST"
+      exit 0
+    fi
+
+    OS="$(uname -s)"
+    ARCH="$(uname -m)"
+    case "$OS/$ARCH" in
+      Linux/x86_64)   ARCHIVE="sherpa-onnx-v${VERSION}-linux-x64-static-lib.tar.bz2" ;;
+      Linux/aarch64|Linux/arm64) ARCHIVE="sherpa-onnx-v${VERSION}-linux-aarch64-static-lib.tar.bz2" ;;
+      Darwin/arm64)   ARCHIVE="sherpa-onnx-v${VERSION}-osx-arm64-static-lib.tar.bz2" ;;
+      Darwin/x86_64)  ARCHIVE="sherpa-onnx-v${VERSION}-osx-x64-static-lib.tar.bz2" ;;
+      *)
+        echo "error: unsupported platform for prebuilt sherpa-onnx: $OS/$ARCH" >&2
+        exit 1
+        ;;
+    esac
+
+    URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${VERSION}/${ARCHIVE}"
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+
+    echo "▶ Downloading $ARCHIVE"
+    curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP/$ARCHIVE"
+    tar -xjf "$TMP/$ARCHIVE" -C "$TMP"
+
+    SRC_DIR="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+    if [ ! -f "$SRC_DIR/lib/libsherpa-onnx-c-api.a" ]; then
+      echo "error: extracted archive missing lib/libsherpa-onnx-c-api.a" >&2
+      exit 1
+    fi
+
+    rm -rf "$DEST"
+    mkdir -p "$DEST"
+    mv "$SRC_DIR/lib" "$DEST/lib"
+    printf '%s\n' "$VERSION" > "$DEST/.version"
+    echo "✓ Installed sherpa-onnx v$VERSION static libs into $DEST"
+    ;;
+
+  --ios)
+    CACHE_DIR="${SHERPA_ONNX_IOS_CACHE:-$ROOT/build/sherpa-onnx-ios}"
+    ZIP="$CACHE_DIR/sherpa-onnx-v${VERSION}-ios-static.xcframework.zip"
+    OUT_DIR="$ROOT/ios/Vendor"
+    XCFRAMEWORK="$OUT_DIR/sherpa-onnx.xcframework"
+    URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/xcframework/sherpa-onnx-v${VERSION}-ios-static.xcframework.zip"
+
+    mkdir -p "$CACHE_DIR" "$OUT_DIR"
+    if [ ! -s "$ZIP" ]; then
+      echo "▶ Downloading sherpa-onnx-v${VERSION}-ios-static.xcframework.zip"
+      curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ZIP.tmp"
+      mv "$ZIP.tmp" "$ZIP"
+    fi
+
+    if [ ! -d "$XCFRAMEWORK" ] || [ "$(cat "$XCFRAMEWORK/.version" 2>/dev/null || true)" != "$VERSION" ]; then
+      rm -rf "$XCFRAMEWORK"
+      unzip -q "$ZIP" -d "$OUT_DIR"
+      printf '%s\n' "$VERSION" > "$XCFRAMEWORK/.version"
+    fi
+    echo "✓ Prepared $XCFRAMEWORK"
+    ;;
+
+  *)
+    echo "usage: $0 [--desktop [dest_dir] | --ios]" >&2
+    exit 2
+    ;;
+esac

@@ -42,6 +42,7 @@
 #include "../crewd/mcp.h"
 #include "../crewd/transcript.h"
 #include "rows.h"
+#include "kokoro_tts_engine.h"
 #include "streammodel.h"
 #include "tinyasr_engine.h"
 #include "sync.h"
@@ -8179,6 +8180,108 @@ JSON
         voice.setVoiceOn(false);
         QVERIFY(fakeStt->stopped >= 1);
         QCOMPARE(voice.state(), QString("off"));
+    }
+
+    void kokoroTtsSpeakerMappingAndNormalization() {
+#if CREW_HAS_KOKORO_TTS
+        QVERIFY(KokoroTtsEngine::available());
+#endif
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Puck")), 18);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Kore")), 5);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Aoede")), 1);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Fenrir")), 14);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Leda")), 3);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("bf_emma")), 21);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("unknown-voice")), 18);
+
+        const QString norm = KokoroTtsEngine::normalizeText(
+            QStringLiteral("PR #19 passed 100% on FullDNA (v2.0.4) — `crewd` is OK!"));
+        QVERIFY2(norm.contains(QStringLiteral("p r")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("number nineteen")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("one hundred percent")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("full d n a")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("crew d")), qPrintable(norm));
+        QVERIFY2(!norm.contains(QChar('`')), qPrintable(norm));
+
+        const float samples[3] = {-1.5f, 0.0f, 1.5f};
+        const QByteArray pcm = KokoroTtsEngine::floatToPcm16(samples, 3);
+        QCOMPARE(pcm.size(), 6);
+        const auto *ints = reinterpret_cast<const int16_t *>(pcm.constData());
+        QCOMPARE(ints[0], int16_t(-32767));
+        QCOMPARE(ints[1], int16_t(0));
+        QCOMPARE(ints[2], int16_t(32767));
+    }
+
+    void voiceUsesLocalTtsInBridgedModeWithoutGeminiKey() {
+        struct FakeLocalStt : LocalStt {
+            using LocalStt::LocalStt;
+            void start(const QString &, const QString &, const QString &) override {}
+            void updateContext(const QString &, const QString &) override {}
+            void pushPcm(const QByteArray &) override {}
+            void flush() override {}
+            void stop() override {}
+        };
+        struct FakeLocalTts : LocalTts {
+            using LocalTts::LocalTts;
+            struct Req {
+                int id;
+                QString text;
+                QString voice;
+            };
+            QList<Req> requests;
+            int cancels = 0;
+
+            void synthesize(int requestId, const QString &text, const QString &voiceName, float) override {
+                requests << Req{requestId, text, voiceName};
+            }
+            void cancel() override { ++cancels; }
+        };
+
+        FakeAgents agents;
+        FakeLocalStt *fakeStt = nullptr;
+        FakeLocalTts *fakeTts = nullptr;
+        Voice::Options opts;
+        opts.audio = false;
+        opts.key = QString(); // Zero Gemini API key — 100% local STT + TTS!
+        opts.voiceName = QStringLiteral("Kore");
+        opts.localStt = true;
+        opts.localTts = true;
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new FakeLocalStt(parent);
+            return fakeStt;
+        };
+        opts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new FakeLocalTts(parent);
+            return fakeTts;
+        };
+
+        Voice voice(&agents, opts);
+        voice.setSupervisorBridge(
+            [](const QString &, std::function<void(const QString &)> done) {
+                done(QStringLiteral("Build is green. Ready to ship."));
+            },
+            [] { return true; });
+
+        voice.start();
+        QVERIFY(fakeStt != nullptr);
+        emit fakeStt->ready();
+        QCOMPARE(voice.state(), QString("listening"));
+
+        emit fakeStt->committed(QStringLiteral("Status?"));
+        emit fakeStt->endOfUtterance(0.95);
+        QTRY_VERIFY_WITH_TIMEOUT(fakeTts != nullptr && !fakeTts->requests.isEmpty(), 2000);
+        QCOMPARE(fakeTts->requests.first().voice, QString("Kore"));
+        QCOMPARE(fakeTts->requests.first().text, QString("Build is green. Ready to ship."));
+
+        const int reqId = fakeTts->requests.first().id;
+        emit fakeTts->audioChunk(reqId, QByteArray(960, '\x02'));
+        QCOMPARE(voice.audioReceived(), qint64(960));
+        QCOMPARE(voice.state(), QString("speaking"));
+
+        // Barge-in on partial local STT cancels local Kokoro synthesis.
+        emit fakeStt->partial(QStringLiteral("Hold on"));
+        QVERIFY(fakeTts->cancels >= 1);
+        QCOMPARE(voice.state(), QString("listening"));
     }
 };
 

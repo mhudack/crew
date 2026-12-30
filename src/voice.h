@@ -13,6 +13,7 @@
 
 class ConfigStore;
 class LocalStt;
+class LocalTts;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QWebSocket;
@@ -91,6 +92,10 @@ public:
         bool localStt = false;
         // Optional factory override for unit tests.
         std::function<LocalStt *(QObject *)> makeLocalStt;
+        // On-device Kokoro-82M TTS for bridged voice mode (no Gemini TTS API).
+        bool localTts = false;
+        // Optional factory override for unit tests.
+        std::function<LocalTts *(QObject *)> makeLocalTts;
     };
     // As the app runs it: the real endpoint, the key where SPEC.md puts it,
     // CREW_VOICE_INPUT and CREW_VOICE_URL.
@@ -235,6 +240,8 @@ private:
     void pumpTtsQueue();
     void consumeTtsSse(int gen, bool finalChunk);
     void abortTtsRequest();
+    bool useLocalTts() const;
+    void ensureLocalTts();
     void sendTextHttp(const QString &text, const QString &context = {});
     void startTextRequest(int gen);
     void consumeTextSse(int gen, bool finalChunk);
@@ -307,6 +314,7 @@ private:
     bool m_sessionBridged = false;
     bool m_localSttActive = false;
     LocalStt *m_localStt = nullptr;
+    LocalTts *m_localTts = nullptr;
     QString m_localSttPartial;
     int m_sessionGen = 0;
     int m_bridgedWaiting = 0;

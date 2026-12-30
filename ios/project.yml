@@ -73,7 +73,11 @@ targets:
       - target: CrewShare
       - framework: Vendor/TinyASR.xcframework
         embed: false
+      - framework: Vendor/sherpa-onnx.xcframework
+        embed: false
       - sdk: libz.tbd
+      - sdk: libc++.tbd
+      - sdk: Accelerate.framework
     settings:
       base:
         ENABLE_USER_SCRIPT_SANDBOXING: NO

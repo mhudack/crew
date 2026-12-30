@@ -1,4 +1,5 @@
 #include "voice.h"
+#include "kokoro_tts_engine.h"
 #include "tinyasr_engine.h"
 
 #include <algorithm>
@@ -147,6 +148,8 @@ Voice::Options Voice::fromEnvironment() {
     options.inputFile = qEnvironmentVariable("CREW_VOICE_INPUT");
     options.localStt = TinyAsrEngine::available()
         && qEnvironmentVariable("CREW_STT").trimmed().toLower() != QLatin1String("gemini");
+    options.localTts = KokoroTtsEngine::available()
+        && qEnvironmentVariable("CREW_TTS").trimmed().toLower() != QLatin1String("gemini");
     return options;
 }
 
@@ -1837,6 +1840,8 @@ void Voice::abortTtsRequest() {
     m_ttsQueue.clear();
     m_ttsSpokenLen = 0;
     m_ttsSpokenPrefix.clear();
+    if (m_localTts)
+        m_localTts->cancel();
     if (m_ttsReply) {
         QNetworkReply *reply = m_ttsReply;
         m_ttsReply = nullptr;
@@ -1844,6 +1849,51 @@ void Voice::abortTtsRequest() {
         reply->abort();
         reply->deleteLater();
     }
+}
+
+bool Voice::useLocalTts() const {
+    return m_options.localTts || bool(m_options.makeLocalTts);
+}
+
+void Voice::ensureLocalTts() {
+    if (m_localTts)
+        return;
+    m_localTts = m_options.makeLocalTts ? m_options.makeLocalTts(this) : new KokoroTtsEngine({}, {}, this);
+    connect(m_localTts, &LocalTts::audioChunk, this, [this](int reqId, const QByteArray &pcm) {
+        if (reqId != m_ttsGen || !m_voiceOn || pcm.isEmpty())
+            return;
+        m_audioReceived += pcm.size();
+        m_ttsPlaying = true;
+        m_lastSpoke = now();
+        if (m_speaker)
+            m_speaker->play(pcm);
+        updateState();
+    });
+    connect(m_localTts, &LocalTts::finished, this, [this](int reqId) {
+        if (reqId != m_ttsGen)
+            return;
+        m_ttsBusy = false;
+        if (!m_ttsQueue.isEmpty()) {
+            pumpTtsQueue();
+            return;
+        }
+        m_ttsPlaying = false;
+        updateState();
+    });
+    connect(m_localTts, &LocalTts::statusNotice, this, [this](const QString &text) {
+        if (!text.isEmpty())
+            note("status", text);
+    });
+    connect(m_localTts, &LocalTts::failed, this, [this](int reqId, const QString &reason) {
+        if (reqId != m_ttsGen)
+            return;
+        m_ttsQueue.clear();
+        m_ttsBusy = false;
+        m_ttsPlaying = false;
+        qCWarning(voiceLog).noquote() << "Local TTS failed:" << reason;
+        note("status", tr("Couldn't speak reply: %1").arg(reason));
+        updateState();
+    });
 }
 
 void Voice::speakTts(const QString &text) {
@@ -1864,7 +1914,25 @@ void Voice::pumpTtsQueue() {
         updateState();
         return;
     }
-    if (!m_voiceOn || m_options.ttsUrl.isEmpty() || key().isEmpty()) {
+    if (!m_voiceOn) {
+        m_ttsQueue.clear();
+        updateState();
+        return;
+    }
+    if (useLocalTts()) {
+        const QString clean = m_ttsQueue.takeFirst().trimmed();
+        if (clean.isEmpty()) {
+            pumpTtsQueue();
+            return;
+        }
+        ensureLocalTts();
+        const int gen = ++m_ttsGen;
+        m_ttsBusy = true;
+        updateState();
+        m_localTts->synthesize(gen, clean, m_options.voiceName);
+        return;
+    }
+    if (m_options.ttsUrl.isEmpty() || key().isEmpty()) {
         m_ttsQueue.clear();
         updateState();
         return;
