@@ -8105,10 +8105,15 @@ JSON
             void stop() override { ++stopped; }
         };
 
-        FakeVoiceAgents agents;
-        agents.list = {
-            {"a1", "Crew Too", "claude", "idle", "", "", "/home/mike/Code/crew", "mac", true, true},
-        };
+        FakeAgents agents;
+        voice::Agent a1;
+        a1.id = "a1";
+        a1.name = "Crew Too";
+        a1.agent = "claude";
+        a1.state = "idle";
+        a1.folder = "/home/mike/Code/crew";
+        a1.computer = "mac";
+        agents.list = {a1};
 
         // Ensure no Gemini Live WebSocket is ever opened in local STT mode.
         QWebSocketServer wsServer(QString(), QWebSocketServer::NonSecureMode);
@@ -8158,7 +8163,14 @@ JSON
         QCOMPARE(wsConnections, 0);
 
         // Agent list updates propagate context biasing to the active STT engine.
-        agents.list.append({"a2", "FullDNA", "agy", "idle", "", "", "/home/mike/Code/FullDNA", "devbox", true, false});
+        voice::Agent a2;
+        a2.id = "a2";
+        a2.name = "FullDNA";
+        a2.agent = "agy";
+        a2.state = "idle";
+        a2.folder = "/home/mike/Code/FullDNA";
+        a2.computer = "devbox";
+        agents.list.append(a2);
         emit agents.changed();
         QVERIFY(fakeStt->title.contains(QStringLiteral("FullDNA")));
 
