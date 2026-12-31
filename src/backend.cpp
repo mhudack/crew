@@ -412,6 +412,14 @@ QCborMap Backend::fleetAgentInfo(const Session *session) const {
         info.insert(QStringLiteral("kind"), session->kind());
     if (!question.isEmpty())
         info.insert(QStringLiteral("question"), question);
+    if (!session->statusText().isEmpty())
+        info.insert(QStringLiteral("status"), session->statusText());
+    if (session->bgTasks() > 0)
+        info.insert(QStringLiteral("bg_tasks"), session->bgTasks());
+    if (session->awaitingReply())
+        info.insert(QStringLiteral("awaiting_reply"), true);
+    if (session->lastActivityAt() > 0)
+        info.insert(QStringLiteral("last_activity_at"), session->lastActivityAt());
     if (!session->title().isEmpty())
         info.insert(QStringLiteral("title"), session->title());
     const QCborValue req = session->observation().value(QStringLiteral("request"));

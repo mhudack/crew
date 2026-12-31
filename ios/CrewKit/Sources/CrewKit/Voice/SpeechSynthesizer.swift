@@ -81,7 +81,7 @@ public enum KokoroModels {
     public static func floatToPcm16(_ samples: UnsafeBufferPointer<Float>) -> Data {
         guard !samples.isEmpty else { return Data() }
         var data = Data(count: samples.count * 2)
-        data.withUnsafeMutableBytes { raw in
+        data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
             for i in 0..<samples.count {
                 let clamped = max(-1.0 as Float, min(1.0 as Float, samples[i]))
                 let val = Int16((clamped * 32767.0).rounded()).littleEndian

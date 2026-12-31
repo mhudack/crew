@@ -102,12 +102,17 @@ Rectangle {
             lines.push(session.error)
         else if (session.phase === "blocked")
             lines.push(session.message.length ? session.message
+                : session.statusText.length ? session.statusText
                 : session.kind === "permission" ? qsTr("Needs your permission")
                 : session.kind === "question" ? qsTr("Has a question")
                 : session.kind === "auth" ? qsTr("Needs you to sign in")
                 : qsTr("Waiting for you"))
+        else if (session.statusText.length)
+            lines.push(session.statusText)
         else if (session.title.length)
             lines.push(session.title)
+        if (session.bgTasks > 0)
+            lines.push(qsTr("%1 bg").arg(session.bgTasks))
         if (session.displayDirectory.length)
             lines.push(session.displayDirectory)
         return lines.join("\n")
@@ -293,6 +298,7 @@ Rectangle {
                     readonly property bool dragged: tabBar.dragFrom === index
                     readonly property string phase: session.phase
                     readonly property bool waiting: phase === "blocked"
+                    readonly property bool asked: session.reachable && session.running && !waiting && phase !== "working" && session.awaitingReply
                     readonly property bool failed: phase === "failed" || (phase === "offline" && win.hostDown(session.host))
                     readonly property bool nextIsChosen: index + 1 === backend.current && !win.hostPage
                     readonly property string subtitleText: {
@@ -302,18 +308,22 @@ Rectangle {
                             return session.error
                         if (waiting)
                             return session.message.length ? session.message
+                                : session.statusText.length ? session.statusText
                                 : session.kind === "permission" ? qsTr("Needs permission")
                                 : session.kind === "question" ? qsTr("Has a question")
                                 : session.kind === "auth" ? qsTr("Needs sign in")
                                 : qsTr("Needs input")
                         const hostTag = tabBar.grouped && !!session.host && !session.host.local ? session.host.name : ""
-                        const detail = session.title.length ? session.title
+                        const bgTag = session.running && session.bgTasks > 0 ? qsTr("%1 bg").arg(session.bgTasks) : ""
+                        const live = session.statusText.length ? session.statusText : session.title
+                        const detail = live.length ? live
                             : !session.started ? qsTr("Not started")
                             : !session.running ? qsTr("Stopped")
                             : phase === "working" ? qsTr("Working…")
                             : phase === "unread" ? qsTr("Done")
                             : session.displayDirectory
-                        return hostTag.length ? hostTag + " · " + detail : detail
+                        const prefix = [hostTag, bgTag].filter(p => p.length > 0).join(" · ")
+                        return prefix.length ? prefix + " · " + detail : detail
                     }
 
                     readonly property real shift: {
@@ -522,12 +532,12 @@ Rectangle {
                                 text: tab.subtitleText
                                 color: !tab.session.reachable ? win.faint
                                      : tab.failed ? win.danger
-                                     : tab.waiting ? win.amber
+                                     : tab.waiting || tab.asked ? win.amber
                                      : tab.phase === "working" ? theme.colors.green
                                      : tab.phase === "unread" ? win.unread
                                      : win.faint
                                 font.pixelSize: 10
-                                font.weight: tab.waiting ? Font.Medium : Font.Normal
+                                font.weight: tab.waiting || tab.asked ? Font.Medium : Font.Normal
                                 elide: Text.ElideRight
                             }
                         }

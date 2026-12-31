@@ -227,6 +227,14 @@ struct AgentRow: View {
                         .symbolEffect(.variableColor.iterative, isActive: !voice.muted)
                 }
                 Spacer(minLength: 6)
+                if isLive && agent.running && agent.bgTasks > 0 {
+                    Text("\(agent.bgTasks) bg")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                }
                 if isConnecting {
                     HStack(spacing: 4) {
                         ProgressView()
@@ -236,13 +244,13 @@ struct AgentRow: View {
                             .foregroundStyle(.secondary)
                     }
                 } else if let badge = stateBadge {
-                    if isLive && agent.needsYou {
+                    if isLive && (agent.needsYou || isAsked) {
                         Text(badge.label)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.orange)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .background(Color.orange.opacity(agent.needsYou ? 0.16 : 0.12), in: Capsule())
                     } else {
                         Text(badge.label)
                             .font(.caption2.weight(.semibold))
@@ -251,12 +259,12 @@ struct AgentRow: View {
                 }
             }
 
-            // Tier 2: Full-width live activity — prompt question, error, or active task.
+            // Tier 2: Full-width live activity — prompt question, error, current step, or latest reply.
             if let activity = activityText {
                 Text(activity)
-                    .font(.footnote.weight(isLive && agent.needsYou ? .medium : .regular))
+                    .font(.footnote.weight(isLive && (agent.needsYou || isAsked) ? .medium : .regular))
                     .foregroundStyle(activityColor)
-                    .lineLimit(isLive && agent.needsYou ? 2 : 1)
+                    .lineLimit(isLive && (agent.needsYou || isAsked) ? 2 : 1)
             }
 
             // Tier 3: Compact metadata rail — computer · folder (middle-truncated) · CLI · auto.
@@ -296,6 +304,11 @@ struct AgentRow: View {
         .animation(.easeInOut(duration: 0.2), value: isLive)
     }
 
+    private var isAsked: Bool {
+        let agent = entry.agent
+        return entry.host.isLive && agent.running && !agent.needsYou && agent.phase != .working && agent.awaitingReply
+    }
+
     private var railColor: Color {
         guard entry.host.isLive else { return .clear }
         switch entry.agent.phase {
@@ -303,7 +316,8 @@ struct AgentRow: View {
         case .failed: return .red
         case .working: return .green.opacity(0.75)
         case .unread: return .crewAccent
-        case .idle, .stopped, .notStarted: return .clear
+        case .idle: return isAsked ? .orange.opacity(0.75) : .clear
+        case .stopped, .notStarted: return .clear
         }
     }
 
@@ -317,18 +331,20 @@ struct AgentRow: View {
         case .unread: return ("Done", .crewAccent)
         case .stopped: return ("Stopped", .secondary)
         case .notStarted: return ("New", .secondary)
-        case .idle: return nil
+        case .idle: return isAsked ? ("Asked", .orange) : nil
         }
     }
 
     private var activityText: String? {
         let agent = entry.agent
+        let live = !agent.statusText.isEmpty ? agent.statusText : agent.title
         if !entry.host.isLive {
-            return agent.title.isEmpty ? nil : agent.title
+            return live.isEmpty ? nil : live
         }
         if !agent.error.isEmpty { return agent.error }
         if agent.needsYou {
             if !agent.message.isEmpty { return agent.message }
+            if !agent.statusText.isEmpty { return agent.statusText }
             switch agent.kind {
             case "permission": return "Needs your permission"
             case "question": return "Has a question"
@@ -336,7 +352,7 @@ struct AgentRow: View {
             default: return "Waiting for you"
             }
         }
-        if !agent.title.isEmpty { return agent.title }
+        if !live.isEmpty { return live }
         if agent.phase == .working { return "Working…" }
         if agent.phase == .unread { return "Finished" }
         return nil
@@ -346,7 +362,7 @@ struct AgentRow: View {
         guard entry.host.isLive else { return .secondary }
         let agent = entry.agent
         if !agent.error.isEmpty { return .red }
-        if agent.needsYou { return .orange }
+        if agent.needsYou || isAsked { return .orange }
         if agent.phase == .working || agent.phase == .unread { return .primary.opacity(0.8) }
         return .secondary
     }

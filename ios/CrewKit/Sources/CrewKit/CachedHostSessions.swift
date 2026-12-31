@@ -11,6 +11,7 @@ public struct CachedHostSessions: Codable, Equatable, Sendable {
         public var directory: String
         public var name: String
         public var title: String
+        public var statusText: String?
         public var skipPermissions: Bool
         public var started: Bool
         public var running: Bool
@@ -21,6 +22,7 @@ public struct CachedHostSessions: Codable, Equatable, Sendable {
             directory = live.directory
             name = live.name
             title = live.title
+            statusText = live.statusText.isEmpty ? nil : live.statusText
             skipPermissions = live.skipPermissions
             started = live.started
             running = live.running
@@ -38,7 +40,8 @@ public struct CachedHostSessions: Codable, Equatable, Sendable {
                 skipPermissions: skipPermissions,
                 started: started,
                 running: running,
-                activity: "idle"
+                activity: "idle",
+                statusText: statusText ?? ""
             )
         }
     }

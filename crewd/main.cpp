@@ -17,6 +17,7 @@
 // on any Linux, and it builds anywhere there's a C++ compiler.
 
 #include "config.h"
+#include "inspector.h"
 #include "mcp.h"
 #include "observer.h"
 #include "daemon.h"
@@ -370,7 +371,7 @@ int hook(const std::string &state, const std::string &kind) {
         return 0;
     }
     const auto event = oversized ? Value() : Value::fromJson(payload);
-    const auto summary = hookSummary(event, kind);
+    const auto summary = state == "working" ? hookWorkingStatus(event) : hookSummary(event, kind);
     const auto &name = event["tool_name"].toString();
     const auto tool = event["hook_event_name"].toString() == "PostToolUse"
         ? (name.size() <= 64 ? name : "other") : std::string();

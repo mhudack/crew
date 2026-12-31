@@ -95,6 +95,15 @@ public struct Agent: Identifiable, Equatable, Sendable {
     /// What it says about it, such as the question it's asking, on one line
     /// and at most 200 characters; "" when nothing.
     public var message: String
+    /// Concise live 1-line summary of what the agent is currently doing or
+    /// its latest substantive reply/question.
+    public var statusText: String
+    /// Running background tasks reported by the CLI (e.g. agy "2 task(s)").
+    public var bgTasks: Int
+    /// True when the agent is at its prompt and its last reply asks a question.
+    public var awaitingReply: Bool
+    /// Unix epoch ms of last meaningful activity/status change (0 if unknown).
+    public var lastActivityAt: Int64
     /// Its last report was an error.
     public var failed: Bool
 
@@ -131,6 +140,11 @@ public struct Agent: Identifiable, Equatable, Sendable {
         observation = meta["observation"].json
         let messageText = meta["msg"].string
         message = Agent.oneLine(messageText.isEmpty ? meta["observation"]["request"]["question"].string : messageText)
+        let rawStatus = meta["status"].string
+        statusText = Agent.oneLine(rawStatus.isEmpty ? message : rawStatus)
+        bgTasks = max(0, meta["bgTasks"].intValue)
+        awaitingReply = meta["awaitingReply"].bool
+        lastActivityAt = Int64(meta["lastActivityAt"].intValue)
         failed = meta["failed"].bool
     }
 
@@ -152,6 +166,10 @@ public struct Agent: Identifiable, Equatable, Sendable {
         observation: JSON = .null,
         kind: String = "",
         message: String = "",
+        statusText: String = "",
+        bgTasks: Int = 0,
+        awaitingReply: Bool = false,
+        lastActivityAt: Int64 = 0,
         failed: Bool = false
     ) {
         self.id = id
@@ -171,6 +189,10 @@ public struct Agent: Identifiable, Equatable, Sendable {
         self.observation = observation
         self.kind = kind
         self.message = message
+        self.statusText = statusText.isEmpty ? message : statusText
+        self.bgTasks = bgTasks
+        self.awaitingReply = awaitingReply
+        self.lastActivityAt = lastActivityAt
         self.failed = failed
     }
 

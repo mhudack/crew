@@ -162,6 +162,29 @@ final class CodingTests: XCTestCase {
         XCTAssertEqual(agent(["started": false, "running": false]).phase, .notStarted)
         XCTAssertEqual(agent(["running": false]).phase, .stopped)
         XCTAssertEqual(agent(["msg": .text(String(repeating: "a", count: 300))]).message.count, 200)
+
+        // Newer crewd inspector fields + fallback to msg for older crewd.
+        let legacyDone = agent(["activity": "done", "msg": "Open Xcode on the Mac."])
+        XCTAssertEqual(legacyDone.statusText, "Open Xcode on the Mac.")
+        XCTAssertEqual(legacyDone.bgTasks, 0)
+        XCTAssertFalse(legacyDone.awaitingReply)
+
+        let inspected = agent([
+            "activity": "idle",
+            "status": "Would you like me to forward your sidebar changes?",
+            "bgTasks": 2,
+            "awaitingReply": true,
+            "lastActivityAt": 1_700_000_000_000,
+        ])
+        XCTAssertEqual(inspected.statusText, "Would you like me to forward your sidebar changes?")
+        XCTAssertEqual(inspected.bgTasks, 2)
+        XCTAssertTrue(inspected.awaitingReply)
+        XCTAssertEqual(inspected.lastActivityAt, 1_700_000_000_000)
+
+        // CachedHostSessions preserves statusText across relaunches.
+        let snapshot = CachedHostSessions(home: "/home/dev", liveAgents: [inspected], recent: [])
+        let placeholder = snapshot.agents[0].toPlaceholderAgent()
+        XCTAssertEqual(placeholder.statusText, "Would you like me to forward your sidebar changes?")
     }
 
     func testCrewdMissingIsRecognized() {

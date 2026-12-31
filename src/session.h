@@ -45,6 +45,15 @@ class Session : public QObject {
     Q_PROPERTY(QString kind READ kind NOTIFY activityChanged)
     // A line from the agent about it, such as what it asks to be allowed.
     Q_PROPERTY(QString message READ message NOTIFY activityChanged)
+    // Concise live 1-line summary of what the agent is currently doing or its
+    // latest substantive reply/question.
+    Q_PROPERTY(QString statusText READ statusText NOTIFY activityChanged)
+    // Running background tasks reported by the CLI (e.g. agy "2 task(s)").
+    Q_PROPERTY(int bgTasks READ bgTasks NOTIFY activityChanged)
+    // True when the agent is at its prompt and its last reply asks a question.
+    Q_PROPERTY(bool awaitingReply READ awaitingReply NOTIFY activityChanged)
+    // Unix epoch ms of last meaningful activity/status change (0 if unknown).
+    Q_PROPERTY(qint64 lastActivityAt READ lastActivityAt NOTIFY activityChanged)
     // The agent said something went wrong.
     Q_PROPERTY(bool failed READ failed NOTIFY activityChanged)
     // All of the above, as the one thing the sidebar shows: offline,
@@ -77,6 +86,10 @@ public:
     QString activity() const { return m_activity; }
     QString kind() const { return m_kind; }
     QString message() const { return m_message; }
+    QString statusText() const { return m_statusText; }
+    int bgTasks() const { return m_bgTasks; }
+    bool awaitingReply() const { return m_awaitingReply; }
+    qint64 lastActivityAt() const { return m_lastActivityAt; }
     bool failed() const { return m_failed; }
     QString phase() const { return m_phase; }
     // A title as the agent sets it, without the spinners and marks agents
@@ -158,7 +171,10 @@ private:
     QPointer<Host> m_host;
     QString m_id, m_agent, m_directory, m_name, m_title, m_problemDetail;
     QCborMap m_observation;
-    QString m_activity, m_kind, m_message, m_phase = QStringLiteral("offline");
+    QString m_activity, m_kind, m_message, m_statusText, m_phase = QStringLiteral("offline");
+    int m_bgTasks = 0;
+    bool m_awaitingReply = false;
+    qint64 m_lastActivityAt = 0;
     bool m_failed = false, m_heard = false;
     int m_problem = 0;
     bool m_skipPermissions = false, m_started = false, m_running = false, m_busy = false, m_attention = false;

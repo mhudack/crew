@@ -38,6 +38,7 @@ set(crewd_sources
   crewd/actions.cpp crewd/actions.h
   crewd/config.cpp crewd/config.h
   crewd/daemon.cpp crewd/daemon.h
+  crewd/inspector.cpp crewd/inspector.h
   crewd/loop.cpp crewd/loop.h
   crewd/mcp.cpp crewd/mcp.h
   crewd/messages.cpp crewd/stream.cpp
