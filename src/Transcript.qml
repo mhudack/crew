@@ -902,14 +902,6 @@ Rectangle {
                                 font.pixelSize: 13
                                 wrapMode: Text.Wrap
                             }
-                            Text {
-                                width: parent.width
-                                visible: !voice.hasKey
-                                text: qsTr("Get a key at aistudio.google.com/apikey and paste it in Settings. The key is yours, and the conversation goes to Google.")
-                                color: win.dim
-                                font.pixelSize: 12
-                                wrapMode: Text.Wrap
-                            }
                         }
                     }
                 }

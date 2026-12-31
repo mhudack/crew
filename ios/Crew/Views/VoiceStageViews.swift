@@ -132,11 +132,6 @@ struct SupervisorAudioStage: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .padding(.horizontal, 20)
-                } else if !voice.hasKey {
-                    Button("Add Gemini API Key") { voice.openSettings() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .padding(.top, 4)
                 } else {
                     Text(isActiveForSupervisor ? "Tap orb to \(voice.muted ? "unmute" : "mute")" : "Ask what everyone is doing or dispatch work")
                         .font(.subheadline)
@@ -305,11 +300,6 @@ struct SessionVoiceStage: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .padding(.horizontal, 20)
-                } else if !voice.hasKey {
-                    Button("Add Gemini API Key") { voice.openSettings() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .padding(.top, 4)
                 } else {
                     Text(isActiveHere
                          ? "Speaking directly with \(agent?.name ?? "session") · tap orb to \(voice.muted ? "unmute" : "mute")"
@@ -383,7 +373,7 @@ struct SessionVoiceStage: View {
         .background(Color(.systemBackground))
         .onAppear {
             host.watchTranscript(ref.agent)
-            if voice.hasKey && !isActiveHere {
+            if !isActiveHere {
                 voice.startVoice(for: target)
             }
         }

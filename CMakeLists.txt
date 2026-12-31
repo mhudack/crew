@@ -75,7 +75,7 @@ endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test WebSockets Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test Multimedia)
 find_package(ZLIB REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -160,7 +160,7 @@ add_library(crew_core STATIC ${crew_sources})
 target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
-  Qt6::WebSockets Qt6::Multimedia ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+  Qt6::Multimedia ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
 if(CREW_HAS_TINYASR)
   add_dependencies(crew_core tinyasr_build)
   target_link_libraries(crew_core PUBLIC tinyasr)

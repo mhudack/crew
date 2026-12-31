@@ -61,7 +61,7 @@ public enum CrewConfig {
 
     public static func canonicalVoice(_ raw: String) -> String? {
         let want = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return GeminiLive.voices.first { $0.lowercased() == want }
+        return VoiceCatalog.voices.first { $0.lowercased() == want }
     }
 
     public static func canonicalSupervisorAgent(_ raw: String) -> String? {
@@ -164,7 +164,7 @@ public enum CrewConfig {
             normalized = .bool(flag)
         case "voice.voice":
             guard let raw = value.string, let canonical = canonicalVoice(raw) else {
-                return .failure(ConfigError("voice.voice must be one of: \(GeminiLive.voices.joined(separator: ", "))"))
+                return .failure(ConfigError("voice.voice must be one of: \(VoiceCatalog.voices.joined(separator: ", "))"))
             }
             normalized = .string(canonical)
         case "voice.language":
