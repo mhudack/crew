@@ -312,7 +312,7 @@ final class TinyAsrRecognizer: SpeechRecognizer, @unchecked Sendable {
                     partialCb?(text)
                 }
             case "eou":
-                if let p = ev["p"].double {
+                if let p = ev["p"].number {
                     DispatchQueue.main.async {
                         eouCb?(p)
                     }
