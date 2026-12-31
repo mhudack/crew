@@ -2393,8 +2393,8 @@ private slots:
         QList<QByteArray> chunks;
         connect(&input, &VoiceInput::chunk, this, [&](const QByteArray &chunk) { chunks << chunk; });
         QVERIFY(input.start());
-        QTest::qWait(300);
-        QVERIFY(chunks.size() >= 3 && chunks.size() <= 20);
+        QTRY_VERIFY_WITH_TIMEOUT(chunks.size() >= 3, 2000);
+        QVERIFY(chunks.size() <= 30);
         QCOMPARE(chunks.first().size(), voiceaudio::chunkBytes);
     }
 

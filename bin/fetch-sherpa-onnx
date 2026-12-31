@@ -8,6 +8,7 @@
 set -euo pipefail
 
 VERSION="2.0.4"
+ORT_IOS_VERSION="1.28.2"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:---desktop}"
 
@@ -57,9 +58,12 @@ case "$MODE" in
   --ios)
     CACHE_DIR="${SHERPA_ONNX_IOS_CACHE:-$ROOT/build/sherpa-onnx-ios}"
     ZIP="$CACHE_DIR/sherpa-onnx-v${VERSION}-ios-static.xcframework.zip"
+    ORT_ZIP="$CACHE_DIR/onnxruntime-ios-static-xcframework-${ORT_IOS_VERSION}.xcframework.zip"
     OUT_DIR="$ROOT/ios/Vendor"
     XCFRAMEWORK="$OUT_DIR/sherpa-onnx.xcframework"
+    ORT_XCFRAMEWORK="$OUT_DIR/onnxruntime.xcframework"
     URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/xcframework/sherpa-onnx-v${VERSION}-ios-static.xcframework.zip"
+    ORT_URL="https://github.com/csukuangfj/onnxruntime-libs/releases/download/v${ORT_IOS_VERSION}/onnxruntime-ios-static-xcframework-${ORT_IOS_VERSION}.xcframework.zip"
 
     mkdir -p "$CACHE_DIR" "$OUT_DIR"
     if [ ! -s "$ZIP" ]; then
@@ -67,13 +71,23 @@ case "$MODE" in
       curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ZIP.tmp"
       mv "$ZIP.tmp" "$ZIP"
     fi
+    if [ ! -s "$ORT_ZIP" ]; then
+      echo "▶ Downloading onnxruntime-ios-static-xcframework-${ORT_IOS_VERSION}.xcframework.zip"
+      curl -fsSL --retry 3 --retry-delay 2 "$ORT_URL" -o "$ORT_ZIP.tmp"
+      mv "$ORT_ZIP.tmp" "$ORT_ZIP"
+    fi
 
     if [ ! -d "$XCFRAMEWORK" ] || [ "$(cat "$XCFRAMEWORK/.version" 2>/dev/null || true)" != "$VERSION" ]; then
       rm -rf "$XCFRAMEWORK"
       unzip -q "$ZIP" -d "$OUT_DIR"
       printf '%s\n' "$VERSION" > "$XCFRAMEWORK/.version"
     fi
-    echo "✓ Prepared $XCFRAMEWORK"
+    if [ ! -d "$ORT_XCFRAMEWORK" ] || [ "$(cat "$ORT_XCFRAMEWORK/.version" 2>/dev/null || true)" != "$ORT_IOS_VERSION" ]; then
+      rm -rf "$ORT_XCFRAMEWORK"
+      unzip -q "$ORT_ZIP" -d "$OUT_DIR"
+      printf '%s\n' "$ORT_IOS_VERSION" > "$ORT_XCFRAMEWORK/.version"
+    fi
+    echo "✓ Prepared $XCFRAMEWORK and $ORT_XCFRAMEWORK"
     ;;
 
   *)

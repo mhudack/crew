@@ -75,9 +75,13 @@ targets:
         embed: false
       - framework: Vendor/sherpa-onnx.xcframework
         embed: false
+      - framework: Vendor/onnxruntime.xcframework
+        embed: false
       - sdk: libz.tbd
       - sdk: libc++.tbd
       - sdk: Accelerate.framework
+      - sdk: CoreML.framework
+      - sdk: CoreFoundation.framework
     settings:
       base:
         ENABLE_USER_SCRIPT_SANDBOXING: NO

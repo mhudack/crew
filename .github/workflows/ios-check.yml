@@ -69,7 +69,11 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/derived" \
             CODE_SIGNING_ALLOWED=NO CURRENT_PROJECT_VERSION=4242 2>&1 | tee "$RUNNER_TEMP/build.log" | grep -E 'error:|warning:|BUILD' || true
-          grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/build.log"
+          if ! grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/build.log"; then
+            echo "=== Tail of xcodebuild log ==="
+            tail -n 100 "$RUNNER_TEMP/build.log"
+            exit 1
+          fi
 
       - name: Check what the app bundle carries
         run: |
