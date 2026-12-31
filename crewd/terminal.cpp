@@ -1,5 +1,6 @@
 #include "terminal.h"
 
+#include "inspector.h"
 #include "system.h"
 
 #include <algorithm>
@@ -196,6 +197,10 @@ Terminal::Terminal(std::string id, std::string agent, std::string directory)
 
     m_settle.setSingleShot(true);
     m_settle.setCallback([this] { observeScreen(); });
+    m_inspect.setSingleShot(true);
+    m_inspect.setCallback([this] { inspectLiveScreen(); });
+    m_reconcile.setSingleShot(true);
+    m_reconcile.setCallback([this] { reconcileActivity(); });
     m_answerFollowUp.setSingleShot(true);
     m_answerFollowUp.setCallback([this] {
         if (!running() || m_master < 0 || m_answerFollowUpBytes.empty()) {
@@ -317,6 +322,13 @@ void Terminal::start() {
     m_answerFollowUpBytes.clear();
     m_activeReport.clear();
     m_possibleDraft = false;
+    m_statusText.clear();
+    m_hookStatus.clear();
+    m_bgTasks = 0;
+    m_awaitingReply = false;
+    m_lastActivityAt = nowMs();
+    m_inspect.stop();
+    m_reconcile.stop();
     m_observer.transition("started", {}, "process");
     m_oscBuffer.clear();
     m_started = true;
@@ -393,6 +405,86 @@ void Terminal::observeScreen() {
     }
     if (m_observer.observe(visible))
         fire(on.activity);
+}
+
+void Terminal::inspectLiveScreen() {
+    if (!running())
+        return;
+    const ScreenInspection insp = inspectScreen(m_agent, visibleTail());
+
+    // Reconcile stuck working/idle states against the live CLI prompt footer.
+    if (m_activity == "working" && insp.inferredActivity == "idle") {
+        if (!m_reconcile.active())
+            m_reconcile.start(2500);
+    } else {
+        m_reconcile.stop();
+        if (insp.inferredActivity == "working" && (m_activity == "idle" || m_activity == "done") && !m_manualInput) {
+            if (!insp.statusText.empty())
+                m_statusText = insp.statusText;
+            m_bgTasks = insp.bgTasks;
+            setActivity("working");
+            return;
+        }
+    }
+
+    std::string nextStatus;
+    if (m_activity == "blocked") {
+        nextStatus = m_message;
+        if (nextStatus.empty())
+            nextStatus = m_observer.snapshot()["request"]["question"].toString();
+        if (nextStatus.empty())
+            nextStatus = insp.statusText;
+    } else if (m_activity == "working") {
+        if (!insp.statusText.empty())
+            nextStatus = insp.statusText;
+        else if (!m_hookStatus.empty())
+            nextStatus = m_hookStatus;
+        else
+            nextStatus = m_message;
+    } else {
+        // Done / idle: prefer the latest substantive line on screen (avoids stale
+        // window titles or empty agy titles), falling back to OSC 7501 done message.
+        nextStatus = !insp.statusText.empty() ? insp.statusText : m_message;
+    }
+
+    const int nextBg = insp.bgTasks;
+    const bool nextAwaiting = (m_activity != "working" && m_activity != "blocked") && insp.awaitingReply;
+    const bool statusChanged = nextStatus != m_statusText;
+    if (statusChanged || nextBg != m_bgTasks || nextAwaiting != m_awaitingReply) {
+        m_statusText = std::move(nextStatus);
+        m_bgTasks = nextBg;
+        m_awaitingReply = nextAwaiting;
+        if (statusChanged)
+            m_lastActivityAt = nowMs();
+        fire(on.activity);
+    }
+}
+
+void Terminal::reconcileActivity() {
+    if (!running() || m_activity != "working")
+        return;
+    if (std::chrono::steady_clock::now() - m_lastOutput < std::chrono::milliseconds(2000)) {
+        m_reconcile.start(1500);
+        return;
+    }
+    const ScreenInspection insp = inspectScreen(m_agent, visibleTail());
+    if (insp.inferredActivity != "idle")
+        return;
+    // Clear stale working entries in m_reports so subsequent OSC clears don't
+    // resurrect an already-finished turn.
+    for (auto it = m_reports.begin(); it != m_reports.end();) {
+        if (it->second.state == "working")
+            it = m_reports.erase(it);
+        else
+            ++it;
+    }
+    if (!m_activeReport.empty() && !m_reports.count(m_activeReport))
+        m_activeReport.clear();
+    m_bgTasks = insp.bgTasks;
+    m_awaitingReply = insp.awaitingReply;
+    const std::string summary = !insp.statusText.empty() ? insp.statusText : m_message;
+    m_statusText = summary;
+    setActivity("done", {}, summary);
 }
 
 Value Terminal::promptFixture() const {
@@ -606,6 +698,7 @@ void Terminal::readOutput() {
         break;
     }
     if (any) {
+        m_lastOutput = std::chrono::steady_clock::now();
         vterm_screen_flush_damage(m_screen);
         noteOutput();
     }
@@ -662,7 +755,14 @@ void Terminal::finish(int status) {
     m_awaitingNextQuestion = false;
     m_answeredVisible.clear();
     m_quiet.stop();
+    m_inspect.stop();
+    m_reconcile.stop();
     m_signalled = m_reported = false;
+    m_statusText.clear();
+    m_hookStatus.clear();
+    m_bgTasks = 0;
+    m_awaitingReply = false;
+    m_lastActivityAt = nowMs();
     setActivity({});
     m_observer.transition("exited", {}, "process");
     setBusy(false);
@@ -692,6 +792,7 @@ void Terminal::setActivity(const std::string &activity, const std::string &kind,
     m_settle.stop();
     m_answerFollowUp.stop();
     m_answerFollowUpBytes.clear();
+    m_reconcile.stop();
     m_manualInput = false;
     m_awaitingNextQuestion = false;
     m_answeredVisible.clear();
@@ -704,6 +805,17 @@ void Terminal::setActivity(const std::string &activity, const std::string &kind,
     m_kind = newKind;
     m_message = message;
     m_failed = failed;
+    if (activity != "working")
+        m_hookStatus.clear();
+    if (activity == "working" || activity == "blocked")
+        m_awaitingReply = false;
+    if (!message.empty())
+        m_statusText = message;
+    else if (activity == "working" && !m_hookStatus.empty())
+        m_statusText = m_hookStatus;
+    m_lastActivityAt = nowMs();
+    if (running() && !activity.empty())
+        m_inspect.start(350);
     if (m_signalled || activity.empty())
         m_busy = activity == "working";
     if (finished && m_viewers == 0)
@@ -780,18 +892,37 @@ void Terminal::hook(const std::string &state, const std::string &kind, const std
                     const std::string &tool) {
     if (!running() || m_agent != "claude")
         return;
+    bool hookUpdatedStatus = false;
+    if (state == "working" && !summary.empty()) {
+        const std::string clean = cleanMessage(summary);
+        if (!clean.empty() && clean != m_hookStatus) {
+            m_hookStatus = clean;
+            if (m_activity == "working" || !m_reported) {
+                m_statusText = clean;
+                m_lastActivityAt = nowMs();
+                hookUpdatedStatus = true;
+            }
+        }
+    }
     if (!tool.empty()) {
         m_observer.tool(tool);
-        if (m_reported || state == m_activity)
+        if (m_reported || state == m_activity) {
             fire(on.activity);
+            hookUpdatedStatus = false;
+        }
     }
-    if (m_reported)
+    if (m_reported) {
+        if (hookUpdatedStatus)
+            fire(on.activity);
         return;
+    }
     if (state == "working" || state == "blocked" || state == "done" || state == "idle") {
         // A generic notification can arrive after a more specific permission hook.
         if (state == "blocked" && state == m_activity && kind == m_kind && summary.empty())
             return;
         setActivity(state, kind, state == "blocked" ? cleanMessage(summary) : std::string());
+        if (hookUpdatedStatus && state == m_activity)
+            fire(on.activity);
     }
 }
 
@@ -821,6 +952,8 @@ int Terminal::onDamage(VTermRect rect, void *user) {
     auto *self = static_cast<Terminal *>(user);
     if (self->m_activity == "blocked" && !self->m_manualInput && !self->m_answerFollowUp.active())
         self->m_settle.start(150);
+    if (self->running())
+        self->m_inspect.start(350);
     if (self->on.rows)
         self->on.rows(rect.start_row, rect.end_row);
     return 1;

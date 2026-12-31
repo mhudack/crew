@@ -22,6 +22,28 @@ Rectangle {
     readonly property bool multiHost: backend.hosts.length > 1
     // Uniform vertical tab height (including outer spacing) for list and drag math.
     readonly property int tabHeight: 68
+    // Updated every 30s so relative recency labels ("2m", "1h") stay fresh.
+    property double nowMs: Date.now()
+
+    Timer {
+        interval: 30000
+        repeat: true
+        running: sidebar.visible && backend.sessions.length > 0
+        onTriggered: sidebar.nowMs = Date.now()
+    }
+
+    function relativeAge(ts) {
+        if (!ts || ts <= 0)
+            return ""
+        const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000))
+        if (diffSec < 60)
+            return ""
+        if (diffSec < 3600)
+            return Math.floor(diffSec / 60) + "m"
+        if (diffSec < 86400)
+            return Math.floor(diffSec / 3600) + "h"
+        return Math.floor(diffSec / 86400) + "d"
+    }
 
     // Disconnected or connecting computers with no agents yet stay visible in
     // the footer so the user can open HostPage to retry, install crewd, or remove.
@@ -55,6 +77,7 @@ Rectangle {
         return session.name.toLowerCase().indexOf(needle) >= 0
             || session.directory.toLowerCase().indexOf(needle) >= 0
             || session.title.toLowerCase().indexOf(needle) >= 0
+            || session.statusText.toLowerCase().indexOf(needle) >= 0
             || session.agentName.toLowerCase().indexOf(needle) >= 0
             || (!!session.host && session.host.name.toLowerCase().indexOf(needle) >= 0)
             || session.hostKey.toLowerCase().indexOf(needle) >= 0
@@ -260,37 +283,44 @@ Rectangle {
 
                 readonly property string phase: session.phase
                 readonly property bool waiting: phase === "blocked"
+                readonly property bool asked: session.reachable && session.running && !waiting && phase !== "working" && session.awaitingReply
                 readonly property bool failed: phase === "failed" || (phase === "offline" && win.hostDown(session.host))
                 readonly property string stateLabel: !session.reachable ? qsTr("Offline")
                     : failed ? qsTr("Failed")
                     : waiting ? qsTr("Waiting")
                     : phase === "working" ? qsTr("Working")
                     : phase === "unread" ? qsTr("Done")
+                    : asked ? qsTr("Asked")
                     : !session.started ? qsTr("New")
                     : !session.running ? qsTr("Stopped")
                     : qsTr("Idle")
                 readonly property color stateColor: !session.reachable ? win.faint
                     : failed ? win.danger
-                    : waiting ? win.amber
+                    : waiting || asked ? win.amber
                     : phase === "working" ? theme.colors.green
                     : phase === "unread" ? win.unread
                     : win.faint
                 readonly property color stateBg: waiting ? Qt.alpha(win.amber, 0.20)
+                    : asked ? Qt.alpha(win.amber, 0.14)
                     : failed ? Qt.alpha(win.danger, 0.16)
                     : phase === "working" ? Qt.alpha(theme.colors.green, 0.16)
                     : phase === "unread" ? Qt.alpha(win.unread, 0.16)
                     : Qt.alpha(win.ink, 0.07)
+                readonly property string liveSummary: session.statusText.length ? session.statusText : session.title
                 readonly property bool hasNotableActivity: !session.reachable || session.error.length > 0
-                    || waiting || session.title.length > 0
+                    || waiting || liveSummary.length > 0
                 readonly property string activityText: !session.reachable ? win.hostReason(session.host)
                     : session.error.length ? session.error
                     : waiting ? (session.message.length ? session.message
+                                 : session.statusText.length ? session.statusText
                                  : session.kind === "permission" ? qsTr("Needs your permission")
                                  : session.kind === "question" ? qsTr("Has a question")
                                  : session.kind === "auth" ? qsTr("Needs you to sign in")
                                  : qsTr("Waiting for you"))
-                    : session.title.length ? session.title
+                    : liveSummary.length ? liveSummary
                     : session.displayDirectory
+                readonly property string ageLabel: session.reachable && session.running && phase !== "working"
+                    ? sidebar.relativeAge(session.lastActivityAt) : ""
                 // A shake, once, when the agent begins to wait for you.
                 property real shakeX: 0
 
@@ -407,6 +437,24 @@ Rectangle {
                         }
 
                         Rectangle {
+                            objectName: "sessionBgTasks:" + entry.index
+                            visible: !entry.editing && entry.session.reachable && entry.session.running && entry.session.bgTasks > 0
+                            Layout.alignment: Qt.AlignTop | Qt.AlignRight
+                            implicitWidth: bgTasksText.implicitWidth + 8
+                            implicitHeight: 16
+                            radius: 8
+                            color: Qt.alpha(theme.colors.green, 0.14)
+                            Text {
+                                id: bgTasksText
+                                anchors.centerIn: parent
+                                text: qsTr("%1 bg").arg(entry.session.bgTasks)
+                                color: theme.colors.green
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                            }
+                        }
+
+                        Rectangle {
                             objectName: "sessionState:" + entry.index
                             visible: !entry.editing && entry.stateLabel.length > 0
                             Layout.alignment: Qt.AlignTop | Qt.AlignRight
@@ -474,9 +522,18 @@ Rectangle {
                             font.pixelSize: 11
                             elide: Text.ElideRight
                         }
+
+                        Text {
+                            visible: entry.ageLabel.length > 0
+                            textFormat: Text.PlainText
+                            text: entry.ageLabel
+                            color: win.faint
+                            opacity: 0.75
+                            font.pixelSize: 10
+                        }
                     }
 
-                    // Row 3: Live activity (question, error, task title) or folder path.
+                    // Row 3: Live activity (question, error, current step/reply) or folder path.
                     Text {
                         objectName: "sessionActivity:" + entry.index
                         width: parent.width
@@ -485,8 +542,8 @@ Rectangle {
                         text: entry.activityText
                         color: !entry.session.reachable ? win.faint
                             : entry.session.error.length ? win.danger
-                            : entry.waiting ? win.amber
-                            : (entry.phase === "working" || entry.phase === "unread") && entry.session.title.length ? win.dim
+                            : entry.waiting || entry.asked ? win.amber
+                            : (entry.phase === "working" || entry.phase === "unread") && entry.liveSummary.length ? win.dim
                             : win.faint
                         opacity: entry.hasNotableActivity ? 1.0 : 0.85
                         font.pixelSize: entry.hasNotableActivity ? 11 : 10

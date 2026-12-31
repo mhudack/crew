@@ -39,6 +39,7 @@
 #include "macbridge.h"
 #include "../crewd/actions.h"
 #include "../crewd/config.h"
+#include "../crewd/inspector.h"
 #include "../crewd/mcp.h"
 #include "../crewd/transcript.h"
 #include "rows.h"
@@ -8036,6 +8037,124 @@ JSON
                    {QStringLiteral("--stop"), QStringLiteral("--socket"), far.path() + "/remote.sock"});
         stop.waitForFinished(3000);
         qunsetenv("CREW_SSH");
+    }
+
+    void sessionInspectorExtractsLiveActivityBgTasksAndQuestions() {
+        // 1. Antigravity actively working: prefers specific in-progress tool line over generic spinner.
+        {
+            const std::vector<std::string> lines = {
+                "○ Thought for 7.6s (Inspecting codebase components...)",
+                "● Explored 3 files (observer.h, observer.cpp, session.cpp)",
+                "○ Exploring 1 file (daemon.cpp) (ctrl+o to expand)",
+                "⡿ Reading file...",
+                "└ Tip: Press ? to see keyboard shortcuts.",
+                "──────────────────────────────────────────",
+                ">",
+                "──────────────────────────────────────────",
+                "esc to cancel                                Gemini Neon · high",
+            };
+            const auto insp = crewd::inspectScreen("agy", lines);
+            QCOMPARE(QString::fromStdString(insp.inferredActivity), QString("working"));
+            QCOMPARE(QString::fromStdString(insp.statusText), QString("Exploring 1 file (daemon.cpp)"));
+            QCOMPARE(insp.bgTasks, 0);
+            QCOMPARE(insp.awaitingReply, false);
+        }
+
+        // 2. Antigravity idle at prompt with 2 running background tasks.
+        {
+            const std::vector<std::string> lines = {
+                "● Ran 2 commands (2 failed)",
+                "Rebased PR #636 cleanly onto latest main; pre-push is running tests.",
+                "──────────────────────────────────────────",
+                ">",
+                "──────────────────────────────────────────",
+                "● [06:58:14] cd /home/dev/Code/FullDNA && git push running",
+                "● [06:29:01] python3 serve_ada.py running",
+                "──────────────────────────────────────────",
+                "? for shortcuts                   Gemini Neon · high · 2 task(s) · /tasks",
+            };
+            const auto insp = crewd::inspectScreen("agy", lines);
+            QCOMPARE(QString::fromStdString(insp.inferredActivity), QString("idle"));
+            QVERIFY(QString::fromStdString(insp.statusText).contains("Rebased PR #636"));
+            QCOMPARE(insp.bgTasks, 2);
+            QCOMPARE(insp.awaitingReply, false);
+        }
+
+        // 3. Antigravity idle with upgrade banner and wrapped conversational question.
+        {
+            const std::vector<std::string> lines = {
+                "Would you like me to forward your sidebar changes to weight on hetzner",
+                "or trust the hetzner SSH host key so I can make the edits directly?",
+                "┃ Upgrade to Antigravity CLI 1.5.31",
+                "┃ esc to dismiss",
+                "──────────────────────────────────────────",
+                "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                "──────────────────────────────────────────",
+                "? for shortcuts                          auto · Gemini Helium · high",
+            };
+            const auto insp = crewd::inspectScreen("agy", lines);
+            QCOMPARE(QString::fromStdString(insp.inferredActivity), QString("idle"));
+            QVERIFY(QString::fromStdString(insp.statusText).contains("Would you like me to forward"));
+            QVERIFY(QString::fromStdString(insp.statusText).endsWith("directly?"));
+            QCOMPARE(insp.awaitingReply, true);
+        }
+
+        // 4. Codex idle: extracts latest assistant summary rather than stale footer title.
+        {
+            const std::vector<std::string> lines = {
+                "• Genome & Labs Brief",
+                "Both briefs open expanded, and existing links still work.",
+                "All 535 checks passed. Production is healthy.",
+                "──────────────────────────────────────────",
+                "› Ask Codex to do anything",
+                "──────────────────────────────────────────",
+                "GPT-6.3-Astra default · ~ · Audit repo for sensitive data · Main [default]",
+                "← for agents · ? for shortcuts                            ⚠ 1 warning · f2 to view",
+            };
+            const auto insp = crewd::inspectScreen("codex", lines);
+            QCOMPARE(QString::fromStdString(insp.inferredActivity), QString("idle"));
+            QCOMPARE(QString::fromStdString(insp.statusText),
+                     QString("All 535 checks passed. Production is healthy."));
+            QCOMPARE(insp.awaitingReply, false);
+        }
+
+        // 5. Claude Code PreToolUse hook status extraction.
+        {
+            const auto bashEv = crewd::Value::map({
+                {"tool_name", "Bash"},
+                {"tool_input", crewd::Value::map({{"description", "Run desktop unit tests"}, {"command", "bin/test"}})},
+            });
+            QCOMPARE(QString::fromStdString(crewd::hookWorkingStatus(bashEv)),
+                     QString("Running: Run desktop unit tests"));
+
+            const auto editEv = crewd::Value::map({
+                {"tool_name", "Edit"},
+                {"tool_input", crewd::Value::map({{"file_path", "/home/dev/Code/crew/src/Sidebar.qml"}})},
+            });
+            QCOMPARE(QString::fromStdString(crewd::hookWorkingStatus(editEv)), QString("Editing Sidebar.qml"));
+        }
+
+        // 6. Session::apply parses new inspector fields and falls back to msg for older crewd.
+        Session session(nullptr, QStringLiteral("s1"));
+        session.apply(QCborMap{
+            {"agent", "agy"}, {"dir", "/home/dev"}, {"name", "PerfectAlbum"},
+            {"started", true}, {"running", true}, {"activity", "done"},
+            {"msg", "Open Xcode on the Mac."},
+        });
+        QCOMPARE(session.statusText(), QString("Open Xcode on the Mac."));
+        QCOMPARE(session.bgTasks(), 0);
+        QCOMPARE(session.awaitingReply(), false);
+
+        session.apply(QCborMap{
+            {"agent", "agy"}, {"dir", "/home/dev"}, {"name", "Desktoper"},
+            {"started", true}, {"running", true}, {"activity", "idle"},
+            {"status", "Would you like me to forward your sidebar changes?"},
+            {"bgTasks", 2}, {"awaitingReply", true}, {"lastActivityAt", qint64(1700000000000)},
+        });
+        QCOMPARE(session.statusText(), QString("Would you like me to forward your sidebar changes?"));
+        QCOMPARE(session.bgTasks(), 2);
+        QCOMPARE(session.awaitingReply(), true);
+        QCOMPARE(session.lastActivityAt(), qint64(1700000000000));
     }
 };
 

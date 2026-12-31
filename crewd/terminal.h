@@ -82,6 +82,18 @@ public:
     const std::string &message() const { return m_message; }
     // Its last report was an error; until the next one.
     bool failed() const { return m_failed; }
+    // Concise live 1-line summary of what the agent is currently doing or
+    // its latest substantive reply/question (from screen inspection, hooks,
+    // or OSC 7501 messages).
+    const std::string &statusText() const { return m_statusText; }
+    // Running background tasks reported by the CLI (e.g. agy "2 task(s)").
+    int bgTasks() const { return m_bgTasks; }
+    // True when the agent is at its prompt and its last reply asks a question.
+    bool awaitingReply() const { return m_awaitingReply; }
+    // Unix epoch milliseconds of the last meaningful activity/status change.
+    int64_t lastActivityAt() const { return m_lastActivityAt; }
+    // Immediately inspect the rendered screen (also triggered on damage settle).
+    void inspectNow() { inspectLiveScreen(); }
     // A Claude Code hook said this ("working", "blocked", "done" or "idle").
     // Only counts while the agent hasn't reported over OSC 7501, which is
     // first-hand and quicker.
@@ -196,22 +208,29 @@ private:
     int m_viewers = 0;
     bool m_busy = false;
     bool m_attention = false;
-    Timer m_quiet, m_settle, m_answerFollowUp;
+    Timer m_quiet, m_settle, m_answerFollowUp, m_inspect, m_reconcile;
     std::string m_answerFollowUpBytes;
     bool m_possibleDraft = false;
     Observer m_observer;
     bool m_manualInput = false, m_ambiguous = false, m_awaitingNextQuestion = false;
     std::vector<std::string> m_answeredVisible;
     void observeScreen();
+    void inspectLiveScreen();
+    void reconcileActivity();
     struct Report { std::string state, kind, message; };
     std::map<std::string, Report> m_reports;
     std::string m_activeReport;
     std::string m_activity, m_kind, m_message, m_oscBuffer;
+    std::string m_statusText, m_hookStatus;
+    int m_bgTasks = 0;
+    bool m_awaitingReply = false;
+    int64_t m_lastActivityAt = 0;
     bool m_failed = false;
     // Since it started: whether it has said what it's doing in any way, and
     // whether over OSC 7501.
     bool m_signalled = false, m_reported = false;
     std::chrono::steady_clock::time_point m_lastInput{};
+    std::chrono::steady_clock::time_point m_lastOutput{};
 };
 
 } // namespace crewd

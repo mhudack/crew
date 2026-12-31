@@ -1083,6 +1083,10 @@ Value Daemon::meta(const Terminal *terminal) const {
                        {"observation", terminal->observer().snapshot()},
                        {"kind", terminal->kind()},
                        {"msg", terminal->message()},
+                       {"status", terminal->statusText()},
+                       {"bgTasks", terminal->bgTasks()},
+                       {"awaitingReply", terminal->awaitingReply()},
+                       {"lastActivityAt", terminal->lastActivityAt()},
                        {"failed", terminal->failed()}});
 }
 
@@ -1437,8 +1441,14 @@ std::string Daemon::buildSupervisorContext() const {
                 + ", on " + a["computer"].toString() + "): " + a["state"].toString();
             if (a["focused"].toBool())
                 out += " [focused]";
+            if (a["bg_tasks"].toInt() > 0)
+                out += " [" + std::to_string(a["bg_tasks"].toInt()) + " bg]";
+            if (a["awaiting_reply"].toBool())
+                out += " [asked a question]";
             if (!a["question"].toString().empty())
                 out += " — " + a["question"].toString();
+            else if (!a["status"].toString().empty())
+                out += " — " + a["status"].toString();
             else if (!a["title"].toString().empty())
                 out += " — " + a["title"].toString();
         }
@@ -1542,6 +1552,14 @@ Value Daemon::localAgentInfo(const Terminal *terminal) const {
         info.insert("kind", kind);
     if (!question.empty())
         info.insert("question", question);
+    if (!terminal->statusText().empty())
+        info.insert("status", terminal->statusText());
+    if (terminal->bgTasks() > 0)
+        info.insert("bg_tasks", terminal->bgTasks());
+    if (terminal->awaitingReply())
+        info.insert("awaiting_reply", true);
+    if (terminal->lastActivityAt() > 0)
+        info.insert("last_activity_at", terminal->lastActivityAt());
     if (!terminal->title().empty())
         info.insert("title", terminal->title());
     if (obs["request"].isMap())
