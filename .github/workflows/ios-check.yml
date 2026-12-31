@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/tinyasr-ios
-          key: tinyasr-ios-sim-${{ runner.arch }}-${{ hashFiles('3rdparty/tinyasr/**') }}
+          key: tinyasr-ios-sim-universal-${{ hashFiles('3rdparty/tinyasr/**', 'bin/build-tinyasr-ios') }}
 
       - name: Build TinyASR XCFramework (simulator)
         run: |

@@ -21,11 +21,7 @@ case "$MODE" in
     TARGETS=(aarch64-apple-ios)
     ;;
   --simulator)
-    if [ "$(uname -m)" = "arm64" ]; then
-      TARGETS=(aarch64-apple-ios-sim)
-    else
-      TARGETS=(x86_64-apple-ios)
-    fi
+    TARGETS=(aarch64-apple-ios-sim x86_64-apple-ios)
     ;;
   --all)
     TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
