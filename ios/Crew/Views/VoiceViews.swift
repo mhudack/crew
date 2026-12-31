@@ -274,7 +274,7 @@ struct SupervisorChatView: View {
         .background(Color(.systemBackground))
         .onAppear {
             voice.warmUp()
-            if mode == .audio && !voice.isVoiceActive(for: .supervisor) && voice.hasKey {
+            if mode == .audio && !voice.isVoiceActive(for: .supervisor) {
                 voice.startVoice(for: .supervisor)
             }
         }
@@ -905,15 +905,10 @@ struct VoiceSettingsSheet: View {
     }
 }
 
-/// The Gemini API key, and the voice.
+/// Supervisor and on-device voice settings.
 struct VoiceSettingsView: View {
     @Environment(VoiceModel.self) private var voice
     @Environment(ConfigModel.self) private var config
-    @State private var key = ""
-    @State private var replacing = false
-    @State private var saveFailed = false
-    @FocusState private var keyFocused: Bool
-
     @Environment(AppModel.self) private var app
     @State private var confirmingClear = false
 
@@ -993,61 +988,32 @@ struct VoiceSettingsView: View {
                 }
 
                 Section {
-                    if voice.hasKey && !replacing {
-                        LabeledContent("Saved key", value: voice.keyHint ?? "")
-                        Button("Replace key") { replacing = true }
-                        Button("Remove key", role: .destructive) { voice.removeKey() }
-                    } else {
-                        SecureField("Paste your API key", text: $key)
-                            .textContentType(.password)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($keyFocused)
-                            .submitLabel(.done)
-                            .onSubmit(save)
-                        Button {
-                            if let pasted = UIPasteboard.general.string { key = GeminiKey.clean(pasted) }
-                        } label: {
-                            Label("Paste", systemImage: "doc.on.clipboard")
-                        }
-                        Button("Save key", action: save)
-                            .disabled(GeminiKey.clean(key).isEmpty)
-                    }
-                } header: {
-                    Text("Gemini API key")
-                } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if saveFailed { Text("The keychain didn't take the key. Try again.").foregroundStyle(.orange) }
-                        Text("Voice uses Google's Gemini Live with your own key, so the conversation is between this phone and Google. Make a key at aistudio.google.com/apikey, keep it in your password manager, and paste it here. It's kept in this phone's keychain and never leaves it except to Google.")
-                    }
-                }
-
-                Section {
                     Picker("Voice", selection: Binding(get: { config.voiceName }, set: { config.voiceName = $0 })) {
-                        ForEach(GeminiLive.voices, id: \.self) { Text($0).tag($0) }
+                        ForEach(VoiceCatalog.voices, id: \.self) { Text($0).tag($0) }
                     }
                     Picker("Language", selection: Binding(get: { config.voiceLanguage }, set: { config.voiceLanguage = $0 })) {
-                        Text("Automatic: \(Self.name(GeminiLive.language().code))").tag("")
+                        Text("Automatic: \(Self.name(VoiceCatalog.language().code))").tag("")
                         ForEach(Self.languages, id: \.self) { Text(Self.name($0)).tag($0) }
                     }
                     Stepper(value: Binding(get: { Int(config.fontSize) }, set: { config.fontSize = Double($0) }), in: 8...22) {
                         LabeledContent("Terminal text size", value: "\(Int(config.fontSize)) pt")
                     }
                     TerminalDisplayPickers()
+                } header: {
+                    Text("Speech & display")
                 } footer: {
-                    Text("Settings are stored in flat config files and synced with your Crew hub, so any agent can view or edit them.")
+                    Text("Speech recognition (TinyASR) and voice synthesis (Kokoro-82M) run entirely on this phone with no cloud API key. Settings sync across devices via your Crew hub.")
                 }
 
                 Section("How it works") {
-                    Label("Tap the waveform in the top bar and talk: “What's everyone doing?”, “Tell crew to run the tests”, “Approve it”.", systemImage: "waveform")
-                    Label("It tells you when an agent needs you or finishes. Before anything that deletes, force-pushes or overwrites, it reads it back and waits for a yes.", systemImage: "checkmark.shield")
-                    Label("It keeps going with the phone locked and AirPods in. Stop it from the bar at the bottom.", systemImage: "airpodspro")
+                    Label("Tap the waveform and talk: “What's everyone doing?”, “Tell crew to run the tests”, “Approve it”.", systemImage: "waveform")
+                    Label("Speech-to-text and voice replies run locally on device — audio never leaves your phone.", systemImage: "lock.shield")
+                    Label("It keeps going with the phone locked and AirPods in.", systemImage: "airpodspro")
                 }
                 .font(.callout)
             }
             .navigationTitle("Supervisor settings")
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { if !voice.hasKey { keyFocused = true } }
     }
 
     /// "English (United Kingdom)", in the phone's language.
@@ -1055,14 +1021,5 @@ struct VoiceSettingsView: View {
         Locale.current.localizedString(forIdentifier: code.replacingOccurrences(of: "-", with: "_")) ?? code
     }
 
-    private static let languages = GeminiLive.languages.sorted { name($0).localizedCompare(name($1)) == .orderedAscending }
-
-    private func save() {
-        guard !GeminiKey.clean(key).isEmpty else { return }
-        saveFailed = !voice.saveKey(key)
-        if !saveFailed {
-            key = ""
-            replacing = false
-        }
-    }
+    private static let languages = VoiceCatalog.languages.sorted { name($0).localizedCompare(name($1)) == .orderedAscending }
 }

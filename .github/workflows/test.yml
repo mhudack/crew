@@ -24,8 +24,8 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install the dependencies
-        # What CMakeLists.txt finds: Qt 6 (Quick, Controls, DBus, Test, WebSockets, Multimedia) and libvterm.
-        run: pacman -S --noconfirm --needed base-devel cmake pkgconf dbus openssh qt6-base qt6-declarative qt6-websockets qt6-multimedia libvterm
+        # What CMakeLists.txt finds: Qt 6 (Quick, Controls, DBus, Test, Multimedia), zlib, Rust (TinyASR), curl+bzip2 (sherpa-onnx Kokoro TTS), and libvterm.
+        run: pacman -S --noconfirm --needed base-devel cmake pkgconf dbus openssh rust zlib curl bzip2 qt6-base qt6-declarative qt6-multimedia libvterm
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
@@ -50,8 +50,19 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install Qt
-        # cmake comes with the runner; libvterm comes with Crew.
-        run: brew install qt
+        # cmake comes with the runner; libvterm and tinyasr come with Crew.
+        run: |
+          brew install qt
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          elif command -v rustup >/dev/null 2>&1; then
+            ver="$(rustc --version | awk '{print $2}')"
+            if [ "$(printf '%s\n1.85.0\n' "$ver" | sort -V | head -n1)" != "1.85.0" ]; then
+              rustup update stable --no-self-update
+            fi
+          fi
+          rustc --version || true
 
       - name: Build
         run: CMAKE_PREFIX_PATH="$(brew --prefix qt)" bin/build

@@ -1,0 +1,13 @@
+Upstream: https://github.com/k2-fsa/sherpa-onnx
+Version:  v2.0.4
+License:  Apache-2.0 (see LICENSE in this directory)
+
+Only the C API header (`include/sherpa-onnx/c-api/c-api.h`) is committed here.
+Prebuilt static libraries (Linux/macOS) and the iOS static XCFramework are
+fetched on demand by `bin/fetch-sherpa-onnx` from the official GitHub releases:
+- Desktop: https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4
+- iOS:     https://github.com/k2-fsa/sherpa-onnx/releases/tag/xcframework
+
+Kokoro-82M INT8 weights (`model.int8.onnx`, `voices.bin`, `tokens.txt`,
+`lexicon-us-en.txt`) are Apache-2.0 and downloaded lazily on first use from:
+https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0

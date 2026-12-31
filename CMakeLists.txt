@@ -75,7 +75,75 @@ endif()
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test WebSockets Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Test Multimedia)
+find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
+
+option(CREW_TINYASR "Build and link the vendored TinyASR on-device speech recognition library" ON)
+set(CREW_HAS_TINYASR 0)
+if(CREW_TINYASR)
+  find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin")
+  if(CARGO_EXECUTABLE)
+    set(TINYASR_TARGET_DIR "${CMAKE_BINARY_DIR}/tinyasr-target")
+    set(TINYASR_LIB "${TINYASR_TARGET_DIR}/release/libtinyasr.a")
+    file(GLOB_RECURSE tinyasr_sources CONFIGURE_DEPENDS
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/Cargo.toml
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/src/*.rs
+      ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/include/*.h)
+    add_custom_command(
+      OUTPUT ${TINYASR_LIB}
+      COMMAND ${CARGO_EXECUTABLE} build --release --features c-api
+        --manifest-path ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/Cargo.toml
+        --target-dir ${TINYASR_TARGET_DIR}
+      DEPENDS ${tinyasr_sources}
+      COMMENT "Building TinyASR on-device speech recognizer")
+    add_custom_target(tinyasr_build DEPENDS ${TINYASR_LIB})
+    add_library(tinyasr STATIC IMPORTED GLOBAL)
+    set_target_properties(tinyasr PROPERTIES
+      IMPORTED_LOCATION ${TINYASR_LIB}
+      INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/3rdparty/tinyasr/include)
+    add_dependencies(tinyasr tinyasr_build)
+    set(CREW_HAS_TINYASR 1)
+  else()
+    message(WARNING "cargo not found; building Crew without on-device TinyASR support")
+  endif()
+endif()
+
+option(CREW_KOKORO_TTS "Fetch and link sherpa-onnx static libraries for on-device Kokoro-82M TTS" ON)
+set(CREW_HAS_KOKORO_TTS 0)
+set(SHERPA_ONNX_DIR "${CMAKE_BINARY_DIR}/sherpa-onnx" CACHE PATH "Directory containing sherpa-onnx lib/*.a")
+if(CREW_KOKORO_TTS)
+  if(NOT EXISTS "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-c-api.a")
+    find_program(BASH_EXECUTABLE bash)
+    if(BASH_EXECUTABLE)
+      execute_process(
+        COMMAND ${BASH_EXECUTABLE} "${CMAKE_SOURCE_DIR}/bin/fetch-sherpa-onnx" --desktop "${SHERPA_ONNX_DIR}"
+        RESULT_VARIABLE sherpa_fetch_rc)
+      if(NOT sherpa_fetch_rc EQUAL 0)
+        message(WARNING "bin/fetch-sherpa-onnx failed (${sherpa_fetch_rc}); building without on-device Kokoro TTS")
+      endif()
+    endif()
+  endif()
+  if(EXISTS "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-c-api.a" AND EXISTS "${SHERPA_ONNX_DIR}/lib/libonnxruntime.a")
+    set(SHERPA_ONNX_LIBS
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-c-api.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-kaldifst-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-fstfar.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-fstlookahead.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-fstngram.a"
+      "${SHERPA_ONNX_DIR}/lib/libsherpa-onnx-fst.a"
+      "${SHERPA_ONNX_DIR}/lib/libkaldi-decoder-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libkaldi-native-fbank-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libkaldi-native-io-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libkaldi-hmm-gmm-core.a"
+      "${SHERPA_ONNX_DIR}/lib/libkissfft-float.a"
+      "${SHERPA_ONNX_DIR}/lib/libssentencepiece_core.a"
+      "${SHERPA_ONNX_DIR}/lib/libutf8proc.a"
+      "${SHERPA_ONNX_DIR}/lib/libonnxruntime.a")
+    set(CREW_HAS_KOKORO_TTS 1)
+  endif()
+endif()
 
 # Everything else but main.cpp is the window's, shared by the app and the
 # tests, so each source compiles once and a new file in src/ needs no line
@@ -92,7 +160,22 @@ add_library(crew_core STATIC ${crew_sources})
 target_include_directories(crew_core PUBLIC src)
 target_link_libraries(crew_core PUBLIC
   crewd_core Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2
-  Qt6::WebSockets Qt6::Multimedia)
+  Qt6::Multimedia ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+if(CREW_HAS_TINYASR)
+  add_dependencies(crew_core tinyasr_build)
+  target_link_libraries(crew_core PUBLIC tinyasr)
+  if(NOT APPLE)
+    target_link_libraries(crew_core PUBLIC m)
+  endif()
+endif()
+if(CREW_HAS_KOKORO_TTS)
+  target_include_directories(crew_core PUBLIC ${CMAKE_SOURCE_DIR}/3rdparty/sherpa-onnx/include)
+  if(APPLE)
+    target_link_libraries(crew_core PUBLIC ${SHERPA_ONNX_LIBS} "-framework Accelerate")
+  else()
+    target_link_libraries(crew_core PUBLIC -Wl,--start-group ${SHERPA_ONNX_LIBS} -Wl,--end-group m)
+  endif()
+endif()
 if(APPLE)
   target_link_libraries(crew_core PUBLIC "-framework AppKit" "-framework Foundation" "-framework UserNotifications")
 endif()
@@ -101,7 +184,9 @@ target_compile_definitions(crew_core PUBLIC
   CREW_GIT_SHA="${CREW_GIT_SHA}"
   CREW_BUILD_NUMBER=${CREW_BUILD_NUMBER}
   CREW_BUILD_CHANNEL="${CREW_BUILD_CHANNEL}"
-  CREW_BUILD_DATE="${CREW_BUILD_DATE}")
+  CREW_BUILD_DATE="${CREW_BUILD_DATE}"
+  CREW_HAS_TINYASR=${CREW_HAS_TINYASR}
+  CREW_HAS_KOKORO_TTS=${CREW_HAS_KOKORO_TTS})
 target_compile_options(crew_core PRIVATE -Wall -Wextra)
 
 # What the window installs crewd from on a computer it reaches over ssh:

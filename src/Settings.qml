@@ -11,8 +11,6 @@ Rectangle {
     color: win.scrim
 
     property string activeTab: "general"
-    property string keyMessage: ""
-    property bool keyFailed: false
     property string syncMessage: ""
     property bool syncFailed: false
     property bool showTokenField: false
@@ -49,9 +47,6 @@ Rectangle {
 
     function open(tab) {
         activeTab = normalizeTab(tab)
-        keyField.text = ""
-        keyMessage = ""
-        keyFailed = false
         syncMessage = ""
         syncFailed = false
         showTokenField = false
@@ -131,14 +126,6 @@ Rectangle {
             if (settings.visible && backend.needsSelfAdd)
                 settings.prefillSelfAdd()
         }
-    }
-
-    function saveKey() {
-        const problem = voice.saveKey(keyField.text)
-        keyFailed = problem.length > 0
-        keyMessage = keyFailed ? problem : qsTr("Saved.")
-        if (!keyFailed)
-            keyField.text = ""
     }
 
     MouseArea { anchors.fill: parent; onClicked: win.dismiss() }
@@ -1178,7 +1165,7 @@ Rectangle {
                         }
 
                         // ══════════════════════════════════════════════════
-                        // VOICE (Speech + Gemini Live key)
+                        // VOICE (On-device TinyASR STT + Kokoro-82M TTS)
                         // ══════════════════════════════════════════════════
                         ColumnLayout {
                             id: voiceTab
@@ -1198,7 +1185,7 @@ Rectangle {
 
                                     RowLabels {
                                         title: qsTr("Voice")
-                                        subtitle: qsTr("Click any voice to select and play a sample")
+                                        subtitle: qsTr("On-device Kokoro-82M speech synthesis & TinyASR recognition — no cloud API key required")
                                     }
                                     GridLayout {
                                         Layout.fillWidth: true
@@ -1293,87 +1280,6 @@ Rectangle {
                                         description: qsTr("Allow interrupting (Headphones)")
                                         checked: voice.bargeIn
                                         onToggled: voice.bargeIn = !voice.bargeIn
-                                    }
-                                }
-                            }
-
-                            CardTitle { text: qsTr("Gemini Live API key") }
-                            Card {
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    Layout.margins: 12
-                                    Layout.leftMargin: 14
-                                    Layout.rightMargin: 14
-                                    spacing: 8
-
-                                    RowLabels {
-                                        objectName: "keyStatus"
-                                        title: qsTr("Optional — only needed for voice")
-                                        subtitle: voice.keySource === "environment"
-                                              ? qsTr("Comes from GEMINI_API_KEY in the environment, which wins over one saved here.")
-                                              : voice.keySource === "file"
-                                              ? qsTr("Saved in %1 · typed chat runs without a key.").arg(voice.keyFile)
-                                              : qsTr("None yet. Voice needs one: get it free at <a href=\"%1\">Google AI Studio</a>.").arg("https://aistudio.google.com/apikey")
-                                        subtitleFormat: Text.StyledText
-                                    }
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 8
-
-                                        Rectangle {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 30
-                                            radius: win.smallRadius + 1
-                                            color: settings.fieldBg
-                                            border.width: 1
-                                            border.color: keyField.activeFocus ? theme.accent : settings.lineStrong
-
-                                            TextInput {
-                                                id: keyField
-                                                objectName: "keyField"
-                                                anchors.fill: parent
-                                                anchors.leftMargin: 10
-                                                anchors.rightMargin: 10
-                                                verticalAlignment: TextInput.AlignVCenter
-                                                color: win.ink
-                                                selectionColor: theme.accent
-                                                selectedTextColor: theme.accentForeground
-                                                font.pixelSize: 13
-                                                font.family: theme.fixedFamily
-                                                echoMode: TextInput.Password
-                                                clip: true
-                                                selectByMouse: true
-                                                onTextEdited: settings.keyMessage = ""
-                                                Keys.onReturnPressed: settings.saveKey()
-                                                Keys.onEnterPressed: settings.saveKey()
-                                                Keys.onEscapePressed: win.dismiss()
-
-                                                Text {
-                                                    visible: !keyField.text.length
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: voice.hasKey ? qsTr("Paste a new key to replace…") : qsTr("Paste a key")
-                                                    color: win.faint
-                                                    font: keyField.font
-                                                }
-                                            }
-                                        }
-                                        FlatButton {
-                                            objectName: "saveKey"
-                                            implicitHeight: 30
-                                            label: qsTr("Save")
-                                            primary: keyField.text.length > 0
-                                            enabled: keyField.text.length > 0
-                                            onClicked: settings.saveKey()
-                                        }
-                                    }
-                                    Text {
-                                        objectName: "keyMessage"
-                                        Layout.fillWidth: true
-                                        visible: settings.keyMessage.length > 0
-                                        text: settings.keyMessage
-                                        color: settings.keyFailed ? win.amber : win.dim
-                                        font.pixelSize: 12
-                                        wrapMode: Text.Wrap
                                     }
                                 }
                             }

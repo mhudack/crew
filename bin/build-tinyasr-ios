@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Build ios/Vendor/TinyASR.xcframework from 3rdparty/tinyasr (Apache-2.0, zero deps).
+#
+# Usage:
+#   bin/build-tinyasr-ios --device      # aarch64-apple-ios (TestFlight / Archive)
+#   bin/build-tinyasr-ios --simulator   # host simulator arch (ios-check / Simulator)
+#   bin/build-tinyasr-ios --all         # device + arm64/x86_64 simulator (local Xcode)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MANIFEST="$ROOT/3rdparty/tinyasr/Cargo.toml"
+HEADERS="$ROOT/3rdparty/tinyasr/include"
+TARGET_DIR="${TINYASR_TARGET_DIR:-$ROOT/build/tinyasr-ios}"
+OUT_DIR="$ROOT/ios/Vendor"
+XCFRAMEWORK="$OUT_DIR/TinyASR.xcframework"
+
+MODE="${1:---all}"
+TARGETS=()
+case "$MODE" in
+  --device)
+    TARGETS=(aarch64-apple-ios)
+    ;;
+  --simulator)
+    TARGETS=(aarch64-apple-ios-sim x86_64-apple-ios)
+    ;;
+  --all)
+    TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
+    ;;
+  *)
+    echo "usage: $0 [--device|--simulator|--all]" >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v cargo >/dev/null 2>&1; then
+  if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+fi
+command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found (install Rust >= 1.85)" >&2; exit 1; }
+
+if command -v rustup >/dev/null 2>&1; then
+  ver="$(rustc --version | awk '{print $2}')"
+  if [ "$(printf '%s\n1.85.0\n' "$ver" | sort -V | head -n1)" != "1.85.0" ]; then
+    rustup update stable --no-self-update
+  fi
+  rustup target add "${TARGETS[@]}"
+fi
+
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
+
+for target in "${TARGETS[@]}"; do
+  echo "▶ Building TinyASR staticlib for $target"
+  cargo build --release --features c-api \
+    --manifest-path "$MANIFEST" \
+    --target "$target" \
+    --target-dir "$TARGET_DIR"
+done
+
+mkdir -p "$OUT_DIR"
+rm -rf "$XCFRAMEWORK"
+
+XC_ARGS=()
+if printf '%s\n' "${TARGETS[@]}" | grep -qx 'aarch64-apple-ios'; then
+  XC_ARGS+=(-library "$TARGET_DIR/aarch64-apple-ios/release/libtinyasr.a" -headers "$HEADERS")
+fi
+
+SIM_LIBS=()
+for sim in aarch64-apple-ios-sim x86_64-apple-ios; do
+  if printf '%s\n' "${TARGETS[@]}" | grep -qx "$sim"; then
+    SIM_LIBS+=("$TARGET_DIR/$sim/release/libtinyasr.a")
+  fi
+done
+if [ "${#SIM_LIBS[@]}" -eq 1 ]; then
+  XC_ARGS+=(-library "${SIM_LIBS[0]}" -headers "$HEADERS")
+elif [ "${#SIM_LIBS[@]}" -gt 1 ]; then
+  mkdir -p "$TARGET_DIR/universal-sim"
+  lipo -create "${SIM_LIBS[@]}" -output "$TARGET_DIR/universal-sim/libtinyasr.a"
+  XC_ARGS+=(-library "$TARGET_DIR/universal-sim/libtinyasr.a" -headers "$HEADERS")
+fi
+
+xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "$XCFRAMEWORK"
+echo "✓ Built $XCFRAMEWORK"

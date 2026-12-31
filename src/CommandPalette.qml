@@ -180,7 +180,7 @@ Rectangle {
             { title: qsTr("Usual text size"), words: "font size zoom reset actual", keys: "Ctrl+0",
               run: () => { backend.fontSize = 14 } },
             { title: qsTr("Settings…"), keys: "Ctrl+,",
-              words: "settings preferences options voice language accent speaks interrupt gemini api key text size tabs display sync hub sign in updates channel stable edge",
+              words: "settings preferences options voice language accent speaks interrupt text size tabs display sync hub sign in updates channel stable edge",
               run: () => win.openSettings() },
             { title: qsTr("Check for updates"),
               words: "update upgrade version channel stable edge release check",

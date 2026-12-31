@@ -71,6 +71,17 @@ targets:
       - package: CrewKit
         product: CrewSSH
       - target: CrewShare
+      - framework: Vendor/TinyASR.xcframework
+        embed: false
+      - framework: Vendor/sherpa-onnx.xcframework
+        embed: false
+      - framework: Vendor/onnxruntime.xcframework
+        embed: false
+      - sdk: libz.tbd
+      - sdk: libc++.tbd
+      - sdk: Accelerate.framework
+      - sdk: CoreML.framework
+      - sdk: CoreFoundation.framework
     settings:
       base:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -86,7 +97,7 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Crew listens while you talk to your agents by voice, and sends what you say to Gemini with your own API key."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Crew listens while you talk to your agents by voice using on-device speech recognition."
         INFOPLIST_KEY_NSCameraUsageDescription: "Crew lets you take photos and record videos to send to your agents or the Supervisor."
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Crew connects to your computers over ssh to show their agents."
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO

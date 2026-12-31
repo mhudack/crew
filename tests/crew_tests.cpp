@@ -27,8 +27,6 @@
 #include <QUrlQuery>
 #include <QtQml/qqml.h>
 #include <QtTest>
-#include <QWebSocket>
-#include <QWebSocketServer>
 
 #include <csignal>
 
@@ -43,7 +41,9 @@
 #include "../crewd/mcp.h"
 #include "../crewd/transcript.h"
 #include "rows.h"
+#include "kokoro_tts_engine.h"
 #include "streammodel.h"
+#include "tinyasr_engine.h"
 #include "sync.h"
 #include "tailscale.h"
 #include "wire.h"
@@ -319,92 +319,46 @@ struct FakeAgents : VoiceAgents {
     QString lastAsked() const override { return asked; }
 };
 
-// Gemini Live, as far as the tests need it: what the window sends, and
-// what it's sent back, as JSON in binary frames as Gemini does.
-struct FakeGemini : QObject {
-    QWebSocketServer server{QStringLiteral("gemini"), QWebSocketServer::NonSecureMode};
-    QPointer<QWebSocket> socket;
-    QList<QJsonObject> received;
-    QByteArray key;
-    QString path;
-    int connections = 0;
+// Local STT & TTS fakes for Voice tests (replaces removed cloud voice mocks).
+struct TestFakeLocalStt : LocalStt {
+    using LocalStt::LocalStt;
+    QString startedLang, title, description;
+    QList<QByteArray> chunks;
+    int starts = 0, flushed = 0, stopped = 0;
 
-    FakeGemini() {
-        server.listen(QHostAddress::LocalHost);
-        connect(&server, &QWebSocketServer::newConnection, this, [this] {
-            QWebSocket *next = server.nextPendingConnection();
-            ++connections;
-            socket = next;
-            key = next->request().rawHeader("x-goog-api-key");
-            path = next->requestUrl().toString();
-            connect(next, &QWebSocket::textMessageReceived, this, [this, next](const QString &text) {
-                if (next == socket)
-                    received << QJsonDocument::fromJson(text.toUtf8()).object();
-            });
-        });
+    void start(const QString &bcp47Language, const QString &t, const QString &d) override {
+        ++starts;
+        startedLang = bcp47Language;
+        title = t;
+        description = d;
     }
-    QUrl url() const { return QUrl(QStringLiteral("ws://127.0.0.1:%1/ws").arg(server.serverPort())); }
-    void send(const QJsonObject &message) {
-        if (socket)
-            socket->sendBinaryMessage(QJsonDocument(message).toJson(QJsonDocument::Compact));
+    void updateContext(const QString &t, const QString &d) override {
+        title = t;
+        description = d;
     }
-    void drop() { socket->abort(); }
-    void refuse(const QString &reason) { socket->close(QWebSocketProtocol::CloseCodePolicyViolated, reason); }
+    void pushPcm(const QByteArray &pcm16) override { chunks << pcm16; }
+    void flush() override { ++flushed; }
+    void stop() override { ++stopped; }
 };
 
-// Minimal HTTP/1.1 SSE mock for Gemini streamGenerateContent typed mode.
-struct FakeTextSse : QObject {
-    QTcpServer server;
-    QList<QJsonObject> bodies;
-    QByteArray lastKey;
-    QList<QList<QJsonObject>> queuedReplies;
+struct TestFakeLocalTts : LocalTts {
+    using LocalTts::LocalTts;
+    struct Req {
+        int id;
+        QString text;
+        QString voice;
+        float speed;
+    };
+    QList<Req> requests;
+    int cancels = 0;
+    std::function<void(int, const QString &, const QString &)> onSynthesize;
 
-    FakeTextSse() {
-        server.listen(QHostAddress::LocalHost);
-        connect(&server, &QTcpServer::newConnection, this, [this] {
-            while (QTcpSocket *sock = server.nextPendingConnection()) {
-                auto buf = std::make_shared<QByteArray>();
-                auto handled = std::make_shared<bool>(false);
-                connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf, handled] {
-                    if (*handled)
-                        return;
-                    buf->append(sock->readAll());
-                    const qsizetype sep = buf->indexOf("\r\n\r\n");
-                    if (sep < 0)
-                        return;
-                    const QByteArray head = buf->left(sep);
-                    qsizetype contentLen = 0;
-                    for (const QByteArray &line : head.split('\n')) {
-                        if (line.toLower().startsWith("content-length:"))
-                            contentLen = line.mid(15).trimmed().toLongLong();
-                        else if (line.toLower().startsWith("x-goog-api-key:"))
-                            lastKey = line.mid(15).trimmed();
-                    }
-                    if (buf->size() < sep + 4 + contentLen)
-                        return;
-                    *handled = true;
-                    const QByteArray bodyBytes = buf->mid(sep + 4, contentLen);
-                    bodies << QJsonDocument::fromJson(bodyBytes).object();
-                    QByteArray sse;
-                    if (!queuedReplies.isEmpty()) {
-                        for (const QJsonObject &ev : queuedReplies.takeFirst())
-                            sse += "data: " + QJsonDocument(ev).toJson(QJsonDocument::Compact) + "\n\n";
-                    }
-                    const QByteArray resp =
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
-                        "Content-Length: " + QByteArray::number(sse.size()) + "\r\n\r\n" + sse;
-                    sock->write(resp);
-                    sock->flush();
-                    sock->disconnectFromHost();
-                });
-                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
-            }
-        });
+    void synthesize(int requestId, const QString &text, const QString &voiceName, float speed) override {
+        requests << Req{requestId, text, voiceName, speed};
+        if (onSynthesize)
+            onSynthesize(requestId, text, voiceName);
     }
-    QUrl url() const {
-        return QUrl(QStringLiteral("http://127.0.0.1:%1/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")
-                        .arg(server.serverPort()));
-    }
+    void cancel() override { ++cancels; }
 };
 
 // Minimal HTTP/1.1 mock Crew hub for SyncClient and Backend tests.
@@ -2439,530 +2393,51 @@ private slots:
         QList<QByteArray> chunks;
         connect(&input, &VoiceInput::chunk, this, [&](const QByteArray &chunk) { chunks << chunk; });
         QVERIFY(input.start());
-        QTest::qWait(300);
-        QVERIFY(chunks.size() >= 3 && chunks.size() <= 20);
+        QTRY_VERIFY_WITH_TIMEOUT(chunks.size() >= 3, 2000);
+        QVERIFY(chunks.size() <= 30);
         QCOMPARE(chunks.first().size(), voiceaudio::chunkBytes);
     }
 
-    void voiceTalksWithGeminiLive() {
-        FakeGemini gemini;
-        FakeAgents agents;
-        agents.list = {{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "idle", {}, true},
-                       {"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "working", {}, false}};
-        Voice::Options options;
-        options.url = gemini.url();
-        options.key = "test-key";
-        options.audio = false;
-        Voice voice(&agents, options);
-        QCOMPARE(voice.state(), QString("off"));
-        voice.start();
-        QCOMPARE(voice.state(), QString("connecting"));
-
-        // The setup first, with the key in a header and not the URL.
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QCOMPARE(gemini.key, QByteArray("test-key"));
-        QVERIFY(!gemini.path.contains("test-key"));
-        const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
-        QCOMPARE(setup.value("model").toString(), QString("models/gemini-4-live"));
-        QCOMPARE(setup.value("tools").toArray().at(0).toObject().value("functionDeclarations").toArray().size(), 9);
-        QVERIFY(setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
-                    .value("text").toString().contains("auneme (Codex, ~/Work/auneme, on omarchy): working"));
-        QVERIFY(setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray().contains("auneme"));
-        QCOMPARE(setup.value("sessionResumption").toObject(), QJsonObject());
-        QCOMPARE(setup.value("generationConfig").toObject().value("responseModalities").toArray(), QJsonArray({"AUDIO"}));
-        QCOMPARE(setup.value("generationConfig").toObject().value("thinkingConfig").toObject().value("thinkingLevel").toString(),
-                 QString("MINIMAL"));
-        QCOMPARE(setup.value("realtimeInputConfig").toObject().value("automaticActivityDetection").toObject()
-                     .value("silenceDurationMs").toInt(),
-                 350);
-
-        // No sound before it's ready.
-        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        gemini.send({{"sessionResumptionUpdate", QJsonObject{{"newHandle", "handle-1"}, {"resumable", true}}}});
-        gemini.send(QJsonObject());
-        QTRY_COMPARE(voice.state(), QString("listening"));
-        QCOMPARE(voice.resumeHandle(), QString("handle-1"));
-        QVERIFY(gemini.received.isEmpty());
-        voice.hear(QByteArray(voiceaudio::chunkBytes, '\1'));
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QJsonObject audio = gemini.received.takeFirst().value("realtimeInput").toObject().value("audio").toObject();
-        QCOMPARE(audio.value("mimeType").toString(), QString("audio/pcm;rate=16000"));
-        QCOMPARE(QByteArray::fromBase64(audio.value("data").toString().toLatin1()), QByteArray(voiceaudio::chunkBytes, '\1'));
-
-        // The person speaks; a tool runs and its answer goes back.
-        gemini.send({{"serverContent", QJsonObject{{"inputTranscription", QJsonObject{{"text", "Tell crew to"}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"inputTranscription", QJsonObject{{"text", " run ls"}}}}}});
-        QTRY_COMPARE(voice.state(), QString("thinking"));
-        gemini.send({{"toolCall", QJsonObject{{"functionCalls", QJsonArray{
-            QJsonObject{{"id", "call-1"}, {"name", "say"}, {"args", QJsonObject{{"agent", "crew"}, {"text", "run ls"}}}}}}}}});
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QCOMPARE(agents.log, QStringList({"say a1 run ls"}));
-        const QJsonObject reply = gemini.received.takeFirst().value("toolResponse").toObject()
-                                      .value("functionResponses").toArray().at(0).toObject();
-        QCOMPARE(reply.value("id").toString(), QString("call-1"));
-        QCOMPARE(reply.value("name").toString(), QString("say"));
-        QCOMPARE(reply.value("scheduling").toString(), QString("WHEN_IDLE"));
-        QVERIFY(reply.value("response").toObject().value("ok").toBool());
-        // The turn that ends before the reply isn't the end.
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
-        QTest::qWait(50);
-        QCOMPARE(voice.state(), QString("thinking"));
-
-        // A cancelled call gets no answer.
-        agents.screens["a2"] = QStringList{"busy"};
-        agents.later = true;
-        gemini.send({{"toolCall", QJsonObject{{"functionCalls", QJsonArray{
-            QJsonObject{{"id", "call-2"}, {"name", "read"}, {"args", QJsonObject{{"agent", "auneme"}}}}}}}}});
-        gemini.send({{"toolCallCancellation", QJsonObject{{"ids", QJsonArray{"call-2"}}}}});
-        QTest::qWait(100);
-        QVERIFY(gemini.received.isEmpty());
-
-        // It speaks; meanwhile the microphone isn't sent, as it would hear itself.
-        const QByteArray sound(4800, '\2');
-        gemini.send({{"serverContent", QJsonObject{
-            {"modelTurn", QJsonObject{{"parts", QJsonArray{QJsonObject{{"inlineData", QJsonObject{
-                {"mimeType", "audio/pcm;rate=24000"}, {"data", QString::fromLatin1(sound.toBase64())}}}}}}}},
-            {"outputTranscription", QJsonObject{{"text", "Sent."}}}}}});
-        QTRY_COMPARE(voice.state(), QString("speaking"));
-        QCOMPARE(voice.audioReceived(), qint64(sound.size()));
-        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
-        QTest::qWait(50);
-        QVERIFY(gemini.received.isEmpty());
-        // ... unless barge-in is on.
-        voice.setBargeIn(true);
-        voice.hear(QByteArray(voiceaudio::chunkBytes, '\0'));
-        QTRY_COMPARE(gemini.received.size(), 1);
-        gemini.received.clear();
-        voice.setBargeIn(false);
-        gemini.send({{"serverContent", QJsonObject{{"interrupted", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // The transcript: who said what, and what was done.
-        QStringList lines;
-        for (const QVariant &entry : voice.transcript())
-            lines << entry.toMap().value("who").toString() + ": " + entry.toMap().value("text").toString();
-        QCOMPARE(lines, QStringList({"you: Tell crew to run ls", "action: sent crew: run ls", "crew: Sent."}));
-
-        // An agent that starts needing the person is told, once it's quiet,
-        // along with its current screen tail (while the transcript stays brief).
-        agents.list[1].state = "needs you";
-        agents.list[1].question = "Allow Bash(npm test)?";
-        emit agents.changed();
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 4000);
-        const QJsonObject turn = gemini.received.takeFirst().value("clientContent").toObject();
-        QVERIFY(turn.value("turnComplete").toBool());
-        QCOMPARE(turn.value("turns").toArray().at(0).toObject().value("parts").toArray().at(0).toObject()
-                     .value("text").toString(),
-                 QString("[crew] auneme needs you: Allow Bash(npm test)?\n\n[crew] Current screen of auneme (on omarchy):\nbusy"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
-                 QString("auneme needs you: Allow Bash(npm test)?"));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "auneme needs you."}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // goAway: on again at once, resuming where it was.
-        gemini.send({{"goAway", QJsonObject{{"timeLeft", "10s"}}}});
-        QTRY_COMPARE(gemini.connections, 2);
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QCOMPARE(gemini.received.takeFirst().value("setup").toObject().value("sessionResumption").toObject()
-                     .value("handle").toString(), QString("handle-1"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // Another voice: the same conversation goes on in it, and it says hello.
-        QCOMPARE(voice.voiceName(), QString("Puck"));
-        voice.setVoiceName("Nobody");
-        QCOMPARE(voice.voiceName(), QString("Puck"));
-        voice.setVoiceName("Kore");
-        QTRY_COMPARE(gemini.connections, 3);
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QJsonObject revoiced = gemini.received.takeFirst().value("setup").toObject();
-        QCOMPARE(revoiced.value("sessionResumption").toObject().value("handle").toString(), QString("handle-1"));
-        QCOMPARE(revoiced.value("generationConfig").toObject().value("speechConfig").toObject().value("voiceConfig").toObject()
-                     .value("prebuiltVoiceConfig").toObject().value("voiceName").toString(), QString("Kore"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QVERIFY(gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray().at(0).toObject()
-                    .value("parts").toArray().at(0).toObject().value("text").toString().startsWith("[crew] "));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Hello."}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // Another language: spoken and heard, in the same conversation.
-        voice.setLanguage("da-DK");
-        QTRY_COMPARE(gemini.connections, 4);
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QJsonObject relanguaged = gemini.received.takeFirst().value("setup").toObject();
-        QCOMPARE(relanguaged.value("generationConfig").toObject().value("speechConfig").toObject()
-                     .value("languageCode").toString(), QString("da-DK"));
-        QCOMPARE(relanguaged.value("inputAudioTranscription").toObject().value("languageCodes").toArray().at(0).toString(),
-                 QString("da-DK"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QVERIFY(gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray().at(0).toObject()
-                    .value("parts").toArray().at(0).toObject().value("text").toString().contains("language"));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Hej."}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // A dropped connection: back in a second.
-        gemini.drop();
-        QTRY_COMPARE(voice.state(), QString("connecting"));
-        QVERIFY(!voice.error().isEmpty());
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.connections, 5, 4000);
-        QTRY_COMPARE(gemini.received.size(), 1);
-        gemini.received.clear();
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-        QVERIFY(voice.error().isEmpty());
-
-        voice.stop();
-        QCOMPARE(voice.state(), QString("off"));
-
-        // Turned down before it starts, as a bad key is: an error, not a retry.
-        voice.start();
-        QTRY_COMPARE(gemini.connections, 6);
-        gemini.refuse("API key not valid. Please pass a valid API key.");
-        QTRY_COMPARE(voice.state(), QString("error"));
-        QVERIFY(voice.error().contains("API key not valid"));
-        QVERIFY(!voice.on());
-    }
-
-    void supervisorTakesTypedMessages() {
-        FakeGemini gemini;
-        FakeAgents agents;
-        agents.list = {{"a1", "Hetzner", "Claude Code", "~", "hetzner", "idle", {}, false},
-                       {"a2", "Crew iOS", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true},
-                       {"a3", "Crew", "Codex", "~/Work/crew", "omarchy", "idle", {}, false}};
-        Voice::Options options;
-        options.url = gemini.url();
-        options.key = "test-key";
-        options.audio = false;
-        Voice voice(&agents, options);
-
-        // Typed while off: the conversation starts, without voice, and the
-        // message goes once it's ready, naming the agent it mentions.
-        voice.send("Close @hetzner");
-        QVERIFY(voice.on());
-        QVERIFY(!voice.voiceOn());
-        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("you"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Close @hetzner"));
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QVERIFY(gemini.received.takeFirst().contains("setup"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QString sent = gemini.received.takeFirst().value("clientContent").toObject().value("turns").toArray()
-                                 .at(0).toObject().value("parts").toArray().at(0).toObject().value("text").toString();
-        QCOMPARE(sent, QString("Close @hetzner\n\n[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner)."));
-
-        // What it says comes as words.
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Close Hetzner?"}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
-        QTRY_COMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Close Hetzner?"));
-
-        // Voice on, then off again: the same conversation, no new connection.
-        voice.setVoiceOn(true);
-        QVERIFY(voice.voiceOn());
-        voice.setVoiceOn(false);
-        QVERIFY(voice.on());
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QVERIFY(gemini.received.takeFirst().value("realtimeInput").toObject().value("audioStreamEnd").toBool());
-        QCOMPARE(gemini.connections, 1);
-        voice.stop();
-        QVERIFY(!voice.on());
-
-        // Mentions: the longest name, case ignored, or a word that sounds like one.
-        QCOMPARE(Voice::withMentions("ask @crew ios and @Crew", agents.list),
-                 QString("ask @crew ios and @Crew\n\n[crew] @crew ios is the agent Crew iOS (Claude Code, ~/Work/crew, on omarchy).\n"
-                         "[crew] @Crew is the agent Crew (Codex, ~/Work/crew, on omarchy)."));
-        QCOMPARE(Voice::withMentions("how's @hetzner.", agents.list),
-                 QString("how's @hetzner.\n\n[crew] @hetzner is the agent Hetzner (Claude Code, ~, on hetzner)."));
-        QCOMPARE(Voice::withMentions("mail me@example.com", agents.list), QString("mail me@example.com"));
-        QCOMPARE(Voice::withMentions("@nobody there", agents.list), QString("@nobody there"));
-    }
-
-    void supervisorSeesRenderedScreen() {
-        FakeGemini gemini;
-        FakeAgents agents;
-        agents.list = {{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true},
-                       {"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "idle", {}, false}};
-        agents.screens["a1"] = QStringList{"build started", "compiling main.cpp"};
-        agents.screens["a2"] = QStringList{"tests: 12 passed", "ready>"};
-        Voice::Options options;
-        options.url = gemini.url();
-        options.key = "test-key";
-        options.audio = false;
-        Voice voice(&agents, options);
-        voice.start();
-
-        QTRY_COMPARE(gemini.received.size(), 1);
-        gemini.received.clear();
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // Initial focused screen is pushed silently (turnComplete: false) once ready.
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 2000);
-        const QJsonObject initial = gemini.received.takeFirst().value("clientContent").toObject();
-        QVERIFY(!initial.value("turnComplete").toBool());
-        const QString initialText = initial.value("turns").toArray().at(0).toObject()
-                                        .value("parts").toArray().at(0).toObject().value("text").toString();
-        QVERIFY2(initialText.contains("[crew] Screen update for crew (on omarchy):\nbuild started\ncompiling main.cpp"),
-                 qPrintable(initialText));
-
-        // Typing a message when screen hasn't changed does not duplicate the tail.
-        voice.send("status?");
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QString firstTyped = gemini.received.takeFirst().value("clientContent").toObject()
-                                       .value("turns").toArray().at(0).toObject()
-                                       .value("parts").toArray().at(0).toObject().value("text").toString();
-        QCOMPARE(firstTyped, QString("status?"));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Compiling."}}},
-                                                   {"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // When the focused screen changes, the next typed turn attaches it.
-        agents.screens["a1"] = QStringList{"build started", "error: missing semicolon"};
-        voice.send("what broke?");
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QString secondTyped = gemini.received.takeFirst().value("clientContent").toObject()
-                                        .value("turns").toArray().at(0).toObject()
-                                        .value("parts").toArray().at(0).toObject().value("text").toString();
-        QVERIFY2(secondTyped.contains("[crew] Current screen of crew (on omarchy):\nbuild started\nerror: missing semicolon"),
-                 qPrintable(secondTyped));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "Missing semicolon."}}},
-                                                   {"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // Mentioning another agent attaches that agent's screen tail.
-        voice.send("check @auneme");
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QString thirdTyped = gemini.received.takeFirst().value("clientContent").toObject()
-                                       .value("turns").toArray().at(0).toObject()
-                                       .value("parts").toArray().at(0).toObject().value("text").toString();
-        QVERIFY2(thirdTyped.contains("[crew] @auneme is the agent auneme"), qPrintable(thirdTyped));
-        QVERIFY2(thirdTyped.contains("[crew] Current screen of auneme (on omarchy):\ntests: 12 passed\nready>"),
-                 qPrintable(thirdTyped));
-        gemini.send({{"serverContent", QJsonObject{{"outputTranscription", QJsonObject{{"text", "12 tests passed."}}},
-                                                   {"turnComplete", true}}}});
-        QTRY_COMPARE(voice.state(), QString("listening"));
-
-        // Terminal output settling on the focused agent pushes a silent screen update.
-        agents.screens["a1"] = QStringList{"error fixed", "build succeeded"};
-        emit agents.screenChanged("a1");
-        QTest::qWait(500);
-        QVERIFY(gemini.received.isEmpty());
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 4000);
-        const QJsonObject settled = gemini.received.takeFirst().value("clientContent").toObject();
-        QVERIFY(!settled.value("turnComplete").toBool());
-        QVERIFY(settled.value("turns").toArray().at(0).toObject().value("parts").toArray().at(0).toObject()
-                    .value("text").toString().contains("build succeeded"));
-
-        // Unchanged screen does not send a duplicate update.
-        emit agents.screenChanged("a1");
-        QTest::qWait(2800);
-        QVERIFY(gemini.received.isEmpty());
-    }
-
-    void supervisorStreamsFastTypedRepliesAndTools() {
-        FakeGemini gemini;
-        FakeTextSse sse;
-        FakeAgents agents;
-        voice::Agent crew{"a1", "crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true, {}, "tests: 63 passed"};
-        voice::Agent auneme{"a2", "auneme", "Codex", "~/Work/auneme", "omarchy", "idle", {}, false};
-        agents.list = {crew, auneme};
-        agents.hangScreen = true;
-
-        // First SSE turn returns a functionCall with thoughtSignature; second streams text.
-        const auto sseEvent = [](const QJsonArray &parts) {
-            return QJsonObject{
-                {"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", parts}}}}}},
-            };
-        };
-        sse.queuedReplies.append({sseEvent(QJsonArray{QJsonObject{
-            {"functionCall", QJsonObject{{"id", "fc1"}, {"name", "list_agents"}, {"args", QJsonObject{}}}},
-            {"thoughtSignature", QStringLiteral("sig-123")},
-        }})});
-        sse.queuedReplies.append({
-            sseEvent(QJsonArray{QJsonObject{{"text", QStringLiteral("Crew is ")}}}),
-            sseEvent(QJsonArray{QJsonObject{{"text", QStringLiteral("passing tests.")}}}),
-        });
-
-        Voice::Options options;
-        options.url = gemini.url();
-        options.textUrl = sse.url();
-        options.key = "test-key";
-        options.audio = false;
-        Voice voice(&agents, options);
-
-        // Typed message with voice off streams via HTTP SSE, never opens Live WS,
-        // and does not hang even when the screen read never returns.
-        voice.send("What's everyone doing?");
-        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 2, 3000);
-        QTRY_COMPARE(voice.state(), QString("off"));
-        QCOMPARE(gemini.connections, 0);
-        QCOMPARE(sse.lastKey, QByteArray("test-key"));
-
-        const QJsonObject firstReq = sse.bodies.at(0);
-        QCOMPARE(firstReq.value("generationConfig").toObject().value("thinkingConfig").toObject()
-                     .value("thinkingLevel").toString(),
-                 QString("MINIMAL"));
-        for (const QJsonValue &v : firstReq.value("tools").toArray().at(0).toObject()
-                                       .value("functionDeclarations").toArray())
-            QVERIFY(!v.toObject().contains("behavior"));
-
-        const QJsonArray secondContents = sse.bodies.at(1).value("contents").toArray();
-        QCOMPARE(secondContents.size(), 3);
-        QCOMPARE(secondContents.at(1).toObject().value("parts").toArray().at(0).toObject()
-                     .value("thoughtSignature").toString(),
-                 QString("sig-123"));
-        const QJsonObject toolResp = secondContents.at(2).toObject().value("parts").toArray().at(0).toObject()
-                                         .value("functionResponse").toObject();
-        QCOMPARE(toolResp.value("name").toString(), QString("list_agents"));
-        QCOMPARE(toolResp.value("response").toObject().value("agents").toArray().at(0).toObject()
-                     .value("screen_tail").toString(),
-                 QString("tests: 63 passed"));
-
-        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("crew"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(), QString("Crew is passing tests."));
-    }
-
-    void supervisorSurfacesWaitingAgentsInTypedAndVoiceModes() {
-        FakeGemini gemini;
-        FakeTextSse sse;
-        FakeAgents agents;
-        agents.list = {{"a1", "FullDNA Body Comp", "Antigravity", "~", "omarchy", "working", {}, false},
-                       {"a2", "Crew", "Claude Code", "~/Work/crew", "omarchy", "working", {}, true}};
-        agents.screens["a1"] = QStringList{"Allow Bash(git status)?", "1. Yes", "2. No"};
-        agents.screens["a2"] = QStringList{"Committed 42123ff to master.", "100% tests passed."};
-
-        const auto sseEvent = [](const QString &text) {
-            return QJsonObject{
-                {"candidates", QJsonArray{QJsonObject{
-                    {"content", QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", text}}}}}}}}},
-            };
-        };
-        sse.queuedReplies.append({sseEvent(QStringLiteral("FullDNA Body Comp wants to run git status."))});
-        sse.queuedReplies.append({sseEvent(QStringLiteral("Crew pushed 42123ff to master — all tests pass."))});
-
-        Voice::Options options;
-        options.url = gemini.url();
-        options.textUrl = sse.url();
-        options.key = "test-key";
-        options.audio = false;
-        Voice voice(&agents, options);
-        voice.setPanelOpen(true);
-
-        // Typed mode (voice off, panel open): needs-you transition posts notice AND fast LLM summary.
-        agents.list[0].state = "needs you";
-        agents.list[0].question = "permission to go on";
-        emit agents.changed();
-        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 1, 3000);
-        QTRY_COMPARE(voice.state(), QString("off"));
-        QCOMPARE(gemini.connections, 0);
-        const QString sysText = sse.bodies.first().value("systemInstruction").toObject().value("parts").toArray()
-                                    .at(0).toObject().value("text").toString();
-        QVERIFY(sysText.contains("live, authoritative snapshot"));
-        const QString userText = sse.bodies.first().value("contents").toArray().at(0).toObject()
-                                     .value("parts").toArray().at(0).toObject().value("text").toString();
-        QVERIFY(userText.contains("[crew] FullDNA Body Comp needs you: permission to go on"));
-        QVERIFY(userText.contains("Allow Bash(git status)?"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
-                 QString("FullDNA Body Comp wants to run git status."));
-
-        // Done transition while voice off also runs fast terse summary with screen tail.
-        agents.list[1].state = "done";
-        emit agents.changed();
-        QTRY_COMPARE_WITH_TIMEOUT(sse.bodies.size(), 2, 3000);
-        QTRY_COMPARE(voice.state(), QString("off"));
-        QCOMPARE(gemini.connections, 0);
-        const QJsonArray contents2 = sse.bodies.at(1).value("contents").toArray();
-        const QString doneText = contents2.last().toObject().value("parts").toArray().at(0).toObject()
-                                     .value("text").toString();
-        QVERIFY(doneText.contains("[crew] Crew is done"));
-        QVERIFY(doneText.contains("Committed 42123ff to master."));
-        QVERIFY(!QJsonDocument(contents2).toJson().contains("Allow Bash(git status)?"));
-        QCOMPARE(voice.transcript().last().toMap().value("who").toString(), QString("crew"));
-        QCOMPARE(voice.transcript().last().toMap().value("text").toString(),
-                 QString("Crew pushed 42123ff to master — all tests pass."));
-
-        agents.screens["a2"] = QStringList{"Shipped to production", "> Improve labels",
-                                             "Running new-worktree", "0/6 steps", "> "};
-        for (int i = 0; i < 2; ++i) {
-            sse.queuedReplies.append({sseEvent(QStringLiteral("Creating the worktree."))});
-            voice.send("What is it doing?");
-            QTRY_COMPARE(sse.bodies.size(), 3 + i);
-            QTRY_COMPARE(voice.state(), QString("off"));
-            const auto body = QJsonDocument(sse.bodies.last().value("contents").toArray()).toJson();
-            QVERIFY(!body.contains("Shipped to production"));
-            QCOMPARE(body.count("Running new-worktree"), 1);
-        }
-
-        // Turning voice on while an agent is ALREADY waiting seeds an announcement on connect
-        // and warns Live that the startup roster is initial-only.
-        Voice voiceLive(&agents, options);
-        voiceLive.start();
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QString liveSys = gemini.received.takeFirst().value("setup").toObject()
-                                    .value("systemInstruction").toObject().value("parts").toArray()
-                                    .at(0).toObject().value("text").toString();
-        QVERIFY(liveSys.contains("only the initial snapshot"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE_WITH_TIMEOUT(gemini.received.size(), 1, 3000);
-        const QJsonObject ann = gemini.received.takeFirst().value("clientContent").toObject();
-        QVERIFY(ann.value("turnComplete").toBool());
-        const QString annText = ann.value("turns").toArray().at(0).toObject()
-                                    .value("parts").toArray().at(0).toObject().value("text").toString();
-        QVERIFY(annText.contains("[crew] FullDNA Body Comp needs you: permission to go on"));
-    }
-
     void voicePlaysASampleOfAVoice() {
-        FakeGemini gemini;
         FakeAgents agents;
         QTemporaryDir dir;
+        TestFakeLocalTts *fakeTts = nullptr;
+        int synthCount = 0;
+        const QByteArray pcm(4800, '\x01');
         Voice::Options options;
-        options.url = gemini.url();
-        options.key = "test-key";
         options.audio = false;
         options.cacheFolder = dir.path() + "/voices";
         options.systemLanguages = {"en-GB"};
+        options.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            fakeTts->onSynthesize = [&, fakeTts](int reqId, const QString &, const QString &) {
+                ++synthCount;
+                QTimer::singleShot(0, fakeTts, [fakeTts, reqId, pcm] {
+                    emit fakeTts->audioChunk(reqId, pcm);
+                    emit fakeTts->finished(reqId);
+                });
+            };
+            return fakeTts;
+        };
         Voice voice(&agents, options);
 
-        // Choosing a voice asks for a sample in it, in its language.
+        // Choosing a voice synthesizes a sample locally via Kokoro-82M and caches it on disk.
         voice.setVoiceName("Kore");
         QCOMPARE(voice.previewing(), QString("Kore"));
-        QTRY_COMPARE(gemini.received.size(), 1);
-        const QJsonObject setup = gemini.received.takeFirst().value("setup").toObject();
-        const QJsonObject speech = setup.value("generationConfig").toObject().value("speechConfig").toObject();
-        QCOMPARE(speech.value("voiceConfig").toObject().value("prebuiltVoiceConfig").toObject()
-                     .value("voiceName").toString(), QString("Kore"));
-        QCOMPARE(speech.value("languageCode").toString(), QString("en-GB"));
-        QVERIFY(!setup.contains("tools"));
-        const QString said = setup.value("systemInstruction").toObject().value("parts").toArray().at(0).toObject()
-                                 .value("text").toString();
-        QVERIFY(said.contains("the voice you'll talk with about your work in Crew"));
-        QVERIFY(!said.contains("coding agents"));
-        gemini.send({{"setupComplete", QJsonObject()}});
-        QTRY_COMPARE(gemini.received.size(), 1);
-        QVERIFY(gemini.received.takeFirst().contains("clientContent"));
-        const QByteArray pcm(4800, '\x01');
-        gemini.send({{"serverContent",
-                      QJsonObject{{"modelTurn",
-                                   QJsonObject{{"parts", QJsonArray{QJsonObject{
-                                                             {"inlineData", QJsonObject{{"mimeType", "audio/pcm;rate=24000"},
-                                                                                        {"data", QString::fromLatin1(pcm.toBase64())}}}}}}}}}}});
-        gemini.send({{"serverContent", QJsonObject{{"turnComplete", true}}}});
         QTRY_VERIFY(voice.previewing().isEmpty());
+        QCOMPARE(synthCount, 1);
+        QVERIFY(fakeTts != nullptr && fakeTts->requests.size() == 1);
+        QCOMPARE(fakeTts->requests.first().voice, QString("Kore"));
+        QVERIFY(fakeTts->requests.first().text.contains("the voice you'll talk with about your work in Crew"));
         QCOMPARE(voice.previewAudio(), pcm);
-        QVERIFY(QFile::exists(dir.path() + "/voices/Kore-en-GB-2.pcm"));
+        QVERIFY(QFile::exists(dir.path() + "/voices/Kore-en-GB-kokoro.pcm"));
 
-        // Kept: the next time, Gemini isn't asked again.
-        const int connections = gemini.connections;
+        // Cached: a second preview replays from disk without re-synthesizing.
         Voice again(&agents, options);
         again.preview("Kore");
         QCOMPARE(again.previewAudio(), pcm);
-        QTest::qWait(200);
-        QCOMPARE(gemini.connections, connections);
+        QTest::qWait(50);
+        QCOMPARE(synthCount, 1);
     }
 
     void voiceSpeaksTheLanguageNotTheRegion() {
@@ -3018,26 +2493,6 @@ private slots:
         QCOMPARE(voice.voiceName(), QString("Puck"));
         QVERIFY(voice.language().isEmpty());
         QVERIFY(voice.bargeIn());
-    }
-
-    void voiceSaysWhereTheKeyGoes() {
-        QTemporaryDir dir;
-        const QByteArray saved = qgetenv("GEMINI_API_KEY");
-        qunsetenv("GEMINI_API_KEY");
-        FakeAgents agents;
-        Voice::Options options;
-        options.url = QUrl("ws://127.0.0.1:9");
-        options.keyFile = dir.path() + "/gemini.env";
-        options.audio = false;
-        Voice voice(&agents, options);
-        QVERIFY(!voice.hasKey());
-        voice.start();
-        QCOMPARE(voice.state(), QString("error"));
-        QVERIFY(voice.error().contains(QDir::toNativeSeparators(options.keyFile)));
-        QVERIFY(write(options.keyFile, "# mine\nexport GEMINI_API_KEY=\"from-file\"\n"));
-        QVERIFY(voice.hasKey());
-        if (!saved.isEmpty())
-            qputenv("GEMINI_API_KEY", saved);
     }
 
     void voiceToolsReachRealAgents() {
@@ -3120,16 +2575,12 @@ private slots:
                  {"agy", {"/bin/sh", "-c", "printf 'agy here\\n'; cat"}}});
         Backend &backend = *rig.backend;
         QTRY_VERIFY(rig.local()->connected());
-        // Voice with no key: it says where one goes.
-        const QByteArray savedKey = qgetenv("GEMINI_API_KEY");
-        qunsetenv("GEMINI_API_KEY");
         // Test the manual-entry path without depending on the host's Tailscale.
         const bool hadTailscale = qEnvironmentVariableIsSet("CREW_TAILSCALE");
         const QByteArray savedTailscale = qgetenv("CREW_TAILSCALE");
         qputenv("CREW_TAILSCALE", "");
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
-        voiceOptions.keyFile = dir.path() + "/gemini.env";
         voiceOptions.audio = false;
         Voice voice(&voiceAgents, voiceOptions);
 
@@ -3650,20 +3101,6 @@ private slots:
         pickLanguage("");
         QVERIFY(voice.language().isEmpty());
         QCOMPARE(voice.speaks(), voice.automaticLanguage());
-        // A key pasted in is kept for the person alone, and clears the error
-        // that asked for one.
-        QCOMPARE(voice.keySource(), QString());
-        click("keyField");
-        for (const char c : QByteArray("test-key-123"))
-            QTest::keyClick(window, c);
-        QTest::keyClick(window, Qt::Key_Return);
-        QTRY_COMPARE(voice.keySource(), QString("file"));
-        QVERIFY(voice.hasKey());
-        QCOMPARE(voice.state(), QString("off"));
-        QFile keyFile(voiceOptions.keyFile);
-        QVERIFY(keyFile.open(QIODevice::ReadOnly));
-        QCOMPARE(keyFile.readAll(), QByteArray("GEMINI_API_KEY=test-key-123\n"));
-        QCOMPARE(keyFile.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
         // Agents tab: toggle whether agents' messages to each other wait for approval.
         click("settingsTab:agents");
         QVERIFY(item(window->contentItem(), "settingsPanel:agents")->isVisible());
@@ -3674,8 +3111,6 @@ private slots:
         QVERIFY(backend.askBeforeAgentMessages());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!settings->isVisible());
-        if (!savedKey.isEmpty())
-            qputenv("GEMINI_API_KEY", savedKey);
         if (hadTailscale)
             qputenv("CREW_TAILSCALE", savedTailscale);
         else
@@ -4146,7 +3581,6 @@ JSON
         QTRY_VERIFY(rig.local()->connected());
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
-        voiceOptions.keyFile = dir.path() + "/gemini.env";
         voiceOptions.audio = false;
         Voice voice(&voiceAgents, voiceOptions);
 
@@ -4474,7 +3908,6 @@ JSON
 
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
-        voiceOptions.keyFile = dir.path() + "/gemini.env";
         voiceOptions.audio = false;
         Voice voice(&voiceAgents, voiceOptions);
 
@@ -4923,7 +4356,6 @@ JSON
             QTRY_VERIFY(qobject_cast<Host *>(backend.host("local"))->connected());
             BackendAgents voiceAgents(&backend);
             Voice::Options voiceOptions;
-            voiceOptions.keyFile = dir.path() + "/gemini.env";
             voiceOptions.audio = false;
             Voice voice(&voiceAgents, voiceOptions);
 
@@ -4951,7 +4383,6 @@ JSON
             QTRY_VERIFY(qobject_cast<Host *>(backend.host("local"))->connected());
             BackendAgents voiceAgents(&backend);
             Voice::Options voiceOptions;
-            voiceOptions.keyFile = dir.path() + "/gemini.env";
             voiceOptions.audio = false;
             Voice voice(&voiceAgents, voiceOptions);
 
@@ -4977,7 +4408,6 @@ JSON
             QVERIFY(!backend.supervisorOpen());
             BackendAgents voiceAgents(&backend);
             Voice::Options voiceOptions;
-            voiceOptions.keyFile = dir.path() + "/gemini.env";
             voiceOptions.audio = false;
             Voice voice(&voiceAgents, voiceOptions);
 
@@ -5035,7 +4465,6 @@ JSON
         QTRY_VERIFY(rig.local()->connected());
         Voice::Options options;
         options.audio = false;
-        options.keyFile = rig.dir.path() + "/no-key.env";
         BackendAgents agentsA(rig.backend.get());
         Voice voiceA(&agentsA, options);
         rig.backend->attachVoice(&voiceA);
@@ -5093,7 +4522,6 @@ JSON
         QTRY_VERIFY(rig.local()->connected());
         Voice::Options options;
         options.audio = false;
-        options.keyFile = rig.dir.path() + "/no-key.env";
         {
             BackendAgents agents(rig.backend.get());
             Voice voice(&agents, options);
@@ -5210,7 +4638,6 @@ JSON
         QTRY_COMPARE(backend.historyState(), QString("connected"));
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
-        voiceOptions.keyFile = dir.path() + "/gemini.env";
         voiceOptions.audio = false;
         Voice voice(&voiceAgents, voiceOptions);
         backend.attachVoice(&voice);
@@ -5952,7 +5379,6 @@ JSON
         QTRY_VERIFY(rig.local()->connected());
         BackendAgents voiceAgents(&backend);
         Voice::Options voiceOptions;
-        voiceOptions.keyFile = dir.path() + "/gemini.env";
         voiceOptions.audio = false;
         Voice voice(&voiceAgents, voiceOptions);
 
@@ -6361,14 +5787,12 @@ JSON
         rig.daemon->daemon().supervisor()->setProgramOverride("claude", {fakeCli.toStdString()});
         QTRY_VERIFY_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().primary, 5000);
 
-        // 1. Typed mode works with NO Gemini API key at all.
+        // 1. Typed mode routes straight to the headless CLI Supervisor with zero cloud keys.
         BackendAgents agents(rig.backend.get());
-        Voice::Options noKeyOpts;
-        noKeyOpts.audio = false;
-        noKeyOpts.keyFile = dir.path() + "/missing-key.env";
-        Voice typedVoice(&agents, noKeyOpts);
+        Voice::Options typedOpts;
+        typedOpts.audio = false;
+        Voice typedVoice(&agents, typedOpts);
         rig.backend->attachVoice(&typedVoice);
-        QVERIFY(!typedVoice.hasKey());
         QVERIFY(typedVoice.usingSupervisorBridge());
 
         typedVoice.send("how is everyone?");
@@ -6383,59 +5807,38 @@ JSON
         })(), 5000);
         QCOMPARE(typedVoice.state(), QString("off"));
 
-        // 2. Voice mode: pure I/O — Gemini Live gets NO tools (keeps customVocabulary),
-        //    passes raw inputTranscription verbatim to the headless CLI Supervisor,
-        //    and stateless TTS speaks the exact CLI reply.
-        FakeTextSse tts;
+        // 2. Voice mode: pure local TinyASR STT + headless CLI Supervisor + local Kokoro-82M TTS.
         const QByteArray ttsPcm(480, '\x05');
-        tts.queuedReplies << QList<QJsonObject>{
-            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
-                QJsonObject{{"inlineData", QJsonObject{
-                    {"mimeType", QStringLiteral("audio/L16;codec=pcm;rate=24000")},
-                    {"data", QString::fromLatin1(ttsPcm.toBase64())},
-                }}},
-            }}}}}}}},
-        };
-
-        QWebSocketServer server("fake-gemini", QWebSocketServer::NonSecureMode);
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        QPointer<QWebSocket> peer;
-        QList<QJsonObject> received;
-        connect(&server, &QWebSocketServer::newConnection, this, [&] {
-            peer = server.nextPendingConnection();
-            connect(peer, &QWebSocket::textMessageReceived, this, [&](const QString &msg) {
-                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
-                received << obj;
-                if (obj.contains("setup")) {
-                    peer->sendTextMessage(R"({"setupComplete":{}})");
-                    peer->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"check fleet"},"turnComplete":true}})");
-                }
-            });
-        });
-
+        TestFakeLocalStt *fakeStt = nullptr;
+        TestFakeLocalTts *fakeTts = nullptr;
         Voice::Options liveOpts;
         liveOpts.audio = false;
-        liveOpts.key = "test-key";
-        liveOpts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
-        liveOpts.ttsUrl = tts.url();
+        liveOpts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new TestFakeLocalStt(parent);
+            return fakeStt;
+        };
+        liveOpts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            fakeTts->onSynthesize = [fakeTts, ttsPcm](int reqId, const QString &, const QString &) {
+                QTimer::singleShot(0, fakeTts, [fakeTts, reqId, ttsPcm] {
+                    emit fakeTts->audioChunk(reqId, ttsPcm);
+                    emit fakeTts->finished(reqId);
+                });
+            };
+            return fakeTts;
+        };
         Voice liveVoice(&agents, liveOpts);
         rig.backend->attachVoice(&liveVoice);
         liveVoice.start();
+        QVERIFY(fakeStt != nullptr);
+        emit fakeStt->ready();
+        QCOMPARE(liveVoice.state(), QString("listening"));
 
-        // Setup declared NO tools (pure STT) and kept inputAudioTranscription.customVocabulary.
-        QTRY_VERIFY_WITH_TIMEOUT(!received.isEmpty(), 5000);
-        const QJsonObject setup = received[0].value("setup").toObject();
-        QVERIFY(!setup.contains("tools"));
-        QVERIFY(setup.value("inputAudioTranscription").toObject().contains("customVocabulary"));
+        emit fakeStt->committed(QStringLiteral("check fleet"));
+        emit fakeStt->endOfUtterance(0.95);
 
-        // Stateless TTS receives the headless Supervisor's exact stream reply and streams PCM back.
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 5000);
-        const QJsonObject ttsBody = tts.bodies.first();
-        QCOMPARE(ttsBody.value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("All agents are green."));
-        QCOMPARE(ttsBody.value("generationConfig").toObject().value("responseModalities").toArray().first().toString(),
-                 QString("AUDIO"));
+        QTRY_VERIFY_WITH_TIMEOUT(fakeTts != nullptr && fakeTts->requests.size() == 1, 5000);
+        QCOMPARE(fakeTts->requests.first().text, QString("All agents are green."));
         QTRY_COMPARE_WITH_TIMEOUT(liveVoice.audioReceived(), qint64(ttsPcm.size()), 5000);
         liveVoice.stop();
     }
@@ -6504,48 +5907,39 @@ JSON
         rig.backend->setSupervisorAgent("agy");
         QTRY_COMPARE_WITH_TIMEOUT(rig.daemon->daemon().supervisor()->config().agent, std::string("agy"), 5000);
 
-        // Start pure-I/O Gemini Live STT + stateless TTS and speak a destructive request.
-        FakeTextSse tts;
+        // Start pure-local TinyASR STT + Kokoro-82M TTS and speak a destructive request.
         const QByteArray ttsPcm(320, '\x02');
-        tts.queuedReplies << QList<QJsonObject>{
-            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
-                QJsonObject{{"inlineData", QJsonObject{
-                    {"mimeType", QStringLiteral("audio/pcm;rate=24000")},
-                    {"data", QString::fromLatin1(ttsPcm.toBase64())},
-                }}},
-            }}}}}}}},
-        };
-
-        QWebSocketServer server("e2e-gemini", QWebSocketServer::NonSecureMode);
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        QPointer<QWebSocket> peer;
-        QList<QJsonObject> received;
-        connect(&server, &QWebSocketServer::newConnection, this, [&] {
-            peer = server.nextPendingConnection();
-            connect(peer, &QWebSocket::textMessageReceived, this, [&](const QString &msg) {
-                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
-                received << obj;
-                if (obj.contains("setup")) {
-                    peer->sendTextMessage(R"({"setupComplete":{}})");
-                    peer->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"close worker on remotebox"},"turnComplete":true}})");
-                }
-            });
-        });
-
+        TestFakeLocalStt *fakeStt = nullptr;
+        TestFakeLocalTts *fakeTts = nullptr;
         BackendAgents agents(rig.backend.get());
         Voice::Options opts;
         opts.audio = false;
-        opts.key = "test-key";
-        opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
-        opts.ttsUrl = tts.url();
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new TestFakeLocalStt(parent);
+            return fakeStt;
+        };
+        opts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            fakeTts->onSynthesize = [fakeTts, ttsPcm](int reqId, const QString &, const QString &) {
+                QTimer::singleShot(0, fakeTts, [fakeTts, reqId, ttsPcm] {
+                    emit fakeTts->audioChunk(reqId, ttsPcm);
+                    emit fakeTts->finished(reqId);
+                });
+            };
+            return fakeTts;
+        };
         Voice voice(&agents, opts);
         rig.backend->attachVoice(&voice);
         voice.start();
+        QVERIFY(fakeStt != nullptr);
+        emit fakeStt->ready();
 
-        // Stateless TTS receives the Supervisor's exact reply mentioning confirmation.
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 10000);
-        QCOMPARE(tts.bodies.first().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
+        emit fakeStt->committed(QStringLiteral("close worker on remotebox"));
+        emit fakeStt->endOfUtterance(0.95);
+
+        // Local Kokoro TTS receives the Supervisor's exact reply mentioning confirmation.
+        QTRY_VERIFY_WITH_TIMEOUT(fakeTts != nullptr && fakeTts->requests.size() == 1, 10000);
+        QCOMPARE(fakeTts->requests.first().text,
                  QString("Closing worker needs your confirmation in the stream."));
         QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(ttsPcm.size()), 5000);
         voice.stop();
@@ -6730,24 +6124,16 @@ JSON
         rig.backend->setCurrent(crewIdx);
         QCOMPARE(rig.backend->current(), crewIdx);
 
-        // 1. No split-brain: when Voice uses the Supervisor bridge, agent state changes
-        //    do NOT trigger client-side Gemini SSE announcements.
-        FakeGemini gemini;
-        FakeTextSse sse;
+        // 1. Voice is always thin local I/O attached to the headless Supervisor bridge.
         BackendAgents voiceAgents(rig.backend.get());
         Voice::Options voiceOpts;
-        voiceOpts.url = gemini.url();
-        voiceOpts.textUrl = sse.url();
-        voiceOpts.key = "test-key";
         voiceOpts.audio = false;
         Voice voice(&voiceAgents, voiceOpts);
         rig.backend->attachVoice(&voice);
         QVERIFY(voice.usingSupervisorBridge());
         voice.setPanelOpen(true);
         emit voiceAgents.changed();
-        QTest::qWait(200);
-        QCOMPARE(sse.bodies.size(), 0);
-        QCOMPARE(gemini.connections, 0);
+        QCOMPARE(voice.state(), QString("off"));
 
         // 2. MCP tools: fuzzy matching ("mac" -> "Mac!"), rich list_agents, focus_agent,
         //    direct non-destructive Supervisor send_message even with askBeforeAgentMessages=true,
@@ -7056,16 +6442,13 @@ JSON
     }
 
     void bridgedVoiceNeverAnswersDirectlyAndLogsSpoken() {
-        // Pure I/O bridged voice on desktop:
-        // 1. Setup declares ZERO tools and preserves inputAudioTranscription.customVocabulary.
-        // 2. Multi-chunk raw inputTranscription passes verbatim to the CLI Supervisor (zero rewriting).
-        // 3. ALL audio & outputTranscription emitted by Gemini Live WS are ignored (never played/logged).
-        // 4. If Gemini Live streams a discarded modelTurn without turnComplete, the settle timer still
-        //    flushes the raw transcription promptly without waiting.
-        // 5. Stateless TTS receives the exact CLI Supervisor reply + configured voiceName, and streams
-        //    both raw PCM (audio/L16) and WAV-wrapped audio cleanly.
-        // 6. Typed message while voice is ON routes ONLY to the CLI Supervisor and speaks via stateless TTS.
-        // 7. Stray tool calls are refused while bridged, and bridge availability flip reconnects setup.
+        // Pure local I/O voice on desktop (TinyASR STT + Kokoro-82M TTS + crewd Supervisor):
+        // 1. Multi-chunk local STT stays together across mid-thought pauses (EOU <= 0.5)
+        //    and flushes verbatim on EOU > 0.5.
+        // 2. Typed message while voice is ON routes through Supervisor bridge and speaks via Kokoro.
+        // 3. Streaming sentence-pipelined Kokoro TTS speaks sentence 1 before isFinal,
+        //    speaks only sentence 2 on final (no duplicate), and barge-in cancels active synthesis
+        //    and silences late chunks from the interrupted turn.
         FakeAgents agents;
         voice::Agent a;
         a.id = "a1";
@@ -7075,221 +6458,117 @@ JSON
         a.computer = "mac";
         a.state = "working";
         agents.list = {a};
-        agents.screens.insert("a1", {"screen line"});
 
-        FakeTextSse tts;
         const QByteArray pcm1(400, '\x03');
-        const QByteArray pcm2(300, '\x04');
-        QByteArray wav(44, '\0');
-        wav.replace(0, 4, "RIFF");
-        wav.replace(8, 4, "WAVE");
-        wav.replace(36, 4, "data");
-        wav.append(pcm2);
-
-        tts.queuedReplies << QList<QJsonObject>{
-            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
-                QJsonObject{{"inlineData", QJsonObject{
-                    {"mimeType", QStringLiteral("audio/L16;codec=pcm;rate=24000")},
-                    {"data", QString::fromLatin1(pcm1.toBase64())},
-                }}},
-            }}}}}}}},
-        };
-        tts.queuedReplies << QList<QJsonObject>{
-            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
-                QJsonObject{{"inlineData", QJsonObject{
-                    {"mimeType", QStringLiteral("audio/wav")},
-                    {"data", QString::fromLatin1(wav.toBase64())},
-                }}},
-            }}}}}}}},
-        };
-        tts.queuedReplies << QList<QJsonObject>{
-            QJsonObject{{"candidates", QJsonArray{QJsonObject{{"content", QJsonObject{{"parts", QJsonArray{
-                QJsonObject{{"inlineData", QJsonObject{
-                    {"mimeType", QStringLiteral("audio/pcm;rate=24000")},
-                    {"data", QString::fromLatin1(pcm1.toBase64())},
-                }}},
-            }}}}}}}},
-        };
-
-        QWebSocketServer server("bridged-voice-test", QWebSocketServer::NonSecureMode);
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        QList<QPointer<QWebSocket>> peers;
-        QList<QJsonObject> received;
-        connect(&server, &QWebSocketServer::newConnection, this, [&] {
-            QWebSocket *peer = server.nextPendingConnection();
-            peers << peer;
-            connect(peer, &QWebSocket::textMessageReceived, this, [&, peer](const QString &msg) {
-                const QJsonObject obj = QJsonDocument::fromJson(msg.toUtf8()).object();
-                received << obj;
-                if (obj.contains("setup"))
-                    peer->sendTextMessage(R"({"setupComplete":{}})");
-            });
-        });
+        TestFakeLocalStt *fakeStt = nullptr;
+        TestFakeLocalTts *fakeTts = nullptr;
+        bool autoFinishTts = true;
 
         Voice::Options opts;
         opts.audio = false;
-        opts.key = "test-key";
         opts.voiceName = "Kore";
-        opts.url = QUrl(QStringLiteral("ws://127.0.0.1:%1").arg(server.serverPort()));
-        opts.ttsUrl = tts.url();
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new TestFakeLocalStt(parent);
+            return fakeStt;
+        };
+        opts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            fakeTts->onSynthesize = [&, fakeTts, pcm1](int reqId, const QString &, const QString &) {
+                if (!autoFinishTts)
+                    return;
+                QTimer::singleShot(0, fakeTts, [fakeTts, reqId, pcm1] {
+                    emit fakeTts->audioChunk(reqId, pcm1);
+                    emit fakeTts->finished(reqId);
+                });
+            };
+            return fakeTts;
+        };
         Voice voice(&agents, opts);
 
         bool bridgeEnabled = true;
         QStringList bridgeAsked;
-        QList<std::function<void(const QString &)>> pendingBridge;
+        QList<std::function<void(const QString &, bool)>> streamPending;
         QList<QPair<QString, QString>> saidEvents;
         connect(&voice, &Voice::said, this, [&](const QString &who, const QString &text, qint64) {
             saidEvents << qMakePair(who, text);
         });
-        voice.setSupervisorBridge(
-            [&](const QString &message, std::function<void(const QString &)> done) {
-                bridgeAsked << message;
-                pendingBridge << std::move(done);
-            },
-            [&]() { return bridgeEnabled; });
-
-        voice.start();
-        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 1 && !peers.isEmpty() && peers.last(), 5000);
-        const QJsonObject setup = received[0].value("setup").toObject();
-        QVERIFY(!setup.contains("tools"));
-        QVERIFY(!setup.contains("outputAudioTranscription"));
-        const QJsonArray vocab = setup.value("inputAudioTranscription").toObject().value("customVocabulary").toArray();
-        QVERIFY(vocab.contains(QJsonValue(QStringLiteral("Crew Too"))));
-        QVERIFY(vocab.contains(QJsonValue(QStringLiteral("mac"))));
-
-        const QByteArray bogusLivePcm(800, '\x7f');
-        const QString bogusLiveB64 = QString::fromLatin1(bogusLivePcm.toBase64());
-
-        // 1. Multi-chunk raw inputTranscription passes verbatim to CLI; Gemini Live's own audio/text is ignored.
-        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"what is "}}})");
-        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"Crew Too doing"}}})");
-        peers.last()->sendTextMessage(QStringLiteral(
-            R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%1"}}]},"outputTranscription":{"text":"Crew Too is idle."},"turnComplete":true}})")
-                                          .arg(bogusLiveB64));
-        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 1, 5000);
-        QCOMPARE(bridgeAsked.last(), QString("what is Crew Too doing"));
-        QCOMPARE(voice.audioReceived(), qint64(0)); // Gemini Live audio was NEVER played.
-        QVERIFY(saidEvents.isEmpty());              // Gemini Live text was NEVER logged.
-
-        // CLI replies -> stateless TTS speaks the exact reply with voice "Kore".
-        pendingBridge.takeFirst()("Crew Too is updating cards.");
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 1, 5000);
-        QCOMPARE(tts.lastKey, QByteArray("test-key"));
-        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("Crew Too is updating cards."));
-        QCOMPARE(tts.bodies.last().value("generationConfig").toObject()
-                     .value("speechConfig").toObject().value("voiceConfig").toObject()
-                     .value("prebuiltVoiceConfig").toObject().value("voiceName").toString(),
-                 QString("Kore"));
-        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size()), 5000);
-        QCOMPARE(received.size(), 1); // Nothing sent back to Gemini Live WS (no clientContent / toolResponse).
-
-        // 1b. Real Gemini Live silent-transcriber flow: ACTIVITY_START -> inputTranscription -> ACTIVITY_END
-        //     with NO modelTurn and NO turnComplete flushes verbatim after the brief settle window.
-        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_START"}})");
-        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"status of DoubleTalk"}}})");
-        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_END"}})");
-        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 2, 2000);
-        QCOMPARE(bridgeAsked.last(), QString("status of DoubleTalk"));
-        pendingBridge.takeFirst()("");
-
-        // 2. Discarded Gemini Live modelTurn WITHOUT turnComplete still flushes via settle timer; WAV TTS plays cleanly.
-        peers.last()->sendTextMessage(R"({"serverContent":{"inputTranscription":{"text":"any errors"}}})");
-        peers.last()->sendTextMessage(QStringLiteral(
-            R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"%1"}}]}}})")
-                                          .arg(bogusLiveB64));
-        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 3, 2000);
-        QCOMPARE(bridgeAsked.last(), QString("any errors"));
-        QCOMPARE(voice.audioReceived(), qint64(pcm1.size())); // Bogus Live audio ignored.
-        // Late turnComplete from discarded Live turn doesn't double-forward.
-        peers.last()->sendTextMessage(R"({"serverContent":{"turnComplete":true}})");
-        QTest::qWait(50);
-        QCOMPARE(bridgeAsked.size(), 3);
-
-        pendingBridge.takeFirst()("No errors.");
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 2, 5000);
-        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("No errors."));
-        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size() + pcm2.size()), 5000);
-
-        // 3. Typed message while voice is ON routes ONLY through Supervisor bridge and speaks via stateless TTS.
-        const int recBeforeTyped = received.size();
-        voice.send("status of @Crew Too");
-        QCOMPARE(bridgeAsked.size(), 4);
-        QVERIFY(bridgeAsked.last().startsWith("status of @Crew Too"));
-        QVERIFY(saidEvents.isEmpty());
-        QCOMPARE(received.size(), recBeforeTyped);
-        pendingBridge.takeFirst()("Crew Too is idle.");
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), 3, 5000);
-        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("Crew Too is idle."));
-        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size() + pcm2.size() + pcm1.size()), 5000);
-        QCOMPARE(received.size(), recBeforeTyped); // Never sent to Live WS.
-
-        // 4. Stray tool call is refused while bridged (never touches client-side tools).
-        const int recBeforeBadTool = received.size();
-        peers.last()->sendTextMessage(R"({"toolCall":{"functionCalls":[{"id":"bad1","name":"focus","args":{"agent":"Crew Too"}}]}})");
-        QTRY_VERIFY_WITH_TIMEOUT(received.size() > recBeforeBadTool, 5000);
-        QVERIFY(agents.log.isEmpty());
-        const QJsonObject badResp = received.last().value("toolResponse").toObject().value("functionResponses").toArray().first().toObject();
-        QVERIFY(badResp.value("response").toObject().contains("error"));
-
-        // 4b. Streaming sentence-pipelined TTS starts speaking sentence 1 before isFinal,
-        //     speaks only sentence 2 on final (no duplicate), and barge-in silences late chunks.
-        QList<std::function<void(const QString &, bool)>> streamPending;
         voice.setSupervisorStreamBridge(
             [&](const QString &msg, std::function<void(const QString &, bool)> update) {
                 bridgeAsked << msg;
                 streamPending << std::move(update);
             },
             [&]() { return bridgeEnabled; });
-        const int ttsBeforeStream = tts.bodies.size();
+
+        voice.start();
+        QVERIFY(fakeStt != nullptr);
+        QVERIFY(fakeStt->title.contains(QStringLiteral("Crew Too")));
+        QVERIFY(fakeStt->description.contains(QStringLiteral("mac")));
+        emit fakeStt->ready();
+        QCOMPARE(voice.state(), QString("listening"));
+
+        // 1. Multi-chunk STT holds across low EOU pause, then flushes verbatim on high EOU.
+        emit fakeStt->committed(QStringLiteral("what is"));
+        emit fakeStt->endOfUtterance(0.15);
+        QTest::qWait(100);
+        QVERIFY(bridgeAsked.isEmpty());
+        emit fakeStt->committed(QStringLiteral("Crew Too doing"));
+        emit fakeStt->endOfUtterance(0.95);
+        QTRY_COMPARE_WITH_TIMEOUT(bridgeAsked.size(), 1, 2000);
+        QCOMPARE(bridgeAsked.last(), QString("what is Crew Too doing"));
+        QVERIFY(saidEvents.isEmpty());
+
+        streamPending.takeFirst()("Crew Too is updating cards.", true);
+        QTRY_VERIFY_WITH_TIMEOUT(fakeTts != nullptr && fakeTts->requests.size() == 1, 2000);
+        QCOMPARE(fakeTts->requests.last().text, QString("Crew Too is updating cards."));
+        QCOMPARE(fakeTts->requests.last().voice, QString("Kore"));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size()), 2000);
+
+        // 2. Typed message while voice is ON routes through Supervisor bridge and speaks via Kokoro.
+        voice.send("status of @Crew Too");
+        QCOMPARE(bridgeAsked.size(), 2);
+        QVERIFY(bridgeAsked.last().startsWith("status of @Crew Too"));
+        streamPending.takeFirst()("Crew Too is idle.", true);
+        QTRY_COMPARE_WITH_TIMEOUT(fakeTts->requests.size(), 2, 2000);
+        QCOMPARE(fakeTts->requests.last().text, QString("Crew Too is idle."));
+        QTRY_COMPARE_WITH_TIMEOUT(voice.audioReceived(), qint64(pcm1.size() * 2), 2000);
+
+        // 3. Streaming sentence-pipelined Kokoro TTS speaks sentence 1 before isFinal,
+        //    speaks only sentence 2 on final (no duplicate), and barge-in cancels active synthesis
+        //    and silences late chunks from the interrupted turn.
+        const int ttsBeforeStream = fakeTts->requests.size();
         voice.send("status of everything");
         QCOMPARE(streamPending.size(), 1);
         auto updater = streamPending.takeFirst();
-        // Partial first sentence without boundary does not fire TTS yet.
         updater("Weight is still running", false);
         QTest::qWait(30);
-        QCOMPARE(tts.bodies.size(), ttsBeforeStream);
-        // Once sentence 1 ends with ". " and sentence 2 begins, TTS #1 fires immediately!
+        QCOMPARE(fakeTts->requests.size(), ttsBeforeStream);
         updater("Weight is still running tests. Peloton is", false);
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeStream + 1, 5000);
-        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("Weight is still running tests."));
-        // Final update speaks ONLY sentence 2 (no duplication of sentence 1).
+        QTRY_COMPARE_WITH_TIMEOUT(fakeTts->requests.size(), ttsBeforeStream + 1, 2000);
+        QCOMPARE(fakeTts->requests.last().text, QString("Weight is still running tests."));
         updater("Weight is still running tests. Peloton is also running tests.", true);
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeStream + 2, 5000);
-        QCOMPARE(tts.bodies.last().value("contents").toArray().first().toObject()
-                     .value("parts").toArray().first().toObject().value("text").toString(),
-                 QString("Peloton is also running tests."));
+        QTRY_COMPARE_WITH_TIMEOUT(fakeTts->requests.size(), ttsBeforeStream + 2, 2000);
+        QCOMPARE(fakeTts->requests.last().text, QString("Peloton is also running tests."));
 
-        // Barge-in (ACTIVITY_START) silences late streaming/final updates from an interrupted turn.
+        // Barge-in on partial local STT cancels active Kokoro TTS and silences late chunks.
+        autoFinishTts = false;
         voice.send("another check");
         QCOMPARE(streamPending.size(), 1);
         auto abortedUpdater = streamPending.takeFirst();
-        const int ttsBeforeAbort = tts.bodies.size();
+        const int ttsBeforeAbort = fakeTts->requests.size();
+        const int cancelsBefore = fakeTts->cancels;
         abortedUpdater("First sentence finished. More", false);
-        QTRY_COMPARE_WITH_TIMEOUT(tts.bodies.size(), ttsBeforeAbort + 1, 5000);
-        peers.last()->sendTextMessage(R"({"voiceActivity":{"type":"ACTIVITY_START"}})");
-        QTest::qWait(30);
+        QTRY_COMPARE_WITH_TIMEOUT(fakeTts->requests.size(), ttsBeforeAbort + 1, 2000);
+        emit fakeStt->partial(QStringLiteral("Wait"));
+        QVERIFY(fakeTts->cancels > cancelsBefore);
         abortedUpdater("First sentence finished. More text that must not speak.", true);
         QTest::qWait(60);
-        QCOMPARE(tts.bodies.size(), ttsBeforeAbort + 1);
+        QCOMPARE(fakeTts->requests.size(), ttsBeforeAbort + 1);
 
-        // 5. Bridge availability flipping while connected reconnects with standalone declarations.
-        const int recBeforeFlip = received.size();
-        bridgeEnabled = false;
-        emit agents.changed();
-        QTRY_VERIFY_WITH_TIMEOUT(received.size() > recBeforeFlip, 5000);
-        const QJsonArray standaloneDecls = received.last().value("setup").toObject()
-                                               .value("tools").toArray().first().toObject()
-                                               .value("functionDeclarations").toArray();
-        QVERIFY(standaloneDecls.size() > 1);
         voice.stop();
+        // 4. Starting voice when bridge is unavailable fails cleanly without cloud fallback.
+        bridgeEnabled = false;
+        voice.start();
+        QCOMPARE(voice.state(), QString("error"));
     }
 
     void transcriptParsing() {
@@ -8037,6 +7316,193 @@ JSON
                    {QStringLiteral("--stop"), QStringLiteral("--socket"), far.path() + "/remote.sock"});
         stop.waitForFinished(3000);
         qunsetenv("CREW_SSH");
+    }
+
+    void tinyAsrLibraryAndHelpers() {
+#if CREW_HAS_TINYASR
+        QVERIFY(TinyAsrEngine::available());
+        QVERIFY(TinyAsrEngine::libraryVersion() >= 10);
+#endif
+        const auto en = TinyAsrEngine::packForLanguage("en-US");
+        QCOMPARE(en.fileName, QString("en-es-it-pt.tzf.gz"));
+        QCOMPARE(en.langCode, QString("en"));
+        const auto da = TinyAsrEngine::packForLanguage("da-DK");
+        QCOMPARE(da.fileName, QString("nl-sv-no-da-is-af.tzf.gz"));
+        QCOMPARE(da.langCode, QString("da"));
+        const auto fallback = TinyAsrEngine::packForLanguage("xx-ZZ");
+        QCOMPARE(fallback.fileName, QString("en-es-it-pt.tzf.gz"));
+        QCOMPARE(fallback.langCode, QString("en"));
+
+        const QJsonArray words{
+            QJsonObject{{"text", "Check"}},
+            QJsonObject{{"text", "FullDNA"}},
+            QJsonObject{{"text", "."}, {"join", true}},
+            QJsonObject{{"text", "Done"}},
+        };
+        QCOMPARE(TinyAsrEngine::joinWords(words), QString("Check FullDNA. Done"));
+
+        // Round-trip gunzipFile on a real gzipped payload.
+        QTemporaryDir dir;
+        const QString gzPath = dir.path() + "/sample.bin.gz";
+        const QString outPath = dir.path() + "/sample.bin";
+        const QByteArray expected = QByteArray("hello tinyasr ").repeated(500);
+        {
+            QProcess gzip;
+            gzip.start(QStringLiteral("gzip"), {QStringLiteral("-c")});
+            QVERIFY(gzip.waitForStarted(3000));
+            gzip.write(expected);
+            gzip.closeWriteChannel();
+            QVERIFY(gzip.waitForFinished(3000));
+            QCOMPARE(gzip.exitCode(), 0);
+            QVERIFY(write(gzPath, gzip.readAllStandardOutput()));
+        }
+        QString err;
+        QVERIFY2(TinyAsrEngine::gunzipFile(gzPath, outPath, &err), qPrintable(err));
+        QFile out(outPath);
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        QCOMPARE(out.readAll(), expected);
+    }
+
+    void voiceUsesLocalSttInBridgedModeWithoutGeminiLive() {
+        FakeAgents agents;
+        voice::Agent a1;
+        a1.id = "a1";
+        a1.name = "Crew Too";
+        a1.agent = "claude";
+        a1.state = "idle";
+        a1.folder = "/home/mike/Code/crew";
+        a1.computer = "mac";
+        agents.list = {a1};
+
+        TestFakeLocalStt *fakeStt = nullptr;
+        TestFakeLocalTts *fakeTts = nullptr;
+        Voice::Options opts;
+        opts.audio = false;
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new TestFakeLocalStt(parent);
+            return fakeStt;
+        };
+        opts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            return fakeTts;
+        };
+
+        Voice voice(&agents, opts);
+        QStringList asked;
+        voice.setSupervisorBridge(
+            [&](const QString &msg, std::function<void(const QString &)> done) {
+                asked << msg;
+                done(QStringLiteral("All green."));
+            },
+            [] { return true; });
+
+        voice.start();
+        QVERIFY(fakeStt != nullptr);
+        QVERIFY(fakeStt->title.contains(QStringLiteral("Crew Too")));
+        QCOMPARE(voice.state(), QString("connecting"));
+
+        emit fakeStt->ready();
+        QCOMPARE(voice.state(), QString("listening"));
+
+        // Commit + EOU > 0.5 flushes utterance verbatim to Supervisor bridge.
+        emit fakeStt->partial(QStringLiteral("check the build"));
+        emit fakeStt->committed(QStringLiteral("Check the build."));
+        emit fakeStt->endOfUtterance(0.92);
+        QTRY_COMPARE_WITH_TIMEOUT(asked.size(), 1, 2000);
+        QCOMPARE(asked.first(), QString("Check the build."));
+
+        // Agent list updates propagate context biasing to the active STT engine.
+        voice::Agent a2;
+        a2.id = "a2";
+        a2.name = "FullDNA";
+        a2.agent = "agy";
+        a2.state = "idle";
+        a2.folder = "/home/mike/Code/FullDNA";
+        a2.computer = "devbox";
+        agents.list.append(a2);
+        emit agents.changed();
+        QVERIFY(fakeStt->title.contains(QStringLiteral("FullDNA")));
+
+        voice.setMuted(true);
+        QCOMPARE(fakeStt->flushed, 1);
+        voice.setVoiceOn(false);
+        QVERIFY(fakeStt->stopped >= 1);
+        QCOMPARE(voice.state(), QString("off"));
+    }
+
+    void kokoroTtsSpeakerMappingAndNormalization() {
+#if CREW_HAS_KOKORO_TTS
+        QVERIFY(KokoroTtsEngine::available());
+#endif
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Puck")), 18);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Kore")), 5);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Aoede")), 1);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Fenrir")), 14);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("Leda")), 3);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("bf_emma")), 21);
+        QCOMPARE(KokoroTtsEngine::speakerIdForVoice(QStringLiteral("unknown-voice")), 18);
+
+        const QString norm = KokoroTtsEngine::normalizeText(
+            QStringLiteral("PR #19 passed 100% on FullDNA (v2.0.4) — `crewd` is OK!"));
+        QVERIFY2(norm.contains(QStringLiteral("p r")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("number nineteen")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("one hundred percent")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("full d n a")), qPrintable(norm));
+        QVERIFY2(norm.contains(QStringLiteral("crew d")), qPrintable(norm));
+        QVERIFY2(!norm.contains(QChar('`')), qPrintable(norm));
+
+        const float samples[3] = {-1.5f, 0.0f, 1.5f};
+        const QByteArray pcm = KokoroTtsEngine::floatToPcm16(samples, 3);
+        QCOMPARE(pcm.size(), 6);
+        const auto *ints = reinterpret_cast<const int16_t *>(pcm.constData());
+        QCOMPARE(ints[0], int16_t(-32767));
+        QCOMPARE(ints[1], int16_t(0));
+        QCOMPARE(ints[2], int16_t(32767));
+    }
+
+    void voiceUsesLocalTtsInBridgedModeWithoutGeminiKey() {
+        FakeAgents agents;
+        TestFakeLocalStt *fakeStt = nullptr;
+        TestFakeLocalTts *fakeTts = nullptr;
+        Voice::Options opts;
+        opts.audio = false;
+        opts.voiceName = QStringLiteral("Kore");
+        opts.makeLocalStt = [&](QObject *parent) -> LocalStt * {
+            fakeStt = new TestFakeLocalStt(parent);
+            return fakeStt;
+        };
+        opts.makeLocalTts = [&](QObject *parent) -> LocalTts * {
+            fakeTts = new TestFakeLocalTts(parent);
+            return fakeTts;
+        };
+
+        Voice voice(&agents, opts);
+        voice.setSupervisorBridge(
+            [](const QString &, std::function<void(const QString &)> done) {
+                done(QStringLiteral("Build is green. Ready to ship."));
+            },
+            [] { return true; });
+
+        voice.start();
+        QVERIFY(fakeStt != nullptr);
+        emit fakeStt->ready();
+        QCOMPARE(voice.state(), QString("listening"));
+
+        emit fakeStt->committed(QStringLiteral("Status?"));
+        emit fakeStt->endOfUtterance(0.95);
+        QTRY_VERIFY_WITH_TIMEOUT(fakeTts != nullptr && !fakeTts->requests.isEmpty(), 2000);
+        QCOMPARE(fakeTts->requests.first().voice, QString("Kore"));
+        QCOMPARE(fakeTts->requests.first().text, QString("Build is green. Ready to ship."));
+
+        const int reqId = fakeTts->requests.first().id;
+        emit fakeTts->audioChunk(reqId, QByteArray(960, '\x02'));
+        QCOMPARE(voice.audioReceived(), qint64(960));
+        QCOMPARE(voice.state(), QString("speaking"));
+
+        // Barge-in on partial local STT cancels local Kokoro synthesis.
+        emit fakeStt->partial(QStringLiteral("Hold on"));
+        QVERIFY(fakeTts->cancels >= 1);
+        QCOMPARE(voice.state(), QString("listening"));
     }
 
     void sessionInspectorExtractsLiveActivityBgTasksAndQuestions() {

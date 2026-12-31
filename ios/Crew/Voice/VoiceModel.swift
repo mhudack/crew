@@ -11,7 +11,7 @@ enum VoiceTarget: Equatable {
 
 /// The voice engine for SwiftUI: supports live voice chat with either the
 /// Supervisor (share/voice/SPEC.md) or directly with any individual agent
-/// session via Gemini Live STT + stateless Gemini TTS.
+/// session via on-device TinyASR STT + on-device Kokoro-82M TTS.
 @MainActor
 @Observable
 final class VoiceModel {
@@ -19,12 +19,10 @@ final class VoiceModel {
     private(set) var transcript: [VoiceLine] = []
     private(set) var voiceOn = false
     private(set) var muted = false
-    private(set) var hasKey = GeminiKey.load() != nil
     private(set) var voiceTarget: VoiceTarget = .supervisor
     private(set) var lastAgentHeard = ""
     private(set) var lastAgentReply = ""
-    /// One line about the plumbing: what the microphone gives, how loud,
-    /// what went to Gemini and what came back. Shown small under the bar.
+    /// One line about the plumbing: what the microphone gives and how loud.
     private(set) var diagnostics = ""
     var showingSettings = false
     /// The Supervisor's stream, kept on the primary computer.
@@ -46,10 +44,8 @@ final class VoiceModel {
         stream = StreamModel(app: app, config: config)
         source = AppAgents(app: app, config: config)
         session = VoiceSession(tools: VoiceTools(source: source),
-                               textClient: GeminiTextClient(url: GeminiLive.textURL),
-                               ttsClient: GeminiTextClient(url: GeminiLive.ttsURL)) { key in
-            GeminiSocket(apiKey: key)
-        }
+                               makeSpeechRecognizer: { TinyAsrRecognizer() },
+                               makeSpeechSynthesizer: { KokoroSynthesizer() })
 
         session.onState = { [weak self] state in
             MainActor.assumeIsolated { self?.stateChanged(state) }
@@ -200,13 +196,9 @@ final class VoiceModel {
         }
     }
 
-    /// Keeps computer connections ready and activates typed-mode announcements
-    /// while the Supervisor sheet is open.
+    /// Keeps computer connections ready while the Supervisor view is open.
     func warmUp() {
         app.connectAll()
-        if !session.isOn, GeminiKey.load() != nil {
-            _ = startSession(voiceOn: false)
-        }
         session.setPanelOpen(true)
     }
 
@@ -234,9 +226,7 @@ final class VoiceModel {
         setVoiceOn(true)
     }
 
-    /// Sends a typed message to the Supervisor. When the primary computer runs
-    /// the headless Supervisor, posts straight to the shared stream with no
-    /// Gemini API key needed; otherwise falls back to the legacy Gemini session.
+    /// Sends a typed message to the Supervisor on the primary computer.
     func send(_ typed: String) {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -289,15 +279,21 @@ final class VoiceModel {
         stream.askSupervisor(expanded, images: uploaded)
     }
 
-    /// Turns microphone and spoken replies on or off without ending the
-    /// ongoing conversation.
+    private var canStartVoice: Bool {
+        switch voiceTarget {
+        case .supervisor:
+            return stream.primarySupportsSupervisor
+        case .agent:
+            return true
+        }
+    }
+
+    /// Turns microphone and spoken replies on or off.
     func setVoiceOn(_ on: Bool) {
         if on {
             guard !starting, !(voiceOn && session.isOn) else { return }
-            guard GeminiKey.load() != nil else {
-                hasKey = false
-                state = .error("Add your Gemini API key to talk to your agents.")
-                openSettings()
+            if !canStartVoice {
+                state = .error("Connect to \(stream.computerName) to talk to the Supervisor.")
                 return
             }
             starting = true
@@ -335,14 +331,12 @@ final class VoiceModel {
 
     @discardableResult
     private func startSession(voiceOn: Bool) -> Bool {
-        guard let key = GeminiKey.load() else {
-            hasKey = false
-            state = .error("Add your Gemini API key in Settings.")
-            openSettings()
+        if voiceOn && !canStartVoice {
+            state = .error("Connect to \(stream.computerName) to talk to the Supervisor.")
             return false
         }
         app.connectAll()
-        session.start(.init(apiKey: key, voice: config.voiceName, prompt: Self.prompt, declarations: Self.declarations,
+        session.start(.init(voice: config.voiceName,
                             language: config.voiceLanguage.isEmpty ? nil : config.voiceLanguage),
                       voiceOn: voiceOn)
         ticker?.invalidate()
@@ -374,7 +368,7 @@ final class VoiceModel {
     private func updateDiagnostics() {
         let bars = min(5, Int((audio.level * 100).squareRoot() * 1.2))
         let meter = String(repeating: "▮", count: bars) + String(repeating: "▯", count: 5 - bars)
-        var line = "mic \(audio.inputDescription) \(meter) · sent \(session.audioSent) · got \(session.messagesReceived) · heard \(session.heardPieces)"
+        var line = "mic \(audio.inputDescription) \(meter) · frames \(session.audioSent) · heard \(session.heardPieces)"
         if audio.restarts > 0 { line += " · restarts \(audio.restarts)" }
         diagnostics = line
     }
@@ -606,41 +600,6 @@ final class VoiceModel {
         }
         return joined
     }
-
-    // MARK: The key
-
-    func saveKey(_ key: String) -> Bool {
-        let saved = GeminiKey.save(key)
-        hasKey = GeminiKey.load() != nil
-        if saved, case .error = state, !session.isOn { state = .off }
-        return saved
-    }
-
-    func removeKey() {
-        stop()
-        GeminiKey.delete()
-        hasKey = false
-    }
-
-    var keyHint: String? { GeminiKey.load().map(GeminiKey.hint) }
-
-    /// The tools, read from share/voice/SPEC.md, bundled with the app, as
-    /// the desktop reads them; nil falls back to CrewKit's copy (the same
-    /// text, which a test checks).
-    static let declarations: JSON? = {
-        guard let url = Bundle.main.url(forResource: "SPEC", withExtension: "md"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        return GeminiLive.declarations(fromSpec: text)
-    }()
-
-    /// share/voice/prompt.md, bundled with the app.
-    static let prompt: String = {
-        guard let url = Bundle.main.url(forResource: "prompt", withExtension: "md"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return "You are Crew's voice supervisor. Use the tools for anything about the agents."
-        }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }()
 }
 
 /// Every agent on every computer, for the supervisor's tools. An agent's id

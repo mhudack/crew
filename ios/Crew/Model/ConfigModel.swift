@@ -47,7 +47,7 @@ final class ConfigModel {
             if let raw = iosConfig["voice"]["voice"].string, let canonical = CrewConfig.canonicalVoice(raw) {
                 return canonical
             }
-            return GeminiLive.defaultVoice
+            return VoiceCatalog.defaultVoice
         }
         set {
             guard newValue != voiceName else { return }
