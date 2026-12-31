@@ -1,6 +1,7 @@
 {
   "%1 already exists without a matching .pub file.": "%1 already exists without a matching .pub file.",
   "%1 asks": "%1 asks",
+  "%1 bg": "%1 bg",
   "%1 didn't accept this computer's SSH key.": "%1 didn't accept this computer's SSH key.",
   "%1 didn't accept this computer's key (%2). Run the script below here or on a computer that already has SSH access.": "%1 didn't accept this computer's key (%2). Run the script below here or on a computer that already has SSH access.",
   "%1 has sent a lot of messages lately.": "%1 has sent a lot of messages lately.",
@@ -69,6 +70,7 @@
   "Ask about or tell any agent, typed or by voice (%1)": "Ask about or tell any agent, typed or by voice (%1)",
   "Ask before delivering messages": "Ask before delivering messages",
   "Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to name an agent, or turn voice on and talk. Agents finishing, needing you or failing show up here too.": "Ask what everyone is doing, tell an agent what to do, or answer one that's waiting. Type @ to name an agent, or turn voice on and talk. Agents finishing, needing you or failing show up here too.",
+  "Asked": "Asked",
   "At work": "At work",
   "Authorize this computer": "Authorize this computer",
   "Auto": "Auto",

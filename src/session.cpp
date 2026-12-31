@@ -106,13 +106,27 @@ void Session::apply(const QCborMap &meta) {
         message = observation.value("request").toMap().value("question").toString().simplified();
     if (message.size() > 200)
         message = message.left(199) + QChar(0x2026);
+    QString statusText = meta.value("status").toString().simplified();
+    if (statusText.isEmpty())
+        statusText = message;
+    if (statusText.size() > 200)
+        statusText = statusText.left(199) + QChar(0x2026);
+    const int bgTasks = qMax(0, int(meta.value("bgTasks").toInteger()));
+    const bool awaitingReply = meta.value("awaitingReply").toBool();
+    const qint64 lastActivityAt = meta.value("lastActivityAt").toInteger();
     const QString activity = meta.value("activity").toString(), kind = meta.value("kind").toString();
     const bool failed = meta.value("failed").toBool();
-    if (observation != m_observation || activity != m_activity || kind != m_kind || message != m_message || failed != m_failed) {
+    if (observation != m_observation || activity != m_activity || kind != m_kind || message != m_message
+        || statusText != m_statusText || bgTasks != m_bgTasks || awaitingReply != m_awaitingReply
+        || lastActivityAt != m_lastActivityAt || failed != m_failed) {
         m_observation = observation;
         m_activity = activity;
         m_kind = kind;
         m_message = message;
+        m_statusText = statusText;
+        m_bgTasks = bgTasks;
+        m_awaitingReply = awaitingReply;
+        m_lastActivityAt = lastActivityAt;
         m_failed = failed;
         emit activityChanged();
     }
